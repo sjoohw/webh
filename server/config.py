@@ -53,7 +53,7 @@ class Settings:
 
     # Storage & server metadata
     app_title: str = field(
-        default_factory=lambda: os.getenv("APP_TITLE", "Internal LLM Agent & Skill Hub")
+        default_factory=lambda: os.getenv("APP_TITLE", "DVC/SRAM2 LLM for SPICE")
     )
     db_path: Path = field(
         default_factory=lambda: Path(

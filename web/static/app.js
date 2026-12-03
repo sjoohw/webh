@@ -1,15 +1,20 @@
 /**
- * Main Web UI application logic (zero external dependencies).
- * Features: SSE streaming chat, 3-tier local tool relay with cancellation,
- * Seamless auto-connect, rich Markdown renderer, keyboard slash menu, and Skill Hub.
+ * DVC/SRAM2 LLM for SPICE — Main Web UI application logic (zero external dependencies).
+ * Features: Herdr-style Workspace & Session manager, Skill popup modal,
+ * SSE streaming chat, 3-tier local tool relay with cancellation,
+ * Seamless auto-connect, HTTP-safe Ctrl+V clipboard copy, and rich Markdown renderer.
  */
 (() => {
   const relay = new window.HarnessRelay();
   const STORAGE_INSTALLED = "webh_harness_installed";
   const STORAGE_THEME = "webh_theme";
+  const STORAGE_WORKSPACES = "webh_workspaces_v1";
 
   const state = {
-    config: { app_title: "LLM Agent & Skill Hub", agent_scheme: "myagent", server_url: location.origin, llm_model: "" },
+    config: { app_title: "DVC/SRAM2 LLM for SPICE", agent_scheme: "myagent", server_url: location.origin, llm_model: "" },
+    workspaces: [],
+    activeWorkspaceId: null,
+    activeSessionId: null,
     messages: [],
     activeExplicitSkill: null,
     hubSkills: [],
@@ -35,9 +40,15 @@
     arrowUpRight: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M7 7h10v10"/></svg>`,
     trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>`,
     chevron: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>`,
+    plus: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>`,
+    folder: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
   };
 
   // ---- Utilities ----
+  function uid(prefix) {
+    return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  }
+
   function showToast(msg) {
     const el = $("toast");
     el.textContent = msg;
@@ -52,6 +63,53 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  // Reliable clipboard copy supporting Ctrl+V / Ctrl+Shift+V even on plain HTTP intranet URLs
+  async function copyToClipboard(text) {
+    const value = String(text || "");
+    if (!value) return false;
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(value);
+        return true;
+      } catch (_) {
+        // Fallback below
+      }
+    }
+    const ta = document.createElement("textarea");
+    ta.value = value;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try { ta.setSelectionRange(0, value.length); } catch (_) {}
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (_) {
+      ok = false;
+    }
+    document.body.removeChild(ta);
+    return ok;
+  }
+
+  function basenameOfPath(p) {
+    const clean = String(p || "").trim().replace(/[\\/]+$/, "");
+    if (!clean) return "Default";
+    const parts = clean.split(/[\\/]/).filter(Boolean);
+    return parts[parts.length - 1] || clean;
+  }
+
+  function formatShortTime(ts) {
+    if (!ts) return "";
+    const d = new Date(ts);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
   function slugifyClient(text) {
@@ -112,7 +170,6 @@
 
   function renderMarkdown(text) {
     const src = String(text || "").replace(/\r\n/g, "\n");
-    // Extract fenced code blocks into placeholders first
     const codeBlocks = [];
     const withPlaceholders = src.replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
       const idx = codeBlocks.length;
@@ -147,14 +204,12 @@
         continue;
       }
 
-      // Horizontal rule
       if (/^(?:---+|\*\*\*+)$/.test(trimmed)) {
         out.push("<hr />");
         i++;
         continue;
       }
 
-      // Headings
       const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
       if (hMatch) {
         const level = hMatch[1].length;
@@ -163,7 +218,6 @@
         continue;
       }
 
-      // Blockquote
       if (trimmed.startsWith(">")) {
         const bq = [];
         while (i < lines.length && lines[i].trim().startsWith(">")) {
@@ -174,7 +228,6 @@
         continue;
       }
 
-      // Markdown Table
       if (line.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
         const parseRow = (rowStr) =>
           rowStr.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
@@ -193,7 +246,6 @@
         continue;
       }
 
-      // Unordered list
       if (/^\s*[-*+]\s+/.test(line)) {
         const items = [];
         while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
@@ -204,7 +256,6 @@
         continue;
       }
 
-      // Ordered list
       if (/^\s*\d+\.\s+/.test(line)) {
         const items = [];
         while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
@@ -215,7 +266,6 @@
         continue;
       }
 
-      // Paragraph
       const para = [];
       while (
         i < lines.length &&
@@ -242,12 +292,12 @@
       btn.onclick = async () => {
         const codeEl = btn.closest(".code-block")?.querySelector("pre code");
         if (!codeEl) return;
-        try {
-          await navigator.clipboard.writeText(codeEl.textContent || "");
+        const ok = await copyToClipboard(codeEl.textContent || "");
+        if (ok) {
           btn.textContent = "복사됨";
           setTimeout(() => { btn.textContent = "복사"; }, 1400);
-        } catch (_) {
-          showToast("클립보드 복사 권한이 없어 직접 복사해 주세요.");
+        } else {
+          showToast("클립보드 복사에 실패했습니다.");
         }
       };
     });
@@ -268,12 +318,352 @@
     applyTheme(saved);
   }
 
-  // ---- Config & Harness Status ----
+  // ---- Herdr-style Workspace & Session State Manager ----
+  function createEmptySession(title = "새 세션") {
+    return {
+      id: uid("sess"),
+      title,
+      updatedAt: Date.now(),
+      messages: [],
+      uiTurns: [],
+    };
+  }
+
+  function loadWorkspacesState() {
+    try {
+      const raw = localStorage.getItem(STORAGE_WORKSPACES);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed.workspaces)) {
+          state.workspaces = parsed.workspaces.map((ws) => ({
+            id: ws.id || uid("ws"),
+            name: ws.name || basenameOfPath(ws.path),
+            path: ws.path || "",
+            expanded: ws.expanded !== false,
+            sessions: Array.isArray(ws.sessions) && ws.sessions.length
+              ? ws.sessions
+              : [createEmptySession()],
+          }));
+          state.activeWorkspaceId = parsed.activeWorkspaceId || (state.workspaces[0]?.id ?? null);
+          state.activeSessionId = parsed.activeSessionId || (getActiveWorkspace()?.sessions[0]?.id ?? null);
+          return;
+        }
+      }
+    } catch (_) {}
+    state.workspaces = [];
+    state.activeWorkspaceId = null;
+    state.activeSessionId = null;
+  }
+
+  function saveWorkspacesState() {
+    try {
+      const payload = {
+        workspaces: state.workspaces,
+        activeWorkspaceId: state.activeWorkspaceId,
+        activeSessionId: state.activeSessionId,
+      };
+      localStorage.setItem(STORAGE_WORKSPACES, JSON.stringify(payload));
+    } catch (_) {
+      // If quota exceeded, trim oldest tool trace payloads and retry once
+      try {
+        state.workspaces.forEach((ws) =>
+          ws.sessions.forEach((s) =>
+            (s.uiTurns || []).forEach((t) => {
+              if (Array.isArray(t.traces)) {
+                t.traces = t.traces.map((tr) => ({ ...tr, result: String(tr.result || "").slice(0, 300) }));
+              }
+            })
+          )
+        );
+        localStorage.setItem(
+          STORAGE_WORKSPACES,
+          JSON.stringify({
+            workspaces: state.workspaces,
+            activeWorkspaceId: state.activeWorkspaceId,
+            activeSessionId: state.activeSessionId,
+          })
+        );
+      } catch (_) {}
+    }
+  }
+
+  function getActiveWorkspace() {
+    return state.workspaces.find((w) => w.id === state.activeWorkspaceId) || null;
+  }
+
+  function getActiveSession() {
+    const ws = getActiveWorkspace();
+    if (!ws) return null;
+    return ws.sessions.find((s) => s.id === state.activeSessionId) || ws.sessions[0] || null;
+  }
+
+  function updateActiveSessionHeader() {
+    const ws = getActiveWorkspace();
+    const sess = getActiveSession();
+    const tag = $("activeSessionTag");
+    if (ws && sess) {
+      tag.textContent = `${ws.name} / ${sess.title}`;
+    } else {
+      tag.textContent = "";
+    }
+  }
+
+  function renderWorkspaceTree() {
+    const tree = $("workspaceTree");
+    $("workspaceCount").textContent = String(state.workspaces.length);
+
+    if (!state.workspaces.length) {
+      tree.innerHTML = `<div class="empty-hint">등록된 Workspace가 없습니다.<br/>상단 <strong>+ 등록</strong> 버튼으로 작업 경로를 추가하면 Workspace별 세션을 관리할 수 있습니다.</div>`;
+      updateActiveSessionHeader();
+      return;
+    }
+
+    tree.innerHTML = "";
+    state.workspaces.forEach((ws) => {
+      const group = document.createElement("div");
+      const isActiveWs = ws.id === state.activeWorkspaceId;
+      group.className = `ws-group ${isActiveWs ? "is-active" : ""} ${ws.expanded ? "is-expanded" : ""}`;
+
+      const head = document.createElement("div");
+      head.className = "ws-group-head";
+      head.innerHTML = `
+        <div class="ws-group-left" title="${escapeHtml(ws.path || ws.name)}">
+          <span class="ws-chevron">${ICONS.chevron}</span>
+          <div class="ws-info">
+            <span class="ws-name">${escapeHtml(ws.name)}</span>
+            <span class="ws-path">${escapeHtml(ws.path || "경로 미지정")}</span>
+          </div>
+        </div>
+        <div class="ws-head-actions">
+          <button type="button" class="btn-icon new-sess-btn" title="이 Workspace에 새 세션 추가">${ICONS.plus}</button>
+          <button type="button" class="btn-icon del-ws-btn" title="Workspace 삭제">${ICONS.trash}</button>
+        </div>
+      `;
+
+      head.querySelector(".ws-group-left").onclick = () => {
+        ws.expanded = !ws.expanded;
+        if (!isActiveWs && ws.sessions.length) {
+          selectSession(ws.id, ws.sessions[0].id, true);
+          return;
+        }
+        saveWorkspacesState();
+        renderWorkspaceTree();
+      };
+
+      head.querySelector(".new-sess-btn").onclick = (e) => {
+        e.stopPropagation();
+        createSessionInWorkspace(ws.id, true);
+      };
+
+      head.querySelector(".del-ws-btn").onclick = (e) => {
+        e.stopPropagation();
+        deleteWorkspace(ws.id);
+      };
+
+      const ul = document.createElement("ul");
+      ul.className = "ws-sessions";
+      ws.sessions.forEach((sess) => {
+        const li = document.createElement("li");
+        const isActiveSess = isActiveWs && sess.id === state.activeSessionId;
+        li.className = `session-item ${isActiveSess ? "is-active" : ""}`;
+        const turnCount = (sess.uiTurns || []).filter((t) => t.role === "user").length;
+        li.innerHTML = `
+          <div class="session-main">
+            <span class="session-title" title="${escapeHtml(sess.title)}">${escapeHtml(sess.title)}</span>
+            <span class="session-meta">${turnCount}턴 · ${escapeHtml(formatShortTime(sess.updatedAt))}</span>
+          </div>
+          <button type="button" class="btn-icon session-del-btn" title="세션 삭제">${ICONS.trash}</button>
+        `;
+        li.querySelector(".session-main").onclick = () => selectSession(ws.id, sess.id, true);
+        li.querySelector(".session-del-btn").onclick = (e) => {
+          e.stopPropagation();
+          deleteSession(ws.id, sess.id);
+        };
+        ul.appendChild(li);
+      });
+
+      group.appendChild(head);
+      group.appendChild(ul);
+      tree.appendChild(group);
+    });
+
+    updateActiveSessionHeader();
+  }
+
+  function renderSessionChatTranscript(session) {
+    const container = $("chatMessages");
+    container.querySelectorAll(".msg").forEach((m) => m.remove());
+    const welcome = $("chatWelcome");
+    const turns = session?.uiTurns || [];
+    if (!turns.length) {
+      if (welcome) welcome.classList.remove("hidden");
+      return;
+    }
+    if (welcome) welcome.classList.add("hidden");
+
+    turns.forEach((turn) => {
+      if (turn.role === "user") {
+        appendUserBubble(turn.text, false);
+      } else {
+        const view = createAssistantTurnView(false);
+        (turn.traces || []).forEach((tr) => {
+          view.addToolTrace(tr.scope, tr.tool, tr.arguments || {}, tr.result || "");
+        });
+        view.setFinalText(turn.text || "");
+      }
+    });
+    scrollChatBottom();
+  }
+
+  async function selectSession(wsId, sessionId, syncHarness = true) {
+    if (state.sending) {
+      showToast("응답 생성 중에는 세션을 전환할 수 없습니다. 먼저 중단해 주세요.");
+      return;
+    }
+    const ws = state.workspaces.find((w) => w.id === wsId);
+    if (!ws) return;
+    if (!ws.sessions.length) ws.sessions.push(createEmptySession());
+    const sess = ws.sessions.find((s) => s.id === sessionId) || ws.sessions[0];
+
+    state.activeWorkspaceId = ws.id;
+    state.activeSessionId = sess.id;
+    ws.expanded = true;
+    state.messages = Array.isArray(sess.messages) ? sess.messages : (sess.messages = []);
+
+    if (ws.path) {
+      $("workspaceInput").value = ws.path;
+    }
+
+    saveWorkspacesState();
+    renderWorkspaceTree();
+    renderSessionChatTranscript(sess);
+    switchTab("chat");
+
+    if (syncHarness && relay.connected && ws.path && ws.path !== relay.workspacePath) {
+      try {
+        await relay.setWorkspace(ws.path);
+        showToast(`Workspace 전환: ${ws.name}`);
+      } catch (e) {
+        showToast(`Workspace 전환 실패: ${e.message}`);
+      }
+    }
+    syncWorkspaceDirtyUI();
+  }
+
+  function registerWorkspace(rawPath, rawName = "", activate = true) {
+    const path = String(rawPath || "").trim();
+    if (!path) return null;
+    const existing = state.workspaces.find((w) => w.path === path);
+    if (existing) {
+      if (rawName && rawName.trim()) existing.name = rawName.trim();
+      existing.expanded = true;
+      saveWorkspacesState();
+      if (activate) {
+        selectSession(existing.id, existing.sessions[0]?.id, true);
+      } else {
+        renderWorkspaceTree();
+      }
+      return existing;
+    }
+
+    const firstSess = createEmptySession("새 세션");
+    const ws = {
+      id: uid("ws"),
+      name: (rawName || "").trim() || basenameOfPath(path),
+      path,
+      expanded: true,
+      sessions: [firstSess],
+    };
+    state.workspaces.unshift(ws);
+    saveWorkspacesState();
+    if (activate) {
+      selectSession(ws.id, firstSess.id, true);
+    } else {
+      renderWorkspaceTree();
+    }
+    return ws;
+  }
+
+  function createSessionInWorkspace(wsId, switchImmediately = true) {
+    if (state.sending) {
+      showToast("응답 생성 중에는 새 세션을 만들 수 없습니다.");
+      return;
+    }
+    const ws = state.workspaces.find((w) => w.id === wsId);
+    if (!ws) return;
+    const sess = createEmptySession("새 세션");
+    ws.sessions.unshift(sess);
+    ws.expanded = true;
+    saveWorkspacesState();
+    if (switchImmediately) {
+      selectSession(ws.id, sess.id, true);
+    } else {
+      renderWorkspaceTree();
+    }
+  }
+
+  function deleteSession(wsId, sessionId) {
+    if (state.sending && state.activeSessionId === sessionId) {
+      showToast("응답 생성 중인 세션은 삭제할 수 없습니다.");
+      return;
+    }
+    const ws = state.workspaces.find((w) => w.id === wsId);
+    if (!ws) return;
+    ws.sessions = ws.sessions.filter((s) => s.id !== sessionId);
+    if (!ws.sessions.length) {
+      ws.sessions.push(createEmptySession("새 세션"));
+    }
+    saveWorkspacesState();
+    if (state.activeWorkspaceId === wsId && state.activeSessionId === sessionId) {
+      selectSession(wsId, ws.sessions[0].id, false);
+    } else {
+      renderWorkspaceTree();
+    }
+  }
+
+  function deleteWorkspace(wsId) {
+    const ws = state.workspaces.find((w) => w.id === wsId);
+    if (!ws) return;
+    if (!confirm(`Workspace '${ws.name}'과(와) 하위 세션 ${ws.sessions.length}개를 삭제할까요?`)) return;
+    state.workspaces = state.workspaces.filter((w) => w.id !== wsId);
+    if (state.activeWorkspaceId === wsId) {
+      const next = state.workspaces[0];
+      if (next) {
+        selectSession(next.id, next.sessions[0]?.id, true);
+        return;
+      }
+      state.activeWorkspaceId = null;
+      state.activeSessionId = null;
+      state.messages = [];
+      renderSessionChatTranscript(null);
+    }
+    saveWorkspacesState();
+    renderWorkspaceTree();
+  }
+
+  function ensureActiveSessionForChat() {
+    let sess = getActiveSession();
+    if (sess) return sess;
+    const currentPath = $("workspaceInput").value.trim() || relay.workspacePath || "/workspace";
+    const ws = registerWorkspace(currentPath, "", false);
+    if (ws) {
+      state.activeWorkspaceId = ws.id;
+      state.activeSessionId = ws.sessions[0].id;
+      state.messages = ws.sessions[0].messages;
+      saveWorkspacesState();
+      renderWorkspaceTree();
+      return ws.sessions[0];
+    }
+    return null;
+  }
+
+  // ---- Config & Local Agent Status ----
   async function loadConfig() {
     const res = await fetch("/api/config");
     state.config = await res.json();
-    $("appTitle").textContent = state.config.app_title;
-    document.title = state.config.app_title;
+    const title = state.config.app_title || "DVC/SRAM2 LLM for SPICE";
+    $("appTitle").textContent = title;
+    document.title = title;
     const installCmd = `curl -s ${state.config.server_url}/install.sh | bash`;
     $("installCmdText").textContent = installCmd;
     $("bannerInstallCmd").textContent = installCmd;
@@ -305,10 +695,13 @@
       txt.textContent = `${info.userId || "local"}${portLabel}`;
       try { localStorage.setItem(STORAGE_INSTALLED, "1"); } catch (_) {}
 
-      if (info.workspacePath && !$("workspaceInput").value.trim()) {
-        $("workspaceInput").value = info.workspacePath;
-      } else if (info.workspacePath && !$("workspaceBox").classList.contains("is-dirty")) {
-        $("workspaceInput").value = info.workspacePath;
+      // Auto-register connected workspace if none registered yet
+      if (info.workspacePath) {
+        if (!state.workspaces.length) {
+          registerWorkspace(info.workspacePath, "", true);
+        } else if (!$("workspaceInput").value.trim()) {
+          $("workspaceInput").value = info.workspacePath;
+        }
       }
       if (info.workspaceWarning) {
         showToast(`Workspace 경로 안내: ${info.workspaceWarning}`);
@@ -317,15 +710,14 @@
       $("installBanner").classList.add("hidden");
       stopAutoPolling();
       closeModal("installModal");
-      // Refresh likes with verified user_id
       loadHubSkills();
       loadTop5();
     } else if (info.connecting) {
       badge.classList.add("status-connecting");
-      txt.textContent = "하네스 연결 중...";
+      txt.textContent = "LLM 연결 중...";
     } else {
       badge.classList.add("status-offline");
-      txt.textContent = "하네스 미연결";
+      txt.textContent = "LLM 미연결";
       $("skAuthorLabel").textContent = "미연결";
       if (!state.bannerDismissed) {
         $("installBanner").classList.remove("hidden");
@@ -337,12 +729,13 @@
 
   relay.onStatusChange = updateHarnessUI;
 
-  // ---- Local Skills Sidebar ----
+  // ---- Local Skills (in Skill Popup Modal) ----
   function renderLocalSkills(skills) {
     const ul = $("localSkillsList");
     $("localSkillsCount").textContent = String(skills.length);
+    $("skillBtnCount").textContent = String(skills.length);
     if (!relay.connected) {
-      ul.innerHTML = `<li class="empty-hint">로컬 하네스를 연결하면 <code>~/.agent-harness/skills</code> 목록이 표시됩니다.</li>`;
+      ul.innerHTML = `<li class="empty-hint">로컬 에이전트를 연결하면 <code>~/.agent-harness/skills</code> 목록이 표시됩니다.</li>`;
       return;
     }
     if (!skills.length) {
@@ -366,7 +759,10 @@
         <div class="compact-sub"><span class="compact-sub-text">${escapeHtml(sk.title || sk.slug)}</span></div>
       `;
       li.querySelector(".compact-title").onclick = () => previewLocalSkill(sk.slug);
-      li.querySelector(".use-btn").onclick = () => activateExplicitSkill(sk.slug);
+      li.querySelector(".use-btn").onclick = async () => {
+        closeModal("skillPopupModal");
+        await activateExplicitSkill(sk.slug);
+      };
       li.querySelector(".del-btn").onclick = async () => {
         if (!confirm(`로컬 스킬 '/${sk.slug}'을 삭제할까요?`)) return;
         try {
@@ -549,7 +945,7 @@
 
   async function toggleLike(skillId) {
     if (!relay.userId) {
-      showToast("좋아요는 로컬 하네스 연결(OS 계정 식별) 후 이용할 수 있습니다.");
+      showToast("좋아요는 로컬 에이전트 연결(OS 계정 식별) 후 이용할 수 있습니다.");
       openModal("installModal");
       return;
     }
@@ -577,7 +973,7 @@
       }
     }
     downloadTextFile(`${sk.slug || "skill"}.md`, sk.content_md || "");
-    showToast("로컬 하네스 미연결 상태여서 .md 파일로 다운로드했습니다.");
+    showToast("LLM 미연결 상태여서 .md 파일로 다운로드했습니다.");
   }
 
   function downloadTextFile(filename, content) {
@@ -600,16 +996,16 @@
     el.scrollTop = el.scrollHeight;
   }
 
-  function appendUserBubble(text) {
+  function appendUserBubble(text, shouldScroll = true) {
     hideWelcome();
     const wrap = document.createElement("div");
     wrap.className = "msg msg-user";
     wrap.innerHTML = `<div class="msg-bubble">${escapeHtml(text)}</div>`;
     $("chatMessages").appendChild(wrap);
-    scrollChatBottom();
+    if (shouldScroll) scrollChatBottom();
   }
 
-  function createAssistantTurnView() {
+  function createAssistantTurnView(shouldScroll = true) {
     hideWelcome();
     const wrap = document.createElement("div");
     wrap.className = "msg msg-assistant";
@@ -622,7 +1018,7 @@
       </div>
     `;
     $("chatMessages").appendChild(wrap);
-    scrollChatBottom();
+    if (shouldScroll) scrollChatBottom();
 
     const statusLine = wrap.querySelector(".msg-status-line");
     const statusLabel = wrap.querySelector(".status-label");
@@ -651,7 +1047,7 @@
         statusLine.classList.add("hidden");
         mdBody.innerHTML = renderMarkdown(streamedText || "(빈 응답)");
         wireCopyCodeButtons(mdBody);
-        scrollChatBottom();
+        if (shouldScroll) scrollChatBottom();
       },
       addToolTrace(scope, toolName, args, resultText) {
         const details = document.createElement("details");
@@ -676,7 +1072,7 @@
           <pre class="tool-log-body">${escapeHtml(JSON.stringify(bodyObj, null, 2))}</pre>
         `;
         traceWrap.appendChild(details);
-        scrollChatBottom();
+        if (shouldScroll) scrollChatBottom();
       },
       resetStreamBuffer() {
         streamedText = "";
@@ -718,7 +1114,9 @@
     const rawText = (overrideText !== null ? overrideText : $("chatInput").value).trim();
     if (!rawText) return;
 
-    // Auto-sync dirty workspace path before sending so LLM & Go harness stay identical
+    const session = ensureActiveSessionForChat();
+
+    // Auto-sync dirty workspace path before sending
     const inputWorkspace = $("workspaceInput").value.trim();
     if (relay.connected && inputWorkspace && inputWorkspace !== relay.workspacePath) {
       try {
@@ -729,7 +1127,6 @@
       }
     }
 
-    // Detect leading /slug command (supports English, Korean, digits, dot, underscore, hyphen)
     let promptText = rawText;
     const slashMatch = rawText.match(/^\/([\p{L}\p{N}._-]+)\s*([\s\S]*)$/u);
     if (slashMatch && relay.connected && !state.activeExplicitSkill) {
@@ -745,11 +1142,24 @@
     appendUserBubble(rawText);
     state.messages.push({ role: "user", content: promptText });
 
+    if (session) {
+      session.uiTurns = session.uiTurns || [];
+      session.uiTurns.push({ role: "user", text: rawText });
+      if (session.title === "새 세션") {
+        session.title = rawText.replace(/\s+/g, " ").slice(0, 28) + (rawText.length > 28 ? "…" : "");
+      }
+      session.updatedAt = Date.now();
+      saveWorkspacesState();
+      renderWorkspaceTree();
+    }
+
     state.sending = true;
     $("sendBtn").disabled = true;
     $("stopBtn").classList.remove("hidden");
 
     const turnView = createAssistantTurnView();
+    const collectedTraces = [];
+    let finalAssistantText = "";
     let finished = false;
 
     try {
@@ -777,7 +1187,8 @@
 
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}));
-          turnView.setFinalText(`**오류:** ${err.detail || resp.statusText}`);
+          finalAssistantText = `**오류:** ${err.detail || resp.statusText}`;
+          turnView.setFinalText(finalAssistantText);
           finished = true;
           break;
         }
@@ -792,7 +1203,9 @@
             if (p.content) turnView.appendDelta(p.content);
           },
           server_tool_result: (p) => {
-            turnView.addToolTrace("server", p.tool, p.arguments || {}, p.result || "");
+            const tr = { scope: "server", tool: p.tool, arguments: p.arguments || {}, result: p.result || "" };
+            collectedTraces.push(tr);
+            turnView.addToolTrace(tr.scope, tr.tool, tr.arguments, tr.result);
           },
           tool_calls: (p) => {
             turnResult = { kind: "tool_calls", data: p };
@@ -806,13 +1219,15 @@
         });
 
         if (streamError) {
-          turnView.setFinalText(`**오류:** ${streamError}`);
+          finalAssistantText = `**오류:** ${streamError}`;
+          turnView.setFinalText(finalAssistantText);
           finished = true;
           break;
         }
 
         if (!turnResult) {
-          turnView.setFinalText("응답 스트림이 예기치 않게 종료되었습니다.");
+          finalAssistantText = "응답 스트림이 예기치 않게 종료되었습니다.";
+          turnView.setFinalText(finalAssistantText);
           finished = true;
           break;
         }
@@ -825,7 +1240,7 @@
             const fnName = tc.function?.name;
             let fnArgs = {};
             try { fnArgs = JSON.parse(tc.function?.arguments || "{}"); } catch (_) {}
-            turnView.setStatus(`로컬 하네스 실행 중 (${fnName})...`);
+            turnView.setStatus(`로컬 에이전트 실행 중 (${fnName})...`);
             let resultContent = "";
             try {
               const localRes = await relay.executeLocalTool(fnName, fnArgs);
@@ -839,7 +1254,9 @@
             const displayArgs = fnName === "install_hub_skill"
               ? { skill_id: fnArgs.skill_id, slug: fnArgs.slug, title: fnArgs.title }
               : fnArgs;
-            turnView.addToolTrace("local", fnName, displayArgs, resultContent.slice(0, 1200));
+            const tr = { scope: "local", tool: fnName, arguments: displayArgs, result: resultContent.slice(0, 1200) };
+            collectedTraces.push(tr);
+            turnView.addToolTrace(tr.scope, tr.tool, tr.arguments, tr.result);
             state.messages.push({
               role: "tool",
               tool_call_id: tc.id,
@@ -850,28 +1267,35 @@
           continue;
         }
 
-        turnView.setFinalText(data.assistant_message?.content || "(빈 응답)");
+        finalAssistantText = data.assistant_message?.content || "(빈 응답)";
+        turnView.setFinalText(finalAssistantText);
         finished = true;
         break;
       }
 
       if (!finished) {
-        const fallbackMsg = "연속 로컬 툴 호출 한도(8회)에 도달했습니다. 요청을 나누어 다시 시도해 주세요.";
-        state.messages.push({ role: "assistant", content: fallbackMsg });
-        turnView.setFinalText(fallbackMsg);
+        finalAssistantText = "연속 로컬 툴 호출 한도(8회)에 도달했습니다. 요청을 나누어 다시 시도해 주세요.";
+        state.messages.push({ role: "assistant", content: finalAssistantText });
+        turnView.setFinalText(finalAssistantText);
       }
     } catch (e) {
       if (e.name === "AbortError") {
-        const stopMsg = "사용자가 실행을 중단했습니다.";
-        // Ensure conversation history never ends on a dangling tool message
+        finalAssistantText = "사용자가 실행을 중단했습니다.";
         if (state.messages.length && state.messages[state.messages.length - 1].role === "tool") {
-          state.messages.push({ role: "assistant", content: stopMsg });
+          state.messages.push({ role: "assistant", content: finalAssistantText });
         }
-        turnView.setFinalText(stopMsg);
+        turnView.setFinalText(finalAssistantText);
       } else {
-        turnView.setFinalText(`**통신 오류:** ${e.message}`);
+        finalAssistantText = `**통신 오류:** ${e.message}`;
+        turnView.setFinalText(finalAssistantText);
       }
     } finally {
+      if (session) {
+        session.uiTurns.push({ role: "assistant", text: finalAssistantText, traces: collectedTraces });
+        session.updatedAt = Date.now();
+        saveWorkspacesState();
+        renderWorkspaceTree();
+      }
       state.sending = false;
       state.abortController = null;
       $("sendBtn").disabled = false;
@@ -988,7 +1412,7 @@
 
     if (shareHub) {
       if (!relay.userId) {
-        showToast("공용 Skill Hub 업로드는 로컬 하네스 연결(OS 계정 식별)이 필요합니다.");
+        showToast("공용 Skill Hub 업로드는 로컬 에이전트 연결(OS 계정 식별)이 필요합니다.");
         return;
       }
       const res = await fetch("/api/skills", {
@@ -1012,7 +1436,6 @@
       await Promise.all([loadHubSkills(), loadTop5(), loadHubTags()]);
       showToast("공용 Skill Hub에 공유했습니다.");
     } else if (saveLocal) {
-      // Rebuild frontmatter from edited modal fields so metadata is never lost on local-only save
       const fullLocalMd = buildSkillMdClient({
         slug: safeSlug,
         title,
@@ -1023,7 +1446,7 @@
       });
       if (!relay.connected) {
         downloadTextFile(`${safeSlug}.md`, fullLocalMd);
-        showToast("로컬 하네스 미연결 상태여서 .md 파일로 다운로드했습니다.");
+        showToast("LLM 미연결 상태여서 .md 파일로 다운로드했습니다.");
       } else {
         try {
           await relay.saveLocalSkill(safeSlug, fullLocalMd);
@@ -1086,7 +1509,7 @@
   }
 
   async function attemptSchemeConnect(statusTarget = null) {
-    if (statusTarget) statusTarget.textContent = "로컬 하네스 기동 및 연결 시도 중...";
+    if (statusTarget) statusTarget.textContent = "로컬 에이전트 기동 및 연결 시도 중...";
     const ok = await relay.launchAndConnect(
       state.config.agent_scheme,
       state.config.server_url,
@@ -1120,6 +1543,46 @@
     applyTheme(next);
   };
 
+  // Skill Popup Button
+  $("openSkillPopupBtn").onclick = () => {
+    openModal("skillPopupModal");
+    loadTop5();
+    if (relay.connected) relay.refreshLocalSkills();
+  };
+  $("goToHubFromPopupBtn").onclick = () => {
+    closeModal("skillPopupModal");
+    switchTab("hub");
+  };
+
+  // Add Workspace Form (Left Sidebar)
+  $("toggleAddWsBtn").onclick = () => {
+    const form = $("addWorkspaceForm");
+    const willShow = form.classList.contains("hidden");
+    form.classList.toggle("hidden", !willShow);
+    if (willShow) {
+      if (!$("newWsPathInput").value.trim() && $("workspaceInput").value.trim()) {
+        $("newWsPathInput").value = $("workspaceInput").value.trim();
+      }
+      $("newWsPathInput").focus();
+    }
+  };
+  $("cancelAddWsBtn").onclick = () => {
+    $("addWorkspaceForm").classList.add("hidden");
+    $("newWsPathInput").value = "";
+    $("newWsNameInput").value = "";
+  };
+  $("addWorkspaceForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const path = $("newWsPathInput").value.trim();
+    const name = $("newWsNameInput").value.trim();
+    if (!path) return;
+    registerWorkspace(path, name, true);
+    $("addWorkspaceForm").classList.add("hidden");
+    $("newWsPathInput").value = "";
+    $("newWsNameInput").value = "";
+    showToast(`Workspace '${name || basenameOfPath(path)}' 등록됨`);
+  });
+
   $("harnessBadge").onclick = () => openModal("installModal");
   $("extractSkillBtn").onclick = extractChatToSkill;
   $("saveSkillBtn").onclick = saveSkillFromModal;
@@ -1129,31 +1592,35 @@
 
   $("clearChatBtn").onclick = () => {
     if (state.sending) stopGeneration();
-    state.messages = [];
-    const container = $("chatMessages");
-    container.querySelectorAll(".msg").forEach((m) => m.remove());
-    const welcome = $("chatWelcome");
-    if (welcome) welcome.classList.remove("hidden");
-    showToast("대화를 초기화했습니다.");
+    const sess = getActiveSession();
+    if (sess) {
+      sess.messages = [];
+      sess.uiTurns = [];
+      sess.title = "새 세션";
+      sess.updatedAt = Date.now();
+      state.messages = sess.messages;
+      saveWorkspacesState();
+      renderWorkspaceTree();
+      renderSessionChatTranscript(sess);
+    } else {
+      state.messages = [];
+      renderSessionChatTranscript(null);
+    }
+    showToast("현재 세션 대화를 비웠습니다.");
   };
   $("clearActiveSkillBtn").onclick = () => {
     state.activeExplicitSkill = null;
     $("activeSkillChip").classList.add("hidden");
   };
 
-  // Starter cards
   document.querySelectorAll(".starter-card").forEach((card) => {
     card.onclick = () => sendChatMessage(card.dataset.prompt || "");
   });
 
-  // Banner actions
+  // Banner actions (Ctrl+V safe clipboard copy!)
   $("bannerCopyBtn").onclick = async () => {
-    try {
-      await navigator.clipboard.writeText($("bannerInstallCmd").textContent);
-      showToast("1줄 설치 명령어를 복사했습니다.");
-    } catch (_) {
-      showToast("클립보드 복사 권한이 없어 명령어를 직접 선택해 복사해 주세요.");
-    }
+    const ok = await copyToClipboard($("bannerInstallCmd").textContent);
+    showToast(ok ? "설치 명령어를 복사했습니다. (Ctrl+V 붙여넣기 가능)" : "클립보드 복사에 실패했습니다.");
   };
   $("bannerConnectBtn").onclick = () => attemptSchemeConnect(null);
   $("bannerDismissBtn").onclick = () => {
@@ -1197,7 +1664,7 @@
     }
   });
 
-  // Workspace apply & dirty tracking
+  // Topbar Workspace apply & sync with Sidebar Workspace list
   $("workspaceInput").addEventListener("input", syncWorkspaceDirtyUI);
   $("workspaceInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter") $("applyWorkspaceBtn").click();
@@ -1205,17 +1672,18 @@
   $("applyWorkspaceBtn").onclick = async () => {
     const p = $("workspaceInput").value.trim();
     if (!p) return;
-    if (!relay.connected) {
-      showToast("먼저 로컬 하네스를 연결해 주세요.");
-      openModal("installModal");
-      return;
-    }
-    try {
-      await relay.setWorkspace(p);
-      syncWorkspaceDirtyUI();
-      showToast(`작업 경로를 ${relay.workspacePath}로 고정했습니다.`);
-    } catch (e) {
-      showToast(e.message);
+    if (relay.connected) {
+      try {
+        await relay.setWorkspace(p);
+        registerWorkspace(relay.workspacePath, "", true);
+        syncWorkspaceDirtyUI();
+        showToast(`작업 경로를 ${relay.workspacePath}로 고정했습니다.`);
+      } catch (e) {
+        showToast(e.message);
+      }
+    } else {
+      registerWorkspace(p, "", true);
+      showToast(`Workspace '${basenameOfPath(p)}' 등록됨 (연결 시 자동 적용)`);
     }
   };
 
@@ -1252,14 +1720,10 @@
     handleDroppedMdFile(e.dataTransfer.files[0]);
   });
 
-  // Install & Connect Modal actions
+  // Install & Connect Modal actions (Ctrl+V safe clipboard copy!)
   $("copyInstallCmdBtn").onclick = async () => {
-    try {
-      await navigator.clipboard.writeText($("installCmdText").textContent);
-      showToast("설치 명령어를 복사했습니다.");
-    } catch (_) {
-      showToast("클립보드 복사 권한이 없어 직접 선택해 복사해 주세요.");
-    }
+    const ok = await copyToClipboard($("installCmdText").textContent);
+    showToast(ok ? "설치 명령어를 복사했습니다. (Ctrl+V 붙여넣기 가능)" : "클립보드 복사에 실패했습니다.");
   };
   $("launchSchemeBtn").onclick = () => attemptSchemeConnect($("connectPollingStatus"));
   $("toggleAutoPollBtn").onclick = () => {
@@ -1302,13 +1766,24 @@
   $("previewUseInChatBtn").onclick = async () => {
     if (state.previewSkill) {
       closeModal("previewModal");
+      closeModal("skillPopupModal");
       await activateExplicitSkill(state.previewSkill.slug);
     }
   };
 
-  // ---- Boot (with Seamless auto-connect for returning users) ----
+  // ---- Boot ----
   (async () => {
     initTheme();
+    loadWorkspacesState();
+    const activeWs = getActiveWorkspace();
+    const activeSess = getActiveSession();
+    if (activeWs && activeSess) {
+      if (activeWs.path) $("workspaceInput").value = activeWs.path;
+      state.messages = activeSess.messages || (activeSess.messages = []);
+      renderSessionChatTranscript(activeSess);
+    }
+    renderWorkspaceTree();
+
     await loadConfig();
     await Promise.all([loadTop5(), loadHubSkills(), loadHubTags()]);
 
@@ -1319,7 +1794,7 @@
       const ok = await relay.launchAndConnect(
         state.config.agent_scheme,
         state.config.server_url,
-        "",
+        activeWs?.path || "",
         1
       );
       if (!ok && !state.bannerDismissed) {

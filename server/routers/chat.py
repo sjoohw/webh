@@ -172,7 +172,7 @@ class ChatTurnRequest(BaseModel):
 
 def _build_system_prompt(payload: ChatTurnRequest) -> str:
     lines = [
-        "당신은 사내 폐쇄망 RHEL 8 엔지니어링 워크플로우를 지원하는 LLM 에이전트입니다.",
+        "당신은 DVC/SRAM2 HSPICE 및 사내 엔지니어링 워크플로우를 지원하는 LLM 에이전트입니다.",
         f"- 접속 사용자: {payload.user_id or '미연결'}",
         f"- 현재 작업 경로(Workspace): {payload.workspace_path or '미지정'}",
         "- 파일 읽기/쓰기 및 명령 실행은 반드시 로컬 툴(read_file, write_file, list_dir, run_cmd)을 통해 사용자 PC에서 수행합니다.",

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# No-sudo 1-line installer for RHEL 8 user-space (~/.agent-harness & ~/.local/share/applications)
+# No-sudo 1-line installer for user-space (~/.agent-harness & ~/.local/share/applications)
 SERVER_URL="${SERVER_URL:-__SERVER_URL__}"
 SCHEME="${AGENT_SCHEME:-__AGENT_SCHEME__}"
 HOST_SHORT="$(hostname -s 2>/dev/null || hostname)"

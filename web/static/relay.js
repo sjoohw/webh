@@ -106,7 +106,7 @@ class HarnessRelay {
         if (!settled) {
           settled = true;
           try { ws.close(); } catch (_) {}
-          reject(new Error("로컬 하네스 연결 시간 초과"));
+          reject(new Error("로컬 에이전트 연결 시간 초과"));
         }
       }, 2500);
 
@@ -165,7 +165,7 @@ class HarnessRelay {
         this.port = null;
         this.ws = null;
         this.activeRunReqId = null;
-        for (const [, p] of this.pending) p.reject(new Error("하네스 연결이 종료되었습니다."));
+        for (const [, p] of this.pending) p.reject(new Error("로컬 에이전트 연결이 종료되었습니다."));
         this.pending.clear();
         if (wasConnected) this._notify();
       };
@@ -175,7 +175,7 @@ class HarnessRelay {
   call(method, params = {}, trackAsRun = false) {
     return new Promise((resolve, reject) => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        reject(new Error("로컬 하네스가 연결되어 있지 않습니다."));
+        reject(new Error("로컬 에이전트가 연결되어 있지 않습니다."));
         return;
       }
       const id = String(this.reqSeq++);

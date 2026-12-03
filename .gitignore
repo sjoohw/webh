@@ -8,3 +8,5 @@ data/
 harness/agent-linux-amd64
 .DS_Store
 webh.zip
+.venv/
+wheelhouse/

@@ -1,16 +1,21 @@
-"""SQLite (WAL + FTS5) persistence layer for the shared Skill Hub."""
+"""SQLite (WAL + FTS5) persistence layer for the shared Skill Hub.
+
+Designed for RHEL 8 compatibility (including system SQLite 3.26 without JSON1):
+automatically probes FTS5 and json_each availability and falls back cleanly.
+"""
 
 from __future__ import annotations
 
 import json
 import re
 import sqlite3
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 
-SCHEMA_SQL = """
+CORE_SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
@@ -34,7 +39,9 @@ CREATE TABLE IF NOT EXISTS skill_likes (
     created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (skill_id, user_id)
 );
+"""
 
+FTS5_SCHEMA_SQL = """
 CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(
     title,
     description,
@@ -70,10 +77,16 @@ def slugify(text: str) -> str:
     return cleaned or "untitled-skill"
 
 
+def _escape_like(val: str) -> str:
+    return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 class SkillDB:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._has_fts5 = False
+        self._has_json1 = False
         self._init_schema()
 
     @contextmanager
@@ -99,17 +112,32 @@ class SkillDB:
 
     def _init_schema(self) -> None:
         with self.connect() as conn:
-            conn.executescript(SCHEMA_SQL)
+            conn.executescript(CORE_SCHEMA_SQL)
+            try:
+                conn.executescript(FTS5_SCHEMA_SQL)
+                self._has_fts5 = True
+            except sqlite3.OperationalError:
+                self._has_fts5 = False
+            try:
+                conn.execute("SELECT value FROM json_each('[\"ok\"]')").fetchall()
+                self._has_json1 = True
+            except sqlite3.OperationalError:
+                self._has_json1 = False
 
     @staticmethod
-    def _row_to_dict(row: sqlite3.Row, liked_ids: Optional[set] = None) -> Dict[str, Any]:
-        tags_raw = row["tags"] or "[]"
+    def _parse_tags(raw: Optional[str]) -> List[str]:
+        tags_raw = raw or "[]"
         try:
             tags = json.loads(tags_raw)
-            if not isinstance(tags, list):
-                tags = []
+            if isinstance(tags, list):
+                return [str(t) for t in tags if str(t).strip()]
         except json.JSONDecodeError:
-            tags = []
+            pass
+        return []
+
+    @classmethod
+    def _row_to_dict(cls, row: sqlite3.Row, liked_ids: Optional[set] = None) -> Dict[str, Any]:
+        tags = cls._parse_tags(row["tags"])
         d = {
             "id": row["id"],
             "slug": row["slug"],
@@ -181,21 +209,54 @@ class SkillDB:
 
     def list_popular_tags(self, limit: int = 20) -> List[Dict[str, Any]]:
         with self.connect() as conn:
-            try:
-                rows = conn.execute(
-                    """
-                    SELECT lower(j.value) AS tag, COUNT(*) AS cnt
-                    FROM skills s, json_each(s.tags) j
-                    WHERE trim(j.value) != ''
-                    GROUP BY lower(j.value)
-                    ORDER BY cnt DESC, tag ASC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
-                return [{"tag": r["tag"], "count": int(r["cnt"])} for r in rows]
-            except sqlite3.OperationalError:
-                return []
+            if self._has_json1:
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT lower(j.value) AS tag, COUNT(*) AS cnt
+                        FROM skills s, json_each(s.tags) j
+                        WHERE trim(j.value) != ''
+                        GROUP BY lower(j.value)
+                        ORDER BY cnt DESC, tag ASC
+                        LIMIT ?
+                        """,
+                        (limit,),
+                    ).fetchall()
+                    return [{"tag": r["tag"], "count": int(r["cnt"])} for r in rows]
+                except sqlite3.OperationalError:
+                    pass
+
+            # Fallback for older RHEL 8 SQLite builds without JSON1 extension
+            rows = conn.execute("SELECT tags FROM skills").fetchall()
+            counts: Counter = Counter()
+            for r in rows:
+                for tag in self._parse_tags(r["tags"]):
+                    counts[tag.lower()] += 1
+            ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+            return [{"tag": tag, "count": cnt} for tag, cnt in ordered]
+
+    def _append_tag_filter(self, sql: str, params: List[Any], clean_tag: str) -> str:
+        if not clean_tag:
+            return sql
+        if self._has_json1:
+            params.append(clean_tag)
+            return sql + " AND EXISTS (SELECT 1 FROM json_each(s.tags) j WHERE lower(j.value) = lower(?))"
+        # Escaped LIKE pre-filter (exact case-insensitive match verified in Python)
+        params.append(f'%"{_escape_like(clean_tag.lower())}"%')
+        return sql + " AND lower(s.tags) LIKE ? ESCAPE '\\'"
+
+    def _finalize_rows(
+        self,
+        rows: List[sqlite3.Row],
+        liked_ids: set,
+        clean_tag: str,
+        limit: int,
+    ) -> List[Dict[str, Any]]:
+        items = [self._row_to_dict(r, liked_ids=liked_ids) for r in rows]
+        if clean_tag and not self._has_json1:
+            target = clean_tag.lower()
+            items = [it for it in items if any(t.lower() == target for t in it["tags"])]
+        return items[:limit]
 
     def list_skills(
         self,
@@ -211,8 +272,8 @@ class SkillDB:
             if sort == "popular"
             else "s.created_at DESC, s.id DESC"
         )
-        tag_filter_sql = " AND EXISTS (SELECT 1 FROM json_each(s.tags) j WHERE lower(j.value) = lower(?))"
         clean_tag = (tag or "").strip()
+        sql_limit = limit if (not clean_tag or self._has_json1) else max(limit * 3, 200)
 
         with self.connect() as conn:
             liked_ids = self._get_user_liked_ids(conn, user_id)
@@ -220,51 +281,51 @@ class SkillDB:
             params: List[Any] = []
 
             if q:
-                # Build safe FTS5 token query; fall back to LIKE if syntax fails or Korean substring needed
-                tokens = [re.sub(r'["\'*():^]', "", tok) for tok in q.split()]
-                fts_expr = " OR ".join(f'"{t}"*' for t in tokens if t)
-                if fts_expr:
-                    try:
-                        sql = """
-                            SELECT s.* FROM skills s
-                            JOIN skills_fts f ON s.id = f.rowid
-                            WHERE skills_fts MATCH ?
-                        """
-                        params = [fts_expr]
-                        if clean_tag:
-                            sql += tag_filter_sql
-                            params.append(clean_tag)
-                        sql += f" ORDER BY {order_clause} LIMIT ?"
-                        params.append(limit)
-                        rows = conn.execute(sql, params).fetchall()
-                        if rows:
-                            return [self._row_to_dict(r, liked_ids=liked_ids) for r in rows]
-                    except sqlite3.OperationalError:
-                        pass
+                if self._has_fts5:
+                    tokens = [re.sub(r'["\'*():^]', "", tok) for tok in q.split()]
+                    fts_expr = " OR ".join(f'"{t}"*' for t in tokens if t)
+                    if fts_expr:
+                        try:
+                            sql = """
+                                SELECT s.* FROM skills s
+                                JOIN skills_fts f ON s.id = f.rowid
+                                WHERE skills_fts MATCH ?
+                            """
+                            params = [fts_expr]
+                            sql = self._append_tag_filter(sql, params, clean_tag)
+                            sql += f" ORDER BY {order_clause} LIMIT ?"
+                            params.append(sql_limit)
+                            rows = conn.execute(sql, params).fetchall()
+                            results = self._finalize_rows(rows, liked_ids, clean_tag, limit)
+                            if results:
+                                return results
+                        except sqlite3.OperationalError:
+                            pass
 
-                # Substring fallback (important for Korean partial words)
-                like_pat = f"%{q}%"
+                # Substring fallback (important for Korean partial words & non-FTS5 builds)
+                like_pat = f"%{_escape_like(q)}%"
                 sql = """
                     SELECT s.* FROM skills s
-                    WHERE (s.title LIKE ? OR s.description LIKE ? OR s.tags LIKE ? OR s.content_md LIKE ?)
+                    WHERE (
+                        s.title LIKE ? ESCAPE '\\'
+                        OR s.description LIKE ? ESCAPE '\\'
+                        OR s.tags LIKE ? ESCAPE '\\'
+                        OR s.content_md LIKE ? ESCAPE '\\'
+                    )
                 """
                 params = [like_pat, like_pat, like_pat, like_pat]
-                if clean_tag:
-                    sql += tag_filter_sql
-                    params.append(clean_tag)
+                sql = self._append_tag_filter(sql, params, clean_tag)
                 sql += f" ORDER BY {order_clause} LIMIT ?"
-                params.append(limit)
+                params.append(sql_limit)
                 rows = conn.execute(sql, params).fetchall()
-                return [self._row_to_dict(r, liked_ids=liked_ids) for r in rows]
+                return self._finalize_rows(rows, liked_ids, clean_tag, limit)
 
             sql = "SELECT s.* FROM skills s WHERE 1=1"
-            if clean_tag:
-                sql += tag_filter_sql
-                params.append(clean_tag)
+            sql = self._append_tag_filter(sql, params, clean_tag)
             sql += f" ORDER BY {order_clause} LIMIT ?"
-            params.append(limit)
+            params.append(sql_limit)
             rows = conn.execute(sql, params).fetchall()
-            return [self._row_to_dict(r, liked_ids=liked_ids) for r in rows]
+            return self._finalize_rows(rows, liked_ids, clean_tag, limit)
 
     def get_top5(self, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
         return self.list_skills(sort="popular", limit=5, user_id=user_id)

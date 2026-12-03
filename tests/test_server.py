@@ -134,6 +134,18 @@ class TestWebHarnessPlatform(unittest.TestCase):
         found = self.client.get("/api/skills", params={"q": "convergence"}).json()["items"]
         self.assertEqual(len(found), 6)
 
+        # Simulate RHEL 8 SQLite 3.26 without JSON1 (json_each) extension
+        db = self.app.state.db
+        db._has_json1 = False
+        fallback_tags = self.client.get("/api/skills/tags").json()["items"]
+        self.assertTrue(any(t["tag"] == "hspice" and t["count"] == 6 for t in fallback_tags))
+        fallback_tagged = self.client.get("/api/skills", params={"tag": "tag3"}).json()["items"]
+        self.assertEqual(len(fallback_tagged), 1)
+        self.assertEqual(fallback_tagged[0]["id"], s3)
+        fallback_search = self.client.get("/api/skills", params={"q": "convergence", "tag": "tag3"}).json()["items"]
+        self.assertEqual(len(fallback_search), 1)
+        self.assertEqual(fallback_search[0]["id"], s3)
+
     def test_chat_server_tool_local_relay_and_install_hub_skill(self):
         created = self.client.post(
             "/api/skills",

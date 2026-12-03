@@ -21,7 +21,7 @@ class FakeLLMClient:
         self.scripted_responses = []
 
     async def chat_completion(self, *, messages, tools=None, temperature=0.2, extra_headers=None):
-        self.calls.append({"messages": messages, "tools": tools})
+        self.calls.append({"messages": messages, "tools": tools, "extra_headers": extra_headers})
         if self.scripted_responses:
             return self.scripted_responses.pop(0)
         return {"role": "assistant", "content": "기본 응답입니다."}
@@ -217,8 +217,10 @@ class TestWebHarnessPlatform(unittest.TestCase):
         ]
         res = self.client.post(
             "/api/chat/stream",
+            headers={"X-Knox-Id": "hong.gildong"},
             json={
                 "messages": [{"role": "user", "content": "안녕"}],
+                "knox_id": "hong.gildong",
                 "harness_connected": False,
             },
         )
@@ -228,6 +230,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertIn("event: delta", res.text)
         self.assertIn("SSE 스트리밍 응답 테스트입니다.", res.text)
         self.assertIn("event: done", res.text)
+        self.assertEqual(self.fake_llm.calls[-1]["extra_headers"], {"X-Knox-Id": "hong.gildong"})
 
     def test_extract_skill_masks_personal_paths_ips_and_secrets(self):
         self.fake_llm.scripted_responses = [

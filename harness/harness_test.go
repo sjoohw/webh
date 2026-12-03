@@ -69,3 +69,30 @@ func TestResolveSafePathBlocksDanglingSymlinkEscape(t *testing.T) {
 		t.Fatal("expected dangling symlink escape to be blocked")
 	}
 }
+
+func TestSaveAndLoadUserConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	saved, err := saveUserConfig(map[string]any{
+		"knox_id":           "hong.gildong",
+		"default_workspace": "/user/hong/work",
+	})
+	if err != nil {
+		t.Fatalf("saveUserConfig failed: %v", err)
+	}
+	if saved["knox_id"] != "hong.gildong" {
+		t.Fatalf("unexpected knox_id: %v", saved["knox_id"])
+	}
+
+	loaded, cfgPath, err := loadUserConfig()
+	if err != nil {
+		t.Fatalf("loadUserConfig failed: %v", err)
+	}
+	if loaded.KnoxID != "hong.gildong" || loaded.DefaultWorkspace != "/user/hong/work" {
+		t.Fatalf("unexpected loaded config: %+v", loaded)
+	}
+	if cfgPath == "" {
+		t.Fatal("expected non-empty config path")
+	}
+}

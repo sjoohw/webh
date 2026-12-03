@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -165,15 +165,24 @@ class ChatTurnRequest(BaseModel):
     messages: List[Dict[str, Any]] = Field(default_factory=list)
     workspace_path: str = ""
     user_id: str = ""
+    knox_id: str = ""
     local_skills: List[LocalSkillMeta] = Field(default_factory=list)
     explicit_skill: Optional[ExplicitSkillPayload] = None
     harness_connected: bool = False
 
 
-def _build_system_prompt(payload: ChatTurnRequest) -> str:
+def _user_llm_headers(llm: Any, knox_id: str) -> Optional[Dict[str, str]]:
+    if hasattr(llm, "build_user_headers"):
+        hdrs = llm.build_user_headers(knox_id)
+        return hdrs or None
+    return {"X-Knox-Id": knox_id} if knox_id else None
+
+
+def _build_system_prompt(payload: ChatTurnRequest, knox_id: str = "") -> str:
     lines = [
         "당신은 DVC/SRAM2 HSPICE 및 사내 엔지니어링 워크플로우를 지원하는 LLM 에이전트입니다.",
-        f"- 접속 사용자: {payload.user_id or '미연결'}",
+        f"- 접속 사용자: {payload.user_id or knox_id or '미연결'}",
+        f"- KNOX ID: {knox_id or '미설정'}",
         f"- 현재 작업 경로(Workspace): {payload.workspace_path or '미지정'}",
         "- 파일 읽기/쓰기 및 명령 실행은 반드시 로컬 툴(read_file, write_file, list_dir, run_cmd)을 통해 사용자 PC에서 수행합니다.",
         "- 사내 공용 Skill Hub 탐색 요청이 오면 search_skill_hub, get_hub_skill 툴을 사용해 정확한 ID·제목·작성자·좋아요 수를 안내하고, 사용자가 설치를 원하면 install_hub_skill(skill_id) 툴로 즉시 로컬에 설치해 주세요.",
@@ -295,13 +304,20 @@ def _sse(event: str, data: Dict[str, Any]) -> str:
 
 
 @router.post("/turn")
-async def chat_turn(request: Request, payload: ChatTurnRequest) -> Dict[str, Any]:
+async def chat_turn(
+    request: Request,
+    payload: ChatTurnRequest,
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
     """Run one LLM turn (non-streaming JSON); resolve server tools inline and return local tool calls for Browser Relay."""
     db: SkillDB = request.app.state.db
     llm: LLMClient = request.app.state.llm
     settings = request.app.state.settings
 
-    system_msg = {"role": "system", "content": _build_system_prompt(payload)}
+    knox_id = (payload.knox_id or x_knox_id or "").strip()
+    extra_headers = _user_llm_headers(llm, knox_id)
+
+    system_msg = {"role": "system", "content": _build_system_prompt(payload, knox_id)}
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
 
     active_tools = (
@@ -318,6 +334,7 @@ async def chat_turn(request: Request, payload: ChatTurnRequest) -> Dict[str, Any
             assistant_msg = await llm.chat_completion(
                 messages=working_messages,
                 tools=active_tools,
+                extra_headers=extra_headers,
             )
         except LLMClientError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -390,13 +407,20 @@ async def chat_turn(request: Request, payload: ChatTurnRequest) -> Dict[str, Any
 
 
 @router.post("/stream")
-async def chat_stream(request: Request, payload: ChatTurnRequest) -> StreamingResponse:
+async def chat_stream(
+    request: Request,
+    payload: ChatTurnRequest,
+    x_knox_id: Optional[str] = Header(default=None),
+) -> StreamingResponse:
     """Stream LLM tokens over SSE while resolving server tools inline and handing off local tools."""
     db: SkillDB = request.app.state.db
     llm: LLMClient = request.app.state.llm
     settings = request.app.state.settings
 
-    system_msg = {"role": "system", "content": _build_system_prompt(payload)}
+    knox_id = (payload.knox_id or x_knox_id or "").strip()
+    extra_headers = _user_llm_headers(llm, knox_id)
+
+    system_msg = {"role": "system", "content": _build_system_prompt(payload, knox_id)}
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
 
     active_tools = (
@@ -418,6 +442,7 @@ async def chat_stream(request: Request, payload: ChatTurnRequest) -> StreamingRe
                     async for ev in llm.chat_completion_stream(
                         messages=working_messages,
                         tools=active_tools,
+                        extra_headers=extra_headers,
                     ):
                         if ev.get("type") == "delta":
                             yield _sse("delta", {"content": ev.get("content", "")})
@@ -427,6 +452,7 @@ async def chat_stream(request: Request, payload: ChatTurnRequest) -> StreamingRe
                     assistant_msg = await llm.chat_completion(
                         messages=working_messages,
                         tools=active_tools,
+                        extra_headers=extra_headers,
                     )
                     if assistant_msg.get("content"):
                         yield _sse("delta", {"content": assistant_msg["content"]})

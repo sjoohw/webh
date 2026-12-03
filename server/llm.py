@@ -18,6 +18,17 @@ class LLMClient:
     def __init__(self, settings: Settings):
         self.settings = settings
 
+    def build_user_headers(self, knox_id: Optional[str] = None) -> Dict[str, str]:
+        """Build per-user LLM headers with {knox_id} template substitution and KNOX ID header."""
+        kid = (knox_id or "").strip()
+        resolved: Dict[str, str] = {}
+        for k, v in self.settings.llm_custom_headers.items():
+            if "{knox_id}" in v:
+                resolved[k] = v.replace("{knox_id}", kid)
+        if kid and self.settings.llm_knox_id_header:
+            resolved[self.settings.llm_knox_id_header] = kid
+        return resolved
+
     def _build_headers(self, extra_headers: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         headers: Dict[str, str] = {"Content-Type": "application/json"}
         if self.settings.llm_api_key:

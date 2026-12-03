@@ -9,9 +9,11 @@
   const STORAGE_INSTALLED = "webh_harness_installed";
   const STORAGE_THEME = "webh_theme";
   const STORAGE_WORKSPACES = "webh_workspaces_v1";
+  const STORAGE_USER_CONFIG = "webh_user_config_v1";
 
   const state = {
     config: { app_title: "DVC/SRAM2 LLM for SPICE", agent_scheme: "myagent", server_url: location.origin, llm_model: "" },
+    userConfig: { knox_id: "", default_workspace: "", onboarded: false },
     workspaces: [],
     activeWorkspaceId: null,
     activeSessionId: null,
@@ -156,7 +158,124 @@
   function apiHeaders(extra = {}) {
     const headers = { "Content-Type": "application/json", ...extra };
     if (relay.userId) headers["X-Agent-User"] = relay.userId;
+    if (state.userConfig.knox_id) headers["X-Knox-Id"] = state.userConfig.knox_id;
     return headers;
+  }
+
+  // ---- Personal User Config (KNOX ID + Default Workspace) ----
+  function loadUserConfigLocal() {
+    try {
+      const raw = localStorage.getItem(STORAGE_USER_CONFIG);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        state.userConfig = {
+          knox_id: String(parsed.knox_id || "").trim(),
+          default_workspace: String(parsed.default_workspace || "").trim(),
+          onboarded: Boolean(parsed.onboarded),
+        };
+      }
+    } catch (_) {}
+    updateSettingsButtonUI();
+  }
+
+  function saveUserConfigLocal() {
+    try {
+      localStorage.setItem(STORAGE_USER_CONFIG, JSON.stringify(state.userConfig));
+    } catch (_) {}
+    updateSettingsButtonUI();
+  }
+
+  function updateSettingsButtonUI() {
+    const label = $("settingsBtnLabel");
+    const dot = $("settingsAlertDot");
+    if (!label || !dot) return;
+    if (state.userConfig.knox_id) {
+      label.textContent = state.userConfig.knox_id;
+      dot.classList.add("hidden");
+    } else {
+      label.textContent = "설정";
+      dot.classList.remove("hidden");
+    }
+  }
+
+  function openSettingsModal(isFirstUse = false) {
+    $("settingsModalTitle").textContent = isFirstUse
+      ? "처음 사용 설정 안내 (Notice)"
+      : "개인 설정 (Settings)";
+    $("firstUseNoticeBox").classList.toggle("hidden", !isFirstUse);
+    $("cfgKnoxId").value = state.userConfig.knox_id || "";
+    $("cfgWorkspacePath").value =
+      state.userConfig.default_workspace || $("workspaceInput").value.trim() || "";
+    $("settingsInstallSection").classList.toggle("hidden", relay.connected);
+    $("settingsConnectStatus").textContent = relay.connected
+      ? `연결됨 (${relay.userId})`
+      : "";
+    $("cfgSyncHint").innerHTML = relay.connected
+      ? `로컬 <code>${escapeHtml(relay.userConfig?.path || "~/.agent-harness/config.json")}</code>에 바로 저장됩니다.`
+      : `로컬 에이전트 연결 시 <code>~/.agent-harness/config.json</code>에 자동 동기화됩니다.`;
+    openModal("settingsModal");
+    if (!state.userConfig.knox_id) {
+      setTimeout(() => $("cfgKnoxId").focus(), 40);
+    }
+  }
+
+  async function saveSettingsFromModal() {
+    const knoxId = $("cfgKnoxId").value.trim();
+    const defaultWs = $("cfgWorkspacePath").value.trim();
+    if (!knoxId) {
+      showToast("KNOX ID를 입력해 주세요.");
+      $("cfgKnoxId").focus();
+      return;
+    }
+
+    state.userConfig.knox_id = knoxId;
+    state.userConfig.default_workspace = defaultWs;
+    state.userConfig.onboarded = true;
+    saveUserConfigLocal();
+
+    if (defaultWs) {
+      registerWorkspace(defaultWs, "", true);
+    }
+
+    if (relay.connected) {
+      try {
+        await relay.saveUserConfig({
+          knox_id: knoxId,
+          default_workspace: defaultWs,
+        });
+        showToast(`개인 설정(~/.agent-harness/config.json)에 KNOX ID '${knoxId}' 저장 완료`);
+      } catch (e) {
+        showToast(`브라우저 저장 완료 (로컬 config 저장 실패: ${e.message})`);
+      }
+    } else {
+      showToast(`KNOX ID '${knoxId}' 저장됨 (로컬 연결 시 ~/.agent-harness/config.json에 자동 반영)`);
+    }
+    closeModal("settingsModal");
+  }
+
+  async function syncPersonalConfigWithHarness(remoteCfg) {
+    const remoteKnox = String(remoteCfg?.knox_id || "").trim();
+    const remoteWs = String(remoteCfg?.default_workspace || "").trim();
+    const localKnox = state.userConfig.knox_id;
+    const localWs = state.userConfig.default_workspace;
+
+    if (localKnox && (localKnox !== remoteKnox || (localWs && localWs !== remoteWs))) {
+      // Browser has KNOX ID entered before connect -> persist into ~/.agent-harness/config.json
+      try {
+        await relay.saveUserConfig({
+          knox_id: localKnox,
+          default_workspace: localWs || remoteWs,
+        });
+      } catch (_) {}
+    } else if (!localKnox && remoteKnox) {
+      // Pull existing KNOX ID from ~/.agent-harness/config.json into browser
+      state.userConfig.knox_id = remoteKnox;
+      if (remoteWs && !state.userConfig.default_workspace) {
+        state.userConfig.default_workspace = remoteWs;
+      }
+      state.userConfig.onboarded = true;
+      saveUserConfigLocal();
+    }
   }
 
   // ---- Zero-Dependency Rich Markdown Renderer ----
@@ -667,6 +786,7 @@
     const installCmd = `curl -s ${state.config.server_url}/install.sh | bash`;
     $("installCmdText").textContent = installCmd;
     $("bannerInstallCmd").textContent = installCmd;
+    $("settingsInstallCmd").textContent = installCmd;
     $("modelMetaPill").textContent = state.config.llm_model ? `model: ${state.config.llm_model}` : "";
   }
 
@@ -706,10 +826,13 @@
       if (info.workspaceWarning) {
         showToast(`Workspace 경로 안내: ${info.workspaceWarning}`);
       }
-      $("skAuthorLabel").textContent = info.userId || "unknown";
+      $("skAuthorLabel").textContent = info.userId || state.userConfig.knox_id || "unknown";
       $("installBanner").classList.add("hidden");
+      $("settingsInstallSection").classList.add("hidden");
+      $("settingsConnectStatus").textContent = `연결됨 (${info.userId || "local"})`;
       stopAutoPolling();
       closeModal("installModal");
+      syncPersonalConfigWithHarness(info.userConfig);
       loadHubSkills();
       loadTop5();
     } else if (info.connecting) {
@@ -718,7 +841,8 @@
     } else {
       badge.classList.add("status-offline");
       txt.textContent = "LLM 미연결";
-      $("skAuthorLabel").textContent = "미연결";
+      $("skAuthorLabel").textContent = state.userConfig.knox_id || "미연결";
+      $("settingsInstallSection").classList.remove("hidden");
       if (!state.bannerDismissed) {
         $("installBanner").classList.remove("hidden");
       }
@@ -1178,6 +1302,7 @@
             messages: state.messages,
             workspace_path: relay.workspacePath || inputWorkspace,
             user_id: relay.userId,
+            knox_id: state.userConfig.knox_id || "",
             local_skills: relay.localSkills,
             explicit_skill: explicitForThisTurn,
             harness_connected: relay.connected,
@@ -1543,6 +1668,22 @@
     applyTheme(next);
   };
 
+  // Settings / First-Use Notice Modal
+  $("openSettingsBtn").onclick = () => openSettingsModal(!state.userConfig.knox_id);
+  $("saveSettingsBtn").onclick = saveSettingsFromModal;
+  $("settingsLaterBtn").onclick = () => {
+    state.userConfig.onboarded = true;
+    saveUserConfigLocal();
+  };
+  $("cfgKnoxId").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") saveSettingsFromModal();
+  });
+  $("settingsCopyCmdBtn").onclick = async () => {
+    const ok = await copyToClipboard($("settingsInstallCmd").textContent);
+    showToast(ok ? "설치 명령어를 복사했습니다. (Ctrl+V 붙여넣기 가능)" : "클립보드 복사에 실패했습니다.");
+  };
+  $("settingsConnectBtn").onclick = () => attemptSchemeConnect($("settingsConnectStatus"));
+
   // Skill Popup Button
   $("openSkillPopupBtn").onclick = () => {
     openModal("skillPopupModal");
@@ -1774,6 +1915,7 @@
   // ---- Boot ----
   (async () => {
     initTheme();
+    loadUserConfigLocal();
     loadWorkspacesState();
     const activeWs = getActiveWorkspace();
     const activeSess = getActiveSession();
@@ -1794,7 +1936,7 @@
       const ok = await relay.launchAndConnect(
         state.config.agent_scheme,
         state.config.server_url,
-        activeWs?.path || "",
+        activeWs?.path || state.userConfig.default_workspace || "",
         1
       );
       if (!ok && !state.bannerDismissed) {
@@ -1802,6 +1944,11 @@
       }
     } else if (!state.bannerDismissed) {
       $("installBanner").classList.remove("hidden");
+    }
+
+    // Show First-Use Notice & Settings modal automatically if user hasn't configured KNOX ID yet
+    if (!state.userConfig.onboarded || !state.userConfig.knox_id) {
+      openSettingsModal(true);
     }
   })();
 })();

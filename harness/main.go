@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const agentVersion = "1.1.0"
+const agentVersion = "1.2.0"
 
 type rpcRequest struct {
 	ID     string         `json:"id"`
@@ -273,12 +273,18 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			skills, _ := listLocalSkillMeta()
+			userCfg, cfgPath, _ := loadUserConfig()
 			result := map[string]any{
 				"user_id":        username,
 				"hostname":       hostname,
 				"workspace_path": workspacePath,
 				"version":        agentVersion,
 				"local_skills":   skills,
+				"user_config": map[string]any{
+					"knox_id":           userCfg.KnoxID,
+					"default_workspace": userCfg.DefaultWorkspace,
+					"path":              cfgPath,
+				},
 			}
 			if workspaceWarning != "" {
 				result["workspace_warning"] = workspaceWarning
@@ -356,6 +362,19 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			res, callErr = toolWriteFile(workspacePath, getStr(req.Params, "path"), getStr(req.Params, "content"))
 		case "tool.list_dir":
 			res, callErr = toolListDir(workspacePath, getStr(req.Params, "path"))
+		case "config.get":
+			userCfg, cfgPath, err := loadUserConfig()
+			if err != nil {
+				callErr = err
+			} else {
+				res = map[string]any{
+					"knox_id":           userCfg.KnoxID,
+					"default_workspace": userCfg.DefaultWorkspace,
+					"path":              cfgPath,
+				}
+			}
+		case "config.save":
+			res, callErr = saveUserConfig(req.Params)
 		case "skill.list_meta":
 			skills, err := listLocalSkillMeta()
 			if err != nil {

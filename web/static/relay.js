@@ -14,6 +14,7 @@ class HarnessRelay {
     this.version = "";
     this.workspacePath = "";
     this.workspaceWarning = "";
+    this.userConfig = { knox_id: "", default_workspace: "", path: "" };
     this.localSkills = [];
     this.pending = new Map();
     this.reqSeq = 1;
@@ -46,6 +47,7 @@ class HarnessRelay {
         version: this.version,
         workspacePath: this.workspacePath,
         workspaceWarning: this.workspaceWarning,
+        userConfig: this.userConfig,
         localSkills: this.localSkills,
       });
     }
@@ -126,6 +128,7 @@ class HarnessRelay {
           this.version = ready.version || "";
           this.workspacePath = ready.workspace_path || workspacePath;
           this.workspaceWarning = ready.workspace_warning || "";
+          this.userConfig = ready.user_config || { knox_id: "", default_workspace: "", path: "" };
           this.localSkills = ready.local_skills || [];
           settled = true;
           this._notify();
@@ -201,6 +204,18 @@ class HarnessRelay {
     this.workspaceWarning = "";
     this._notify();
     return res;
+  }
+
+  async getUserConfig() {
+    const res = await this.call("config.get", {});
+    this.userConfig = res || this.userConfig;
+    return this.userConfig;
+  }
+
+  async saveUserConfig(cfg) {
+    const res = await this.call("config.save", cfg);
+    this.userConfig = res || this.userConfig;
+    return this.userConfig;
   }
 
   async refreshLocalSkills() {

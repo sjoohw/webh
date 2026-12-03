@@ -34,9 +34,13 @@ class Settings:
         default_factory=lambda: float(os.getenv("LLM_TIMEOUT_SEC", "120"))
     )
     # Custom headers sent to the internal LLM API (JSON object string in env)
-    # Example: LLM_CUSTOM_HEADERS='{"X-Internal-Token":"abc","X-System-Id":"eda"}'
+    # Supports {knox_id} placeholder in values, e.g. {"X-User-Id":"{knox_id}"}
     llm_custom_headers: Dict[str, str] = field(
         default_factory=lambda: _parse_json_headers(os.getenv("LLM_CUSTOM_HEADERS", "{}"))
+    )
+    # Header name used to forward each user's personal KNOX ID to the internal LLM API
+    llm_knox_id_header: str = field(
+        default_factory=lambda: os.getenv("LLM_KNOX_ID_HEADER", "X-Knox-Id").strip()
     )
     llm_verify_ssl: bool = field(
         default_factory=lambda: os.getenv("LLM_VERIFY_SSL", "true").lower() not in ("0", "false", "no")
@@ -44,7 +48,7 @@ class Settings:
 
     # Local harness custom URL scheme (configurable by target system)
     agent_scheme: str = field(default_factory=lambda: os.getenv("AGENT_SCHEME", "myagent").strip())
-    agent_version: str = field(default_factory=lambda: os.getenv("AGENT_VERSION", "1.1.0").strip())
+    agent_version: str = field(default_factory=lambda: os.getenv("AGENT_VERSION", "1.2.0").strip())
     agent_bin_path: Path = field(
         default_factory=lambda: Path(
             os.getenv("AGENT_BIN_PATH", str(Path(__file__).resolve().parent.parent / "harness" / "agent-linux-amd64"))

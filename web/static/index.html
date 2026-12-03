@@ -36,6 +36,15 @@
       </div>
 
       <div class="topbar-right">
+        <button id="openSettingsBtn" class="btn btn-sm" title="초기 설정 및 KNOX ID 관리">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+          <span id="settingsBtnLabel">설정</span>
+          <span id="settingsAlertDot" class="alert-dot hidden" aria-hidden="true"></span>
+        </button>
+
         <button id="openSkillPopupBtn" class="btn btn-sm" title="내 로컬 스킬 및 인기 Skill Top 5 보기">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
@@ -223,6 +232,70 @@
           </div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <!-- Modal: First-Use Notice & Personal Settings (KNOX ID + Workspace + Setup) -->
+  <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="settingsModalTitle">초기 설정 안내 (Notice)</h2>
+          <p class="modal-sub">개인별 설정은 로컬 <code>~/.agent-harness/config.json</code>에 안전하게 저장됩니다.</p>
+        </div>
+        <button class="btn-icon modal-close" data-close="settingsModal" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div id="firstUseNoticeBox" class="notice-callout">
+          <div class="notice-badge">NOTICE</div>
+          <div class="notice-body">
+            <strong>처음 사용하시나요?</strong> 시작 전에 아래 <strong>KNOX ID</strong>를 입력해 개인 Config를 설정하고, 로컬 에이전트가 아직 미연결이라면 1회 설치를 진행해 주세요.
+          </div>
+        </div>
+
+        <div class="install-step">
+          <span class="step-num">01</span>
+          <div class="step-body">
+            <label class="form-row">
+              <span>KNOX ID <span class="required-mark">*</span></span>
+              <input id="cfgKnoxId" type="text" class="mono-input" placeholder="예: hong.gildong" autocomplete="off" spellcheck="false" />
+            </label>
+            <div id="cfgSyncHint" class="field-hint">개인 설정(<code>~/.agent-harness/config.json</code>)에 저장되며 사내 LLM API 호출 시 본인 식별에 사용됩니다.</div>
+          </div>
+        </div>
+
+        <div class="install-step">
+          <span class="step-num">02</span>
+          <div class="step-body">
+            <label class="form-row">
+              <span>기본 Workspace 경로 (선택)</span>
+              <input id="cfgWorkspacePath" type="text" class="mono-input" placeholder="예: /user/<계정>/work" spellcheck="false" />
+            </label>
+            <div class="field-hint">입력 시 좌측 Workspace 목록에 자동 등록됩니다. 나중에 좌측에서 여러 개 추가할 수 있습니다.</div>
+          </div>
+        </div>
+
+        <div id="settingsInstallSection" class="install-step">
+          <span class="step-num">03</span>
+          <div class="step-body">
+            <div class="step-title">로컬 에이전트 1회 설치 (<code>sudo</code> 불필요)</div>
+            <div class="code-copy-box">
+              <code id="settingsInstallCmd">curl -s /install.sh | bash</code>
+              <button id="settingsCopyCmdBtn" type="button" class="btn btn-xs">명령어 복사</button>
+            </div>
+            <div class="connect-actions">
+              <button id="settingsConnectBtn" type="button" class="btn btn-sm">설치 후 클릭</button>
+              <span id="settingsConnectStatus" class="field-hint"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="settingsLaterBtn" class="btn btn-ghost" data-close="settingsModal">나중에 하기</button>
+        <button id="saveSettingsBtn" class="btn btn-primary">설정 저장</button>
+      </div>
     </div>
   </div>
 

@@ -130,26 +130,40 @@ def _get_llm(request: Request) -> LLMClient:
     return request.app.state.llm
 
 
-def _resolve_user(header_user: Optional[str], body_user: Optional[str] = None) -> str:
+def _resolve_user(
+    header_user: Optional[str],
+    body_user: Optional[str] = None,
+    knox_id: Optional[str] = None,
+) -> str:
     h = (header_user or "").strip()
     b = (body_user or "").strip()
+    k = (knox_id or "").strip()
     if h and b and h != b:
         raise HTTPException(
             status_code=400,
             detail="접속 계정명과 요청 사용자 정보가 일치하지 않습니다.",
         )
-    user = h or b
+    user = h or b or k
     if not user:
         raise HTTPException(
             status_code=400,
-            detail="사용자 계정명(whoami)이 확인되지 않았습니다. 로컬 하네스를 먼저 연결해 주세요.",
+            detail="사용자 식별 정보(OS 계정명 또는 KNOX ID)가 확인되지 않았습니다. 설정에서 KNOX ID를 입력하거나 로컬 에이전트를 연결해 주세요.",
         )
     if not _USER_ID_RE.match(user):
         raise HTTPException(
             status_code=400,
-            detail="유효하지 않은 OS 계정명 형식입니다.",
+            detail="유효하지 않은 계정명/KNOX ID 형식입니다.",
         )
     return user
+
+
+def _llm_extra_headers(llm: Any, knox_id: Optional[str]) -> Optional[Dict[str, str]]:
+    kid = (knox_id or "").strip()
+    if not kid:
+        return None
+    if hasattr(llm, "build_user_headers"):
+        return llm.build_user_headers(kid) or None
+    return {"X-Knox-Id": kid}
 
 
 @router.get("")
@@ -191,8 +205,9 @@ def create_skill(
     request: Request,
     payload: SkillCreateRequest,
     x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    author = _resolve_user(x_agent_user, payload.author)
+    author = _resolve_user(x_agent_user, payload.author, x_knox_id)
     db = _get_db(request)
 
     meta, body = parse_frontmatter(payload.content_md)
@@ -239,8 +254,9 @@ def toggle_like(
     skill_id: int,
     payload: Optional[LikeRequest] = None,
     x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    user_id = _resolve_user(x_agent_user, payload.user_id if payload else None)
+    user_id = _resolve_user(x_agent_user, payload.user_id if payload else None, x_knox_id)
     db = _get_db(request)
     result = db.toggle_like(skill_id, user_id)
     if result is None:
@@ -259,11 +275,12 @@ async def extract_skill_from_chat(
     request: Request,
     payload: ExtractRequest,
     x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     if not payload.messages:
         raise HTTPException(status_code=400, detail="추출할 대화 내용이 비어 있습니다.")
 
-    author = (x_agent_user or payload.user_id or "anonymous").strip()
+    author = (x_agent_user or payload.user_id or x_knox_id or "anonymous").strip()
     transcript_lines: List[str] = []
     for msg in payload.messages:
         role = msg.get("role", "user")
@@ -285,6 +302,7 @@ async def extract_skill_from_chat(
                 },
             ],
             temperature=0.2,
+            extra_headers=_llm_extra_headers(llm, x_knox_id),
         )
         raw_md = (llm_msg.get("content") or "").strip()
         raw_md = re.sub(r"^```(?:markdown|md)?\s*\n", "", raw_md)
@@ -321,6 +339,7 @@ async def extract_skill_from_chat(
 async def parse_uploaded_markdown(
     request: Request,
     payload: ParseMdRequest,
+    x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     """Parse dropped .md file; auto-fill missing frontmatter via LLM or fallback."""
     cleaned_md = mask_sensitive_paths(payload.content_md)
@@ -347,6 +366,7 @@ async def parse_uploaded_markdown(
                     {"role": "user", "content": cleaned_md[:4000]},
                 ],
                 temperature=0.1,
+                extra_headers=_llm_extra_headers(llm, x_knox_id),
             )
             gen_meta, _ = parse_frontmatter((llm_msg.get("content") or "").strip())
             title = title or gen_meta.get("title") or ""

@@ -1,0 +1,528 @@
+"""Chat & 3-tier Tool Relay router (SSE streaming + Server tools + Local Harness tools)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from server.db import SkillDB
+from server.llm import LLMClient, LLMClientError
+
+router = APIRouter(prefix="/api/chat", tags=["chat"])
+
+SERVER_TOOL_NAMES = {"search_skill_hub", "get_hub_skill"}
+HYBRID_INSTALL_TOOL = "install_hub_skill"
+LOCAL_TOOL_NAMES = {"read_file", "write_file", "list_dir", "run_cmd", "load_skill", HYBRID_INSTALL_TOOL}
+
+TOOL_DEFINITIONS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "사용자 PC의 지정된 workspace_path 하위 파일 내용을 읽습니다.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "workspace_path 기준 상대 경로 (예: sim/test.sp)",
+                    }
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "사용자 PC의 지정된 workspace_path 하위에 파일을 생성하거나 수정합니다.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "workspace_path 기준 상대 경로"},
+                    "content": {"type": "string", "description": "저장할 전체 파일 내용"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_dir",
+            "description": "사용자 PC의 workspace_path 하위 디렉토리 파일 목록을 조회합니다.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "상대 경로 (비우면 workspace_path 루트)",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_cmd",
+            "description": "사용자 PC의 workspace_path에서 로그인 쉘 명령을 실행합니다.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "실행할 쉘 명령어"},
+                    "timeout_sec": {
+                        "type": "integer",
+                        "description": "최대 실행 시간(초), 기본 60초",
+                    },
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": "사용자 PC 로컬에 설치된 스킬의 전체 SKILL.md 본문을 불러옵니다. 시스템 프롬프트의 로컬 스킬 목록 중 현재 작업에 유용한 스킬이 있으면 먼저 호출하세요.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string", "description": "로컬 스킬의 slug(name)"}
+                },
+                "required": ["slug"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_skill_hub",
+            "description": "사내 공용 Skill Hub에서 키워드로 스킬을 검색합니다. 사용자가 Hub에 관련 스킬이 있는지 찾거나 추천을 요청할 때 호출하세요.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "검색 키워드"},
+                    "sort": {
+                        "type": "string",
+                        "enum": ["popular", "recent"],
+                        "description": "정렬 기준 (popular: 좋아요순, recent: 최신순)",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_hub_skill",
+            "description": "사내 공용 Skill Hub의 특정 스킬(skill_id) 상세 본문(SKILL.md)을 조회합니다.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "skill_id": {"type": "integer", "description": "Skill Hub의 스킬 ID"}
+                },
+                "required": ["skill_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": HYBRID_INSTALL_TOOL,
+            "description": "사내 공용 Skill Hub의 특정 스킬(skill_id)을 사용자 PC의 로컬 스킬(~/.agent-harness/skills/)에 즉시 설치합니다. 사용자가 Hub 스킬 설치를 원할 때 호출하세요.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "skill_id": {"type": "integer", "description": "설치할 Skill Hub 스킬 ID"}
+                },
+                "required": ["skill_id"],
+            },
+        },
+    },
+]
+
+
+class LocalSkillMeta(BaseModel):
+    slug: str
+    title: str = ""
+    description: str = ""
+
+
+class ExplicitSkillPayload(BaseModel):
+    slug: str
+    title: str = ""
+    content_md: str
+
+
+class ChatTurnRequest(BaseModel):
+    messages: List[Dict[str, Any]] = Field(default_factory=list)
+    workspace_path: str = ""
+    user_id: str = ""
+    local_skills: List[LocalSkillMeta] = Field(default_factory=list)
+    explicit_skill: Optional[ExplicitSkillPayload] = None
+    harness_connected: bool = False
+
+
+def _build_system_prompt(payload: ChatTurnRequest) -> str:
+    lines = [
+        "당신은 사내 폐쇄망 RHEL 8 엔지니어링 워크플로우를 지원하는 LLM 에이전트입니다.",
+        f"- 접속 사용자: {payload.user_id or '미연결'}",
+        f"- 현재 작업 경로(Workspace): {payload.workspace_path or '미지정'}",
+        "- 파일 읽기/쓰기 및 명령 실행은 반드시 로컬 툴(read_file, write_file, list_dir, run_cmd)을 통해 사용자 PC에서 수행합니다.",
+        "- 사내 공용 Skill Hub 탐색 요청이 오면 search_skill_hub, get_hub_skill 툴을 사용해 정확한 ID·제목·작성자·좋아요 수를 안내하고, 사용자가 설치를 원하면 install_hub_skill(skill_id) 툴로 즉시 로컬에 설치해 주세요.",
+    ]
+
+    if payload.local_skills:
+        lines.append("\n## 사용자 PC에 설치된 로컬 스킬 목록 (Progressive Disclosure)")
+        lines.append(
+            "아래 스킬 중 현재 작업과 관련이 있으면 스스로 `load_skill(slug)` 툴을 호출해 본문을 읽고 절차를 따르세요:"
+        )
+        for sk in payload.local_skills:
+            desc = sk.description or sk.title
+            lines.append(f"- `{sk.slug}`: {desc}")
+
+    if payload.explicit_skill:
+        lines.append(f"\n## 사용자가 명시적으로 호출한 스킬 (/{payload.explicit_skill.slug})")
+        lines.append(payload.explicit_skill.content_md)
+
+    return "\n".join(lines)
+
+
+def _parse_tool_args(raw_args: Any) -> Dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return raw_args
+    try:
+        parsed = json.loads(raw_args or "{}")
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, json.JSONDecodeError):
+        return {}
+
+
+def _execute_server_tool(db: SkillDB, name: str, args: Dict[str, Any]) -> str:
+    if name == "search_skill_hub":
+        query = str(args.get("query", "")).strip()
+        sort = str(args.get("sort", "popular"))
+        items = db.list_skills(query=query, sort=sort, limit=10)
+        summary = [
+            {
+                "id": it["id"],
+                "slug": it["slug"],
+                "title": it["title"],
+                "description": it["description"],
+                "tags": it["tags"],
+                "author": it["author"],
+                "like_count": it["like_count"],
+            }
+            for it in items
+        ]
+        return json.dumps({"count": len(summary), "skills": summary}, ensure_ascii=False)
+
+    if name == "get_hub_skill":
+        try:
+            skill_id = int(args.get("skill_id"))
+        except (TypeError, ValueError):
+            return json.dumps({"error": "유효한 skill_id(정수)가 필요합니다."}, ensure_ascii=False)
+        item = db.get_skill(skill_id)
+        if not item:
+            return json.dumps({"error": f"skill_id={skill_id} 스킬을 찾을 수 없습니다."}, ensure_ascii=False)
+        return json.dumps(item, ensure_ascii=False)
+
+    return json.dumps({"error": f"알 수 없는 서버 툴: {name}"}, ensure_ascii=False)
+
+
+def _partition_tool_calls(
+    db: SkillDB, tool_calls: List[Dict[str, Any]]
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Tuple[Dict[str, Any], str]]]:
+    """Split LLM tool calls into server tools, local tools (including resolved hub installs), and immediate server errors."""
+    server_calls: List[Dict[str, Any]] = []
+    local_calls: List[Dict[str, Any]] = []
+    immediate_errors: List[Tuple[Dict[str, Any], str]] = []
+
+    for tc in tool_calls:
+        fn = tc.get("function") or {}
+        fn_name = fn.get("name", "")
+        if fn_name in SERVER_TOOL_NAMES:
+            server_calls.append(tc)
+        elif fn_name == HYBRID_INSTALL_TOOL:
+            parsed_args = _parse_tool_args(fn.get("arguments", "{}"))
+            try:
+                skill_id = int(parsed_args.get("skill_id"))
+            except (TypeError, ValueError):
+                immediate_errors.append(
+                    (tc, json.dumps({"error": "유효한 skill_id(정수)가 필요합니다."}, ensure_ascii=False))
+                )
+                continue
+            item = db.get_skill(skill_id)
+            if not item:
+                immediate_errors.append(
+                    (tc, json.dumps({"error": f"skill_id={skill_id} 스킬을 Hub에서 찾을 수 없습니다."}, ensure_ascii=False))
+                )
+                continue
+            # Forward resolved skill payload to browser so harness saves via skill.save without LLM re-emitting content_md
+            local_calls.append(
+                {
+                    "id": tc.get("id", ""),
+                    "type": "function",
+                    "function": {
+                        "name": HYBRID_INSTALL_TOOL,
+                        "arguments": json.dumps(
+                            {
+                                "skill_id": item["id"],
+                                "slug": item["slug"],
+                                "title": item["title"],
+                                "content_md": item["content_md"],
+                            },
+                            ensure_ascii=False,
+                        ),
+                    },
+                }
+            )
+        else:
+            local_calls.append(tc)
+
+    return server_calls, local_calls, immediate_errors
+
+
+def _sse(event: str, data: Dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@router.post("/turn")
+async def chat_turn(request: Request, payload: ChatTurnRequest) -> Dict[str, Any]:
+    """Run one LLM turn (non-streaming JSON); resolve server tools inline and return local tool calls for Browser Relay."""
+    db: SkillDB = request.app.state.db
+    llm: LLMClient = request.app.state.llm
+    settings = request.app.state.settings
+
+    system_msg = {"role": "system", "content": _build_system_prompt(payload)}
+    working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
+
+    active_tools = (
+        TOOL_DEFINITIONS
+        if payload.harness_connected
+        else [t for t in TOOL_DEFINITIONS if t["function"]["name"] in SERVER_TOOL_NAMES]
+    )
+
+    server_tool_logs: List[Dict[str, Any]] = []
+    appended_messages: List[Dict[str, Any]] = []
+
+    for _ in range(settings.max_server_tool_hops):
+        try:
+            assistant_msg = await llm.chat_completion(
+                messages=working_messages,
+                tools=active_tools,
+            )
+        except LLMClientError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        tool_calls = assistant_msg.get("tool_calls") or []
+        if not tool_calls:
+            return {
+                "status": "done",
+                "assistant_message": assistant_msg,
+                "appended_messages": appended_messages + [assistant_msg],
+                "server_tool_logs": server_tool_logs,
+            }
+
+        server_calls, local_calls, immediate_errors = _partition_tool_calls(db, tool_calls)
+
+        working_messages.append(assistant_msg)
+        appended_messages.append(assistant_msg)
+
+        for tc, err_json in immediate_errors:
+            fn_name = (tc.get("function") or {}).get("name", "")
+            tool_msg = {
+                "role": "tool",
+                "tool_call_id": tc.get("id", ""),
+                "name": fn_name,
+                "content": err_json,
+            }
+            working_messages.append(tool_msg)
+            appended_messages.append(tool_msg)
+            server_tool_logs.append({"tool": fn_name, "arguments": {}, "result": err_json})
+
+        for tc in server_calls:
+            fn = tc.get("function") or {}
+            fn_name = fn.get("name", "")
+            parsed_args = _parse_tool_args(fn.get("arguments", "{}"))
+            result_str = _execute_server_tool(db, fn_name, parsed_args)
+            tool_msg = {
+                "role": "tool",
+                "tool_call_id": tc.get("id", ""),
+                "name": fn_name,
+                "content": result_str,
+            }
+            working_messages.append(tool_msg)
+            appended_messages.append(tool_msg)
+            server_tool_logs.append(
+                {
+                    "tool": fn_name,
+                    "arguments": parsed_args,
+                    "result": result_str,
+                }
+            )
+
+        if local_calls:
+            return {
+                "status": "tool_calls",
+                "assistant_message": assistant_msg,
+                "local_tool_calls": local_calls,
+                "appended_messages": appended_messages,
+                "server_tool_logs": server_tool_logs,
+            }
+
+    return {
+        "status": "done",
+        "assistant_message": {
+            "role": "assistant",
+            "content": "서버 툴 최대 호출 횟수에 도달했습니다. 질문을 더 구체적으로 입력해 주세요.",
+        },
+        "appended_messages": appended_messages,
+        "server_tool_logs": server_tool_logs,
+    }
+
+
+@router.post("/stream")
+async def chat_stream(request: Request, payload: ChatTurnRequest) -> StreamingResponse:
+    """Stream LLM tokens over SSE while resolving server tools inline and handing off local tools."""
+    db: SkillDB = request.app.state.db
+    llm: LLMClient = request.app.state.llm
+    settings = request.app.state.settings
+
+    system_msg = {"role": "system", "content": _build_system_prompt(payload)}
+    working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
+
+    active_tools = (
+        TOOL_DEFINITIONS
+        if payload.harness_connected
+        else [t for t in TOOL_DEFINITIONS if t["function"]["name"] in SERVER_TOOL_NAMES]
+    )
+
+    async def event_generator() -> AsyncIterator[str]:
+        server_tool_logs: List[Dict[str, Any]] = []
+        appended_messages: List[Dict[str, Any]] = []
+
+        for _ in range(settings.max_server_tool_hops):
+            yield _sse("status", {"stage": "thinking", "label": "사내 LLM 추론 중..."})
+
+            assistant_msg: Optional[Dict[str, Any]] = None
+            try:
+                if hasattr(llm, "chat_completion_stream"):
+                    async for ev in llm.chat_completion_stream(
+                        messages=working_messages,
+                        tools=active_tools,
+                    ):
+                        if ev.get("type") == "delta":
+                            yield _sse("delta", {"content": ev.get("content", "")})
+                        elif ev.get("type") == "message":
+                            assistant_msg = ev.get("message") or {}
+                else:
+                    assistant_msg = await llm.chat_completion(
+                        messages=working_messages,
+                        tools=active_tools,
+                    )
+                    if assistant_msg.get("content"):
+                        yield _sse("delta", {"content": assistant_msg["content"]})
+            except LLMClientError as exc:
+                yield _sse("error", {"detail": str(exc)})
+                return
+
+            assistant_msg = assistant_msg or {"role": "assistant", "content": ""}
+            tool_calls = assistant_msg.get("tool_calls") or []
+            if not tool_calls:
+                yield _sse(
+                    "done",
+                    {
+                        "assistant_message": assistant_msg,
+                        "appended_messages": appended_messages + [assistant_msg],
+                        "server_tool_logs": server_tool_logs,
+                    },
+                )
+                return
+
+            server_calls, local_calls, immediate_errors = _partition_tool_calls(db, tool_calls)
+            working_messages.append(assistant_msg)
+            appended_messages.append(assistant_msg)
+
+            for tc, err_json in immediate_errors:
+                fn_name = (tc.get("function") or {}).get("name", "")
+                tool_msg = {
+                    "role": "tool",
+                    "tool_call_id": tc.get("id", ""),
+                    "name": fn_name,
+                    "content": err_json,
+                }
+                working_messages.append(tool_msg)
+                appended_messages.append(tool_msg)
+                log_entry = {"tool": fn_name, "arguments": {}, "result": err_json}
+                server_tool_logs.append(log_entry)
+                yield _sse("server_tool_result", log_entry)
+
+            for tc in server_calls:
+                fn = tc.get("function") or {}
+                fn_name = fn.get("name", "")
+                parsed_args = _parse_tool_args(fn.get("arguments", "{}"))
+                yield _sse(
+                    "status",
+                    {
+                        "stage": "server_tool",
+                        "tool": fn_name,
+                        "label": f"Skill Hub 조회 중 ({fn_name})...",
+                    },
+                )
+                result_str = _execute_server_tool(db, fn_name, parsed_args)
+                tool_msg = {
+                    "role": "tool",
+                    "tool_call_id": tc.get("id", ""),
+                    "name": fn_name,
+                    "content": result_str,
+                }
+                working_messages.append(tool_msg)
+                appended_messages.append(tool_msg)
+                log_entry = {
+                    "tool": fn_name,
+                    "arguments": parsed_args,
+                    "result": result_str,
+                }
+                server_tool_logs.append(log_entry)
+                yield _sse("server_tool_result", log_entry)
+
+            if local_calls:
+                yield _sse(
+                    "tool_calls",
+                    {
+                        "assistant_message": assistant_msg,
+                        "local_tool_calls": local_calls,
+                        "appended_messages": appended_messages,
+                        "server_tool_logs": server_tool_logs,
+                    },
+                )
+                return
+
+        yield _sse(
+            "done",
+            {
+                "assistant_message": {
+                    "role": "assistant",
+                    "content": "서버 툴 최대 호출 횟수에 도달했습니다. 질문을 더 구체적으로 입력해 주세요.",
+                },
+                "appended_messages": appended_messages,
+                "server_tool_logs": server_tool_logs,
+            },
+        )
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )

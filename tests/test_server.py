@@ -1,0 +1,253 @@
+"""Automated integration tests for Central FastAPI Server, SQLite WAL/FTS5, SSE Stream, Masking, and Tool Relay."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from server.config import Settings
+from server.main import create_app
+
+
+class FakeLLMClient:
+    """Deterministic fake LLM client for verifying server/local tool relay, SSE streaming, and extraction."""
+
+    def __init__(self):
+        self.calls = []
+        self.scripted_responses = []
+
+    async def chat_completion(self, *, messages, tools=None, temperature=0.2, extra_headers=None):
+        self.calls.append({"messages": messages, "tools": tools})
+        if self.scripted_responses:
+            return self.scripted_responses.pop(0)
+        return {"role": "assistant", "content": "기본 응답입니다."}
+
+
+class TestWebHarnessPlatform(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmpdir.name) / "test_hub.db"
+        cfg = Settings(
+            db_path=db_path,
+            agent_scheme="webhagent",
+            llm_custom_headers={"X-Internal-Test": "secret-hdr"},
+            server_public_url="https://webh.internal",
+        )
+        self.app = create_app(cfg)
+        self.fake_llm = FakeLLMClient()
+        self.app.state.llm = self.fake_llm
+        self.client = TestClient(self.app)
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_csp_headers_and_config_and_scripts(self):
+        r = self.client.get("/")
+        self.assertEqual(r.status_code, 200)
+        csp = r.headers.get("content-security-policy", "")
+        self.assertIn("ws://127.0.0.1:*", csp)
+
+        cfg = self.client.get("/api/config").json()
+        self.assertEqual(cfg["agent_scheme"], "webhagent")
+        self.assertEqual(cfg["server_url"], "https://webh.internal")
+
+        install_sh = self.client.get("/install.sh").text
+        self.assertIn("https://webh.internal", install_sh)
+        self.assertIn("webhagent", install_sh)
+
+        launcher_sh = self.client.get("/launcher.sh").text
+        self.assertIn("umask 077", launcher_sh)
+        self.assertIn("-server-url", launcher_sh)
+        # Ensure launcher.sh does NOT block on curl while holding token in argv
+        self.assertNotIn("curl -fsSL", launcher_sh)
+
+    def test_skill_hub_crud_toggle_like_top5_tags_and_fts5_search(self):
+        created_ids = []
+        for i in range(1, 7):
+            resp = self.client.post(
+                "/api/skills",
+                headers={"X-Agent-User": f"eng_{i}"},
+                json={
+                    "title": f"HSPICE Debug Skill {i}",
+                    "description": f"Transient convergence guide number {i}",
+                    "tags": ["hspice", f"tag{i}"],
+                    "content_md": f"## 절차\n/user/eng_{i}/sim/run.sp 실행 확인 (서버 10.20.30.{i})",
+                },
+            )
+            self.assertEqual(resp.status_code, 201)
+            data = resp.json()
+            self.assertEqual(data["author"], f"eng_{i}")
+            # Verify personal path & private IP masking and version field
+            self.assertIn("<WORKSPACE_PATH>/sim/run.sp", data["content_md"])
+            self.assertIn("<INTERNAL_IP>", data["content_md"])
+            self.assertIn("version: 1.0", data["content_md"])
+            self.assertNotIn(f"/user/eng_{i}", data["content_md"])
+            self.assertNotIn(f"10.20.30.{i}", data["content_md"])
+            created_ids.append(data["id"])
+
+        # Reject mismatched header vs body author
+        bad = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "title": "Spoof Attempt",
+                "description": "Should fail",
+                "content_md": "test",
+                "author": "bob",
+            },
+        )
+        self.assertEqual(bad.status_code, 400)
+
+        # Like toggle
+        s3 = created_ids[2]
+        r1 = self.client.post(f"/api/skills/{s3}/like", headers={"X-Agent-User": "alice"}).json()
+        self.assertTrue(r1["liked"])
+        self.assertEqual(r1["like_count"], 1)
+
+        r2 = self.client.post(f"/api/skills/{s3}/like", headers={"X-Agent-User": "alice"}).json()
+        self.assertFalse(r2["liked"])
+        self.assertEqual(r2["like_count"], 0)
+
+        self.client.post(f"/api/skills/{s3}/like", headers={"X-Agent-User": "alice"})
+        self.client.post(f"/api/skills/{s3}/like", headers={"X-Agent-User": "bob"})
+        self.client.post(f"/api/skills/{created_ids[0]}/like", headers={"X-Agent-User": "bob"})
+
+        # Top 5 check
+        top5 = self.client.get("/api/skills/top5", headers={"X-Agent-User": "alice"}).json()["items"]
+        self.assertEqual(len(top5), 5)
+        self.assertEqual(top5[0]["id"], s3)
+        self.assertEqual(top5[0]["like_count"], 2)
+        self.assertTrue(top5[0]["liked_by_me"])
+
+        # Popular tags endpoint & exact tag filter (json_each)
+        tags = self.client.get("/api/skills/tags").json()["items"]
+        self.assertTrue(any(t["tag"] == "hspice" and t["count"] == 6 for t in tags))
+        tagged = self.client.get("/api/skills", params={"tag": "tag3"}).json()["items"]
+        self.assertEqual(len(tagged), 1)
+        self.assertEqual(tagged[0]["id"], s3)
+
+        # FTS5 Search check
+        found = self.client.get("/api/skills", params={"q": "convergence"}).json()["items"]
+        self.assertEqual(len(found), 6)
+
+    def test_chat_server_tool_local_relay_and_install_hub_skill(self):
+        created = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "kim_dev"},
+            json={
+                "title": "DC Sweep Guide",
+                "description": "DC sweep convergence tuning",
+                "tags": ["hspice", "dc"],
+                "content_md": "## 절차\n.option GMINDC=1e-11",
+            },
+        ).json()
+        hub_id = created["id"]
+
+        # 1) LLM calls server tool search_skill_hub, then install_hub_skill(skill_id)
+        self.fake_llm.scripted_responses = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_srv_1",
+                        "type": "function",
+                        "function": {
+                            "name": "search_skill_hub",
+                            "arguments": json.dumps({"query": "DC Sweep"}),
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_install_1",
+                        "type": "function",
+                        "function": {
+                            "name": "install_hub_skill",
+                            "arguments": json.dumps({"skill_id": hub_id}),
+                        },
+                    }
+                ],
+            },
+        ]
+
+        res = self.client.post(
+            "/api/chat/turn",
+            json={
+                "messages": [{"role": "user", "content": "Hub에서 DC Sweep 스킬 찾아서 내 PC에 설치해줘"}],
+                "workspace_path": "/user/kim_dev/work",
+                "user_id": "kim_dev",
+                "local_skills": [],
+                "harness_connected": True,
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["status"], "tool_calls")
+        self.assertEqual(len(body["server_tool_logs"]), 1)
+        self.assertEqual(body["server_tool_logs"][0]["tool"], "search_skill_hub")
+        self.assertEqual(body["local_tool_calls"][0]["function"]["name"], "install_hub_skill")
+        install_args = json.loads(body["local_tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(install_args["slug"], "dc-sweep-guide")
+        self.assertIn("GMINDC=1e-11", install_args["content_md"])
+
+    def test_chat_sse_stream_endpoint(self):
+        self.fake_llm.scripted_responses = [
+            {"role": "assistant", "content": "SSE 스트리밍 응답 테스트입니다."}
+        ]
+        res = self.client.post(
+            "/api/chat/stream",
+            json={
+                "messages": [{"role": "user", "content": "안녕"}],
+                "harness_connected": False,
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("text/event-stream", res.headers.get("content-type", ""))
+        self.assertIn("event: status", res.text)
+        self.assertIn("event: delta", res.text)
+        self.assertIn("SSE 스트리밍 응답 테스트입니다.", res.text)
+        self.assertIn("event: done", res.text)
+
+    def test_extract_skill_masks_personal_paths_ips_and_secrets(self):
+        self.fake_llm.scripted_responses = [
+            {
+                "role": "assistant",
+                "content": (
+                    "---\n"
+                    "name: sim-check\n"
+                    "title: 시뮬레이션 점검\n"
+                    "description: 넷리스트 에러 점검 절차\n"
+                    "tags: [hspice, check]\n"
+                    "---\n\n"
+                    "## 절차\n1. /user/hong_gildong/sim/test.sp 확인\n"
+                    "2. 192.168.10.25 서버 접속 시 api_key=supersecret12345 사용\n"
+                ),
+            }
+        ]
+        res = self.client.post(
+            "/api/skills/extract",
+            headers={"X-Agent-User": "hong_gildong"},
+            json={"messages": [{"role": "user", "content": "/user/hong_gildong/sim/test.sp 확인해줘"}]},
+        )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["slug"], "sim-check")
+        self.assertIn("<WORKSPACE_PATH>/sim/test.sp", data["content_md"])
+        self.assertIn("<INTERNAL_IP>", data["content_md"])
+        self.assertIn("api_key=<SECRET>", data["content_md"])
+        self.assertNotIn("/user/hong_gildong", data["content_md"])
+        self.assertNotIn("192.168.10.25", data["content_md"])
+        self.assertNotIn("supersecret12345", data["content_md"])
+
+
+if __name__ == "__main__":
+    unittest.main()

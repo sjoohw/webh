@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Internal LLM Agent &amp; Skill Hub</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="7" height="7" rx="1.5"/>
+              <rect x="14" y="3" width="7" height="7" rx="1.5"/>
+              <rect x="3" y="14" width="7" height="7" rx="1.5"/>
+              <path d="M14 17.5h7M17.5 14v7"/>
+            </svg>
+          </span>
+          <span id="appTitle" class="brand-name">LLM Agent &amp; Skill Hub</span>
+        </div>
+
+        <div class="workspace-control" id="workspaceBox">
+          <span class="workspace-label">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+            </svg>
+            Workspace
+          </span>
+          <input id="workspaceInput" type="text" spellcheck="false" placeholder="/user/<계정>/work" />
+          <button id="applyWorkspaceBtn" class="btn btn-xs" title="작업 경로 고정">적용</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="harnessBadge" class="status-pill status-offline" title="로컬 하네스 연결 및 설치 관리">
+          <span class="status-indicator" aria-hidden="true"></span>
+          <span id="harnessStatusText">하네스 미연결</span>
+        </button>
+
+        <button id="themeToggleBtn" class="btn-icon" title="라이트/다크 테마 전환" aria-label="테마 전환">
+          <svg id="themeIconSun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="hidden">
+            <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <svg id="themeIconMoon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+        </button>
+
+        <button id="extractSkillBtn" class="btn btn-primary">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v12M5 10l7-7 7 7"/><path d="M4 21h16"/>
+          </svg>
+          현재 대화 Skill화
+        </button>
+      </div>
+    </header>
+
+    <!-- Unobtrusive 1-Line Install Banner (visible when local harness is offline) -->
+    <div id="installBanner" class="install-banner hidden">
+      <div class="banner-left">
+        <span class="banner-tag">LOCAL HARNESS</span>
+        <span class="banner-text">본인 RHEL 8 계정에서 파일 작업·명령 실행을 쓰려면 1회 설치하세요 (<code>sudo</code> 불필요):</span>
+        <code id="bannerInstallCmd" class="banner-code">curl -s /install.sh | bash</code>
+      </div>
+      <div class="banner-actions">
+        <button id="bannerCopyBtn" class="btn btn-xs">명령어 복사</button>
+        <button id="bannerConnectBtn" class="btn btn-xs btn-primary">이미 설치됨 · 연결</button>
+        <button id="bannerDismissBtn" class="btn-icon" title="배너 닫기" aria-label="배너 닫기">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Main Body -->
+    <div class="main-layout">
+      <!-- Left Sidebar -->
+      <aside class="sidebar">
+        <section class="sidebar-section">
+          <div class="section-head">
+            <div class="section-title-group">
+              <h3>LOCAL SKILLS</h3>
+              <span id="localSkillsCount" class="count-pill">0</span>
+            </div>
+            <button id="refreshLocalSkillsBtn" class="btn-icon" title="로컬 스킬 새로고침" aria-label="로컬 스킬 새로고침">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
+              </svg>
+            </button>
+          </div>
+          <ul id="localSkillsList" class="compact-list">
+            <li class="empty-hint">로컬 하네스를 연결하면 <code>~/.agent-harness/skills</code> 목록이 표시됩니다.</li>
+          </ul>
+        </section>
+
+        <section class="sidebar-section">
+          <div class="section-head">
+            <div class="section-title-group">
+              <h3>TOP 5 HUB</h3>
+            </div>
+            <button id="refreshTop5Btn" class="btn-icon" title="인기 스킬 새로고침" aria-label="인기 스킬 새로고침">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
+              </svg>
+            </button>
+          </div>
+          <ul id="top5List" class="compact-list">
+            <li class="empty-hint">불러오는 중...</li>
+          </ul>
+        </section>
+      </aside>
+
+      <!-- Center Main Workspace -->
+      <main class="workspace-main">
+        <nav class="tabs" role="tablist">
+          <button class="tab-btn active" data-tab="chat" role="tab" aria-selected="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+            </svg>
+            Agent 채팅
+          </button>
+          <button class="tab-btn" data-tab="hub" role="tab" aria-selected="false">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+            </svg>
+            공용 Skill Hub
+            <span id="hubCountBadge" class="tab-count">0</span>
+          </button>
+          <div class="tabs-spacer"></div>
+          <span id="modelMetaPill" class="model-pill"></span>
+        </nav>
+
+        <!-- Chat Tab -->
+        <section id="tab-chat" class="tab-panel active">
+          <div id="chatMessages" class="chat-messages">
+            <div id="chatWelcome" class="chat-welcome">
+              <div class="welcome-eyebrow">RHEL 8 AIR-GAPPED AGENT WORKBENCH</div>
+              <h1 class="welcome-title">로컬 워크스페이스에서 바로 작업하고,<br/>노하우를 팀의 Skill로 남기세요.</h1>
+              <p class="welcome-desc">
+                모든 파일 입출력과 쉘 명령은 중앙 서버가 아닌 본인 RHEL 8 계정의 지정 Workspace 내부에서만 실행됩니다.
+                채팅창에 <code>/</code>를 입력해 로컬 스킬을 호출하거나, Hub에서 검증된 절차를 검색·설치할 수 있습니다.
+              </p>
+              <div class="starter-grid">
+                <button class="starter-card" data-prompt="현재 workspace 디렉토리 구조를 확인하고 주요 설정 파일을 요약해줘">
+                  <span class="starter-tag">WORKSPACE</span>
+                  <span class="starter-text">현재 작업 디렉토리 구조 분석 및 주요 파일 요약</span>
+                </button>
+                <button class="starter-card" data-prompt="공용 Skill Hub에서 HSPICE 수렴 오류 관련 스킬이 있는지 찾아보고 요약해줘">
+                  <span class="starter-tag">SKILL HUB</span>
+                  <span class="starter-text">Hub에서 관련 엔지니어링 스킬 검색 및 로컬 설치</span>
+                </button>
+                <button class="starter-card" data-prompt="최근 실행 로그(.lis 또는 .log)에서 에러와 경고 원인을 찾아 해결 방안을 정리해줘">
+                  <span class="starter-tag">DIAGNOSTICS</span>
+                  <span class="starter-text">시뮬레이션 로그 에러 추적 및 원인 분석</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="chat-composer-wrap">
+            <div class="chat-composer">
+              <div id="activeSkillChip" class="active-skill-chip hidden">
+                <span class="chip-prefix">SKILL</span>
+                <span id="activeSkillLabel"></span>
+                <button id="clearActiveSkillBtn" class="btn-icon" title="스킬 해제" aria-label="스킬 해제">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                </button>
+              </div>
+              <div id="slashMenu" class="slash-menu hidden" role="listbox"></div>
+              <div class="composer-box">
+                <textarea id="chatInput" rows="2" placeholder="요청을 입력하세요... (/ 입력 시 로컬 스킬 자동완성, Shift+Enter 줄바꿈)"></textarea>
+                <div class="composer-toolbar">
+                  <div class="composer-hints">
+                    <button id="clearChatBtn" class="btn-text" title="대화 내용 초기화">대화 초기화</button>
+                    <span class="hint-sep">·</span>
+                    <span class="hint-key"><code>/</code> 스킬 호출</span>
+                  </div>
+                  <div class="composer-btns">
+                    <button id="stopBtn" class="btn btn-danger btn-sm hidden">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+                      중단
+                    </button>
+                    <button id="sendBtn" class="btn btn-primary btn-sm">
+                      전송
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 5l7 7-7 7"/></svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Skill Hub Tab -->
+        <section id="tab-hub" class="tab-panel">
+          <div class="hub-container">
+            <div class="hub-toolbar">
+              <div class="search-wrap">
+                <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/>
+                </svg>
+                <input id="hubSearchInput" type="search" placeholder="스킬 제목, 설명, 태그, 본문 검색 (FTS5)..." />
+              </div>
+
+              <div class="segmented" role="group" aria-label="정렬 기준">
+                <button class="seg-btn active" data-sort="popular">인기순</button>
+                <button class="seg-btn" data-sort="recent">최신순</button>
+              </div>
+
+              <button id="newSkillBtn" class="btn btn-primary btn-sm">+ 직접 등록</button>
+            </div>
+
+            <div id="hubTagBar" class="tag-filter-bar hidden"></div>
+
+            <div id="dropZone" class="drop-zone">
+              <input id="mdFileInput" type="file" accept=".md,text/markdown" class="hidden" />
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+              <span>기존 <strong>.md</strong> 스킬 파일을 끌어다 놓거나 <button id="browseMdBtn" class="link-btn">파일 선택</button>으로 업로드하세요 (Frontmatter 누락 시 LLM 자동 보완)</span>
+            </div>
+
+            <div id="hubCards" class="hub-grid"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal: Skill Extraction / Upload Editor -->
+  <div id="skillModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="skillModalTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h2 id="skillModalTitle">대화 Skill화 &amp; 저장</h2>
+          <p class="modal-sub">민감한 개인 경로와 내부 IP가 자동 마스킹되었는지 저장 전 최종 확인하세요.</p>
+        </div>
+        <button class="btn-icon modal-close" data-close="skillModal" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid">
+          <label>
+            제목 (Title)
+            <input id="skTitle" type="text" placeholder="예: HSPICE Transient 수렴 오류 디버깅" />
+          </label>
+          <label>
+            슬러그 (Slug / 파일명)
+            <input id="skSlug" type="text" placeholder="hspice-transient-debug" class="mono-input" />
+          </label>
+        </div>
+        <label class="form-row">
+          설명 (Description — LLM 자율 로드 판단 기준)
+          <input id="skDesc" type="text" placeholder="언제 이 스킬을 적용해야 하는지 1~2문장으로 입력" />
+        </label>
+        <label class="form-row">
+          태그 (쉼표로 구분)
+          <input id="skTags" type="text" placeholder="hspice, convergence, transient" />
+        </label>
+        <label class="form-row">
+          SKILL.md 본문
+          <textarea id="skContent" rows="12" class="mono"></textarea>
+        </label>
+        <div class="share-options">
+          <label class="checkbox-label">
+            <input id="skSaveLocal" type="checkbox" checked />
+            <span>내 PC 로컬 스킬에 저장 (<code>~/.agent-harness/skills/</code>)</span>
+          </label>
+          <label class="checkbox-label">
+            <input id="skShareHub" type="checkbox" checked />
+            <span>공용 Skill Hub에 공유 <span class="author-chip">등록자: <strong id="skAuthorLabel">미연결</strong></span></span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="skillModal">취소</button>
+        <button id="saveSkillBtn" class="btn btn-primary">저장하기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: First-time Install & Connect -->
+  <div id="installModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="installModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="installModalTitle">로컬 경량 하네스 연결 · 1회 설치</h2>
+          <p class="modal-sub">RHEL 8 사용자 공간(<code>~/.agent-harness/</code>)에만 설치되며 <code>sudo</code>가 필요 없습니다.</p>
+        </div>
+        <button class="btn-icon modal-close" data-close="installModal" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="install-step">
+          <span class="step-num">01</span>
+          <div class="step-body">
+            <div class="step-title">최초 1회 RHEL 8 터미널에서 설치 명령 실행</div>
+            <div class="code-copy-box">
+              <code id="installCmdText">curl -s /install.sh | bash</code>
+              <button id="copyInstallCmdBtn" class="btn btn-xs">복사</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="install-step">
+          <span class="step-num">02</span>
+          <div class="step-body">
+            <div class="step-title">브라우저 자동 기동 연결 (2회차부터는 웹 접속만으로 자동 연결)</div>
+            <div class="connect-actions">
+              <button id="launchSchemeBtn" class="btn btn-primary btn-sm">로컬 하네스 자동 기동 &amp; 연결</button>
+              <button id="toggleAutoPollBtn" class="btn btn-sm">설치 감지 폴링 시작</button>
+            </div>
+            <div id="connectPollingStatus" class="poll-status"></div>
+          </div>
+        </div>
+
+        <details class="advanced-connect">
+          <summary>수동 연결 (터미널에서 직접 실행한 포트·토큰 입력)</summary>
+          <div class="form-grid form-grid-spaced">
+            <label>
+              로컬 포트
+              <input id="manualPortInput" type="number" placeholder="41234" class="mono-input" />
+            </label>
+            <label>
+              세션 토큰
+              <input id="manualTokenInput" type="text" placeholder="session token" class="mono-input" />
+            </label>
+          </div>
+          <div class="manual-btn-row">
+            <button id="manualConnectBtn" class="btn btn-sm">수동 연결</button>
+          </div>
+        </details>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="installModal">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Skill Preview -->
+  <div id="previewModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="previewTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h2 id="previewTitle">스킬 미리보기</h2>
+          <div id="previewMeta" class="modal-sub"></div>
+        </div>
+        <button class="btn-icon modal-close" data-close="previewModal" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <pre id="previewContent" class="preview-pre"></pre>
+      </div>
+      <div class="modal-footer">
+        <button id="previewDownloadMdBtn" class="btn btn-ghost">.md 파일 다운로드</button>
+        <button id="previewUseInChatBtn" class="btn btn-primary hidden">채팅에 적용</button>
+        <button id="previewInstallLocalBtn" class="btn btn-primary">내 PC에 받기</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/relay.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

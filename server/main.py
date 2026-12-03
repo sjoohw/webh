@@ -1,0 +1,119 @@
+"""Central FastAPI Web Server entry point."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+
+from server.config import Settings, get_settings
+from server.db import SkillDB
+from server.llm import LLMClient
+from server.routers import chat, skills
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+STATIC_DIR = BASE_DIR / "web" / "static"
+SCRIPTS_DIR = BASE_DIR / "harness" / "scripts"
+
+
+def create_app(settings: Optional[Settings] = None) -> FastAPI:
+    cfg = settings or get_settings()
+    app = FastAPI(title=cfg.app_title, version=cfg.agent_version)
+
+    app.state.settings = cfg
+    app.state.db = SkillDB(cfg.db_path)
+    app.state.llm = LLMClient(cfg)
+
+    @app.middleware("http")
+    async def add_csp_headers(request: Request, call_next):
+        response: Response = await call_next(request)
+        # Allow local WebSocket bridge (ws://127.0.0.1:*) while keeping strict 'self' policy
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'self'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:*; "
+            "img-src 'self' data:;"
+        )
+        return response
+
+    app.include_router(skills.router)
+    app.include_router(chat.router)
+
+    def _public_url(request: Request) -> str:
+        if cfg.server_public_url:
+            return cfg.server_public_url
+        return str(request.base_url).rstrip("/")
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok", "version": cfg.agent_version, "scheme": cfg.agent_scheme}
+
+    @app.get("/api/config")
+    def client_config(request: Request):
+        return {
+            "app_title": cfg.app_title,
+            "agent_scheme": cfg.agent_scheme,
+            "agent_version": cfg.agent_version,
+            "server_url": _public_url(request),
+            "llm_model": cfg.llm_model,
+        }
+
+    @app.get("/api/agent/version")
+    def agent_version():
+        return {"version": cfg.agent_version, "scheme": cfg.agent_scheme}
+
+    @app.get("/install.sh", response_class=PlainTextResponse)
+    def serve_install_script(request: Request):
+        script_path = SCRIPTS_DIR / "install.sh"
+        if not script_path.exists():
+            raise HTTPException(status_code=404, detail="install.sh not found")
+        content = script_path.read_text(encoding="utf-8")
+        content = content.replace("__SERVER_URL__", _public_url(request))
+        content = content.replace("__AGENT_SCHEME__", cfg.agent_scheme)
+        return PlainTextResponse(content, media_type="text/x-shellscript")
+
+    @app.get("/launcher.sh", response_class=PlainTextResponse)
+    def serve_launcher_script(request: Request):
+        script_path = SCRIPTS_DIR / "launcher.sh"
+        if not script_path.exists():
+            raise HTTPException(status_code=404, detail="launcher.sh not found")
+        content = script_path.read_text(encoding="utf-8")
+        content = content.replace("__SERVER_URL__", _public_url(request))
+        content = content.replace("__AGENT_SCHEME__", cfg.agent_scheme)
+        return PlainTextResponse(content, media_type="text/x-shellscript")
+
+    @app.get("/bin/agent")
+    def serve_agent_binary():
+        bin_path = Path(cfg.agent_bin_path)
+        if not bin_path.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"Go 단일 바이너리({bin_path.name})가 아직 빌드되지 않았습니다. "
+                    "harness/ 디렉토리에서 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o agent-linux-amd64 .`를 실행해 주세요."
+                ),
+            )
+        return FileResponse(
+            str(bin_path),
+            media_type="application/octet-stream",
+            filename="agent-linux-amd64",
+        )
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/")
+    def index():
+        index_file = STATIC_DIR / "index.html"
+        if not index_file.exists():
+            raise HTTPException(status_code=404, detail="Web UI index.html not found")
+        return FileResponse(str(index_file))
+
+    return app
+
+
+app = create_app()

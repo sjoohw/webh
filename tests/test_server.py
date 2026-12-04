@@ -563,6 +563,82 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertIn("`sram-guide`", first_sys)
         self.assertNotIn("`hspice-basics`", first_sys)
 
+    def test_context_compact_btw_and_plan_mode(self):
+        # 1) /api/chat/context reports 256K max & 200K auto-compact thresholds
+        ctx = self.client.post(
+            "/api/chat/context",
+            json={
+                "messages": [
+                    {"role": "user", "content": "sram_6t.sp 분석해줘"},
+                    {"role": "tool", "name": "read_file", "content": "1: * netlist\n" * 50},
+                ],
+                "harness_connected": True,
+            },
+        )
+        self.assertEqual(ctx.status_code, 200)
+        cdata = ctx.json()
+        self.assertEqual(cdata["max_context"], 256_000)
+        self.assertEqual(cdata["auto_compact_at"], 200_000)
+        self.assertGreater(cdata["breakdown"]["tool_results"], 0)
+        self.assertFalse(cdata["should_compact"])
+
+        # 2) /api/chat/compact summarizes conversation
+        self.fake_llm.scripted_responses = [
+            {"role": "assistant", "content": "## 요약\n- TT 코너 수렴 완료 (.option GMINDC=1e-11)"}
+        ]
+        comp = self.client.post(
+            "/api/chat/compact",
+            json={
+                "messages": [
+                    {"role": "user", "content": "수렴 안돼"},
+                    {"role": "assistant", "content": "GMINDC 조정 완료"},
+                ],
+                "focus": "최종 옵션만 보존",
+            },
+        )
+        self.assertEqual(comp.status_code, 200)
+        comp_data = comp.json()
+        self.assertIn("GMINDC=1e-11", comp_data["summary"])
+        self.assertEqual(len(comp_data["compacted_messages"]), 2)
+
+        # 3) /api/chat/btw runs read-only without tools
+        self.fake_llm.scripted_responses = [
+            {"role": "assistant", "content": "POST=2는 ASCII 포맷으로 파형을 저장합니다."}
+        ]
+        btw = self.client.post(
+            "/api/chat/btw",
+            json={
+                "messages": [{"role": "user", "content": "시뮬레이션 돌리는 중"}],
+                "question": "POST=2 의미가 뭐야?",
+            },
+        )
+        self.assertEqual(btw.status_code, 200)
+        self.assertIn("ASCII", btw.json()["answer"])
+        self.assertIsNone(self.fake_llm.calls[-1]["tools"])
+
+        # 4) Plan mode removes mutating/execution tools while keeping read_file & grep_file
+        self.fake_llm.scripted_responses = [{"role": "assistant", "content": "계획을 제시합니다."}]
+        plan = self.client.post(
+            "/api/chat/turn",
+            json={
+                "messages": [{"role": "user", "content": "시뮬레이션 계획 세워줘"}],
+                "harness_connected": True,
+                "plan_mode": True,
+                "mcp_tools": [
+                    {"name": "pdk_get_context", "description": "read", "input_schema": {}, "server": "hspice"},
+                    {"name": "submit_managed_hspice_job", "description": "submit", "input_schema": {}, "server": "hspice"},
+                ],
+            },
+        )
+        self.assertEqual(plan.status_code, 200)
+        plan_tools = [t["function"]["name"] for t in self.fake_llm.calls[-1]["tools"]]
+        self.assertIn("read_file", plan_tools)
+        self.assertIn("grep_file", plan_tools)
+        self.assertIn("pdk_get_context", plan_tools)
+        self.assertNotIn("write_file", plan_tools)
+        self.assertNotIn("run_cmd", plan_tools)
+        self.assertNotIn("submit_managed_hspice_job", plan_tools)
+
 
 if __name__ == "__main__":
     unittest.main()

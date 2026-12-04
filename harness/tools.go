@@ -1,22 +1,32 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
 )
 
 const (
-	maxReadBytes    = 2 * 1024 * 1024 // 2 MB
-	maxCmdOutBytes  = 256 * 1024      // 256 KB
-	maxSymlinkDepth = 40
+	maxReadBytes        = 2 * 1024 * 1024 // 2 MB (UI full file preview)
+	maxLLMReadBytes     = 32 * 1024       // 32 KB safe default cap for LLM read_file
+	maxLLMRangeBytes    = 48 * 1024       // 48 KB cap for explicit start/end/tail range
+	maxLLMRangeLines    = 400
+	defaultHeadLines    = 120
+	defaultTailLines    = 120
+	maxGrepMatchesCap   = 100
+	maxGrepLineChars    = 500
+	maxCmdOutBytes      = 256 * 1024 // 256 KB
+	maxSymlinkDepth     = 40
 )
 
 // resolveSafePath resolves symlinks (including dangling symlinks) and guarantees
@@ -117,7 +127,26 @@ func isSubpath(root, target string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
-func toolReadFile(workspaceRoot, relPath string) (map[string]any, error) {
+func formatNumberedLines(lines []string, firstLineNo int, maxBytes int) (string, int, bool) {
+	var b strings.Builder
+	included := 0
+	truncated := false
+	for i, ln := range lines {
+		entry := fmt.Sprintf("%d: %s", firstLineNo+i, ln)
+		if i > 0 {
+			entry = "\n" + entry
+		}
+		if b.Len()+len(entry) > maxBytes {
+			truncated = true
+			break
+		}
+		b.WriteString(entry)
+		included++
+	}
+	return b.String(), included, truncated
+}
+
+func toolReadFile(workspaceRoot, relPath string, startLine, endLine, tailLines int, full bool) (map[string]any, error) {
 	safePath, err := resolveSafePath(workspaceRoot, relPath)
 	if err != nil {
 		return nil, err
@@ -129,20 +158,332 @@ func toolReadFile(workspaceRoot, relPath string) (map[string]any, error) {
 	if info.IsDir() {
 		return nil, errors.New("디렉토리는 read_file로 읽을 수 없습니다 (list_dir을 사용하세요)")
 	}
-	data, err := os.ReadFile(safePath)
+
+	// Full preview mode for WebUI file viewer modal (up to 2 MB)
+	if full {
+		f, err := os.Open(safePath)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		data, err := io.ReadAll(io.LimitReader(f, maxReadBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		truncated := false
+		if len(data) > maxReadBytes {
+			data = data[:maxReadBytes]
+			truncated = true
+		}
+		return map[string]any{
+			"path":      safePath,
+			"size":      info.Size(),
+			"truncated": truncated,
+			"content":   string(data),
+		}, nil
+	}
+
+	// Stream line-by-line so even huge (>50MB) .lis files never OOM or blow LLM context
+	f, err := os.Open(safePath)
 	if err != nil {
 		return nil, err
 	}
-	truncated := false
-	if len(data) > maxReadBytes {
-		data = data[:maxReadBytes]
-		truncated = true
+	defer f.Close()
+
+	br := bufio.NewReaderSize(f, 64*1024)
+	hasRange := startLine > 0 || endLine > 0
+	if tailLines > 0 {
+		if tailLines > maxLLMRangeLines {
+			tailLines = maxLLMRangeLines
+		}
+		ring := make([]string, 0, tailLines)
+		totalLines := 0
+		for {
+			line, rerr := br.ReadString('\n')
+			if len(line) > 0 {
+				totalLines++
+				clean := strings.TrimRight(line, "\r\n")
+				if len(ring) < tailLines {
+					ring = append(ring, clean)
+				} else {
+					copy(ring, ring[1:])
+					ring[len(ring)-1] = clean
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		firstNo := totalLines - len(ring) + 1
+		if firstNo < 1 {
+			firstNo = 1
+		}
+		content, inc, cut := formatNumberedLines(ring, firstNo, maxLLMRangeBytes)
+		return map[string]any{
+			"path":        safePath,
+			"size":        info.Size(),
+			"total_lines": totalLines,
+			"start_line":  firstNo,
+			"end_line":    firstNo + inc - 1,
+			"truncated":   cut || firstNo > 1,
+			"content":     content,
+		}, nil
 	}
+
+	if hasRange {
+		if startLine < 1 {
+			startLine = 1
+		}
+		if endLine <= 0 || endLine < startLine {
+			endLine = startLine + maxLLMRangeLines - 1
+		}
+		if endLine-startLine+1 > maxLLMRangeLines {
+			endLine = startLine + maxLLMRangeLines - 1
+		}
+		selected := make([]string, 0, endLine-startLine+1)
+		totalLines := 0
+		for {
+			line, rerr := br.ReadString('\n')
+			if len(line) > 0 {
+				totalLines++
+				if totalLines >= startLine && totalLines <= endLine {
+					selected = append(selected, strings.TrimRight(line, "\r\n"))
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		content, inc, cut := formatNumberedLines(selected, startLine, maxLLMRangeBytes)
+		actualEnd := startLine + inc - 1
+		if inc == 0 {
+			actualEnd = startLine - 1
+		}
+		return map[string]any{
+			"path":        safePath,
+			"size":        info.Size(),
+			"total_lines": totalLines,
+			"start_line":  startLine,
+			"end_line":    actualEnd,
+			"truncated":   cut || actualEnd < totalLines,
+			"content":     content,
+		}, nil
+	}
+
+	// Default LLM read without range: return entire file if small (<=250 lines & <=32KB),
+	// otherwise return safe head (120 lines) + tail (120 lines) preview + grep/range hint.
+	head := make([]string, 0, defaultHeadLines+defaultTailLines+10)
+	tailRing := make([]string, 0, defaultTailLines)
+	totalLines := 0
+	totalBytes := 0
+	exceeded := false
+
+	for {
+		line, rerr := br.ReadString('\n')
+		if len(line) > 0 {
+			totalLines++
+			clean := strings.TrimRight(line, "\r\n")
+			totalBytes += len(clean) + 1
+			if !exceeded && totalLines <= defaultHeadLines+defaultTailLines && totalBytes <= maxLLMReadBytes {
+				head = append(head, clean)
+			} else {
+				exceeded = true
+			}
+			if len(tailRing) < defaultTailLines {
+				tailRing = append(tailRing, clean)
+			} else {
+				copy(tailRing, tailRing[1:])
+				tailRing[len(tailRing)-1] = clean
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+
+	if !exceeded {
+		content, _, _ := formatNumberedLines(head, 1, maxLLMReadBytes)
+		return map[string]any{
+			"path":        safePath,
+			"size":        info.Size(),
+			"total_lines": totalLines,
+			"start_line":  1,
+			"end_line":    totalLines,
+			"truncated":   false,
+			"content":     content,
+		}, nil
+	}
+
+	headSlice := head
+	if len(headSlice) > defaultHeadLines {
+		headSlice = headSlice[:defaultHeadLines]
+	}
+	headText, headInc, _ := formatNumberedLines(headSlice, 1, maxLLMReadBytes/2)
+	tailFirst := totalLines - len(tailRing) + 1
+	if tailFirst <= headInc {
+		tailFirst = headInc + 1
+		skip := tailFirst - (totalLines - len(tailRing) + 1)
+		if skip > 0 && skip < len(tailRing) {
+			tailRing = tailRing[skip:]
+		}
+	}
+	tailText, _, _ := formatNumberedLines(tailRing, tailFirst, maxLLMReadBytes/2)
+	omitted := tailFirst - headInc - 1
+	if omitted < 0 {
+		omitted = 0
+	}
+	combined := fmt.Sprintf(
+		"%s\n\n... [%d lines omitted (total %d lines, %d bytes) — use grep_file(path, pattern) or read_file(path, start_line, end_line / tail_lines) to inspect specific sections] ...\n\n%s",
+		headText, omitted, totalLines, info.Size(), tailText,
+	)
 	return map[string]any{
-		"path":      safePath,
-		"size":      info.Size(),
-		"truncated": truncated,
-		"content":   string(data),
+		"path":        safePath,
+		"size":        info.Size(),
+		"total_lines": totalLines,
+		"truncated":   true,
+		"hint":        "파일이 커서 앞/끝 일부만 표시했습니다. grep_file로 키워드 줄 번호를 찾은 뒤 read_file(start_line, end_line) 또는 tail_lines로 필요한 구간만 읽으세요.",
+		"content":     combined,
+	}, nil
+}
+
+func truncateLineForGrep(s string) string {
+	if len(s) <= maxGrepLineChars {
+		return s
+	}
+	return s[:maxGrepLineChars] + "...(truncated)"
+}
+
+func toolGrepFile(workspaceRoot, relPath, pattern string, ignoreCase bool, contextLines, maxMatches int) (map[string]any, error) {
+	if strings.TrimSpace(pattern) == "" {
+		return nil, errors.New("검색할 pattern이 비어 있습니다")
+	}
+	safePath, err := resolveSafePath(workspaceRoot, relPath)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(safePath)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, errors.New("디렉토리는 grep_file로 검색할 수 없습니다")
+	}
+	if contextLines < 0 {
+		contextLines = 0
+	}
+	if contextLines > 5 {
+		contextLines = 5
+	}
+	if maxMatches <= 0 {
+		maxMatches = 40
+	}
+	if maxMatches > maxGrepMatchesCap {
+		maxMatches = maxGrepMatchesCap
+	}
+
+	expr := pattern
+	if ignoreCase {
+		expr = "(?i)" + expr
+	}
+	re, err := regexp.Compile(expr)
+	if err != nil {
+		// Fall back to literal match if user/LLM passed unescaped regex metachars like "**error**"
+		escaped := regexp.QuoteMeta(pattern)
+		if ignoreCase {
+			escaped = "(?i)" + escaped
+		}
+		re = regexp.MustCompile(escaped)
+	}
+
+	f, err := os.Open(safePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	type pendingMatch struct {
+		lineNo int
+		text   string
+		before []string
+		after  []string
+		need   int
+	}
+
+	br := bufio.NewReaderSize(f, 64*1024)
+	prevBuf := make([]string, 0, contextLines)
+	results := make([]*pendingMatch, 0)
+	totalLines := 0
+	totalMatchCount := 0
+	truncated := false
+
+	for {
+		line, rerr := br.ReadString('\n')
+		if len(line) > 0 {
+			totalLines++
+			clean := truncateLineForGrep(strings.TrimRight(line, "\r\n"))
+
+			for _, pm := range results {
+				if pm.need > 0 {
+					pm.after = append(pm.after, fmt.Sprintf("%d: %s", totalLines, clean))
+					pm.need--
+				}
+			}
+
+			if re.MatchString(clean) {
+				totalMatchCount++
+				if len(results) < maxMatches {
+					bef := make([]string, len(prevBuf))
+					copy(bef, prevBuf)
+					results = append(results, &pendingMatch{
+						lineNo: totalLines,
+						text:   fmt.Sprintf("%d: %s", totalLines, clean),
+						before: bef,
+						after:  make([]string, 0, contextLines),
+						need:   contextLines,
+					})
+				} else {
+					truncated = true
+				}
+			}
+
+			if contextLines > 0 {
+				entry := fmt.Sprintf("%d: %s", totalLines, clean)
+				if len(prevBuf) < contextLines {
+					prevBuf = append(prevBuf, entry)
+				} else {
+					copy(prevBuf, prevBuf[1:])
+					prevBuf[len(prevBuf)-1] = entry
+				}
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+
+	outMatches := make([]map[string]any, 0, len(results))
+	for _, pm := range results {
+		item := map[string]any{
+			"line": pm.lineNo,
+			"text": pm.text,
+		}
+		if len(pm.before) > 0 {
+			item["before"] = pm.before
+		}
+		if len(pm.after) > 0 {
+			item["after"] = pm.after
+		}
+		outMatches = append(outMatches, item)
+	}
+
+	return map[string]any{
+		"path":        safePath,
+		"pattern":     pattern,
+		"total_lines": totalLines,
+		"match_count": totalMatchCount,
+		"shown_count": len(outMatches),
+		"truncated":   truncated,
+		"matches":     outMatches,
 	}, nil
 }
 

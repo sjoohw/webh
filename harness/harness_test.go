@@ -190,3 +190,54 @@ func TestHspiceJobTrackingAndSnapshotNormalization(t *testing.T) {
 		t.Fatalf("unexpected job snapshot: %+v", snap)
 	}
 }
+
+func TestSmartReadFileAndGrepFile(t *testing.T) {
+	ws := t.TempDir()
+	var lines []byte
+	for i := 1; i <= 500; i++ {
+		if i == 250 {
+			lines = append(lines, []byte("**error**: singular matrix at node vdd_int\n")...)
+		} else {
+			lines = append(lines, []byte("info line normal simulation progress\n")...)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(ws, "big.lis"), lines, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default LLM read truncates head+tail on large file
+	res, err := toolReadFile(ws, "big.lis", 0, 0, 0, false)
+	if err != nil {
+		t.Fatalf("toolReadFile default failed: %v", err)
+	}
+	if res["truncated"] != true || res["total_lines"] != 500 {
+		t.Fatalf("expected truncated=true and total_lines=500, got %+v", res)
+	}
+
+	// Explicit range read
+	rng, err := toolReadFile(ws, "big.lis", 249, 251, 0, false)
+	if err != nil {
+		t.Fatalf("toolReadFile range failed: %v", err)
+	}
+	if rng["start_line"] != 249 || rng["end_line"] != 251 {
+		t.Fatalf("unexpected range bounds: %+v", rng)
+	}
+
+	// Tail read
+	tail, err := toolReadFile(ws, "big.lis", 0, 0, 20, false)
+	if err != nil {
+		t.Fatalf("toolReadFile tail failed: %v", err)
+	}
+	if tail["start_line"] != 481 || tail["end_line"] != 500 {
+		t.Fatalf("unexpected tail bounds: %+v", tail)
+	}
+
+	// Grep finds exact error line with literal fallback for "**error**"
+	gres, err := toolGrepFile(ws, "big.lis", "**error**", true, 1, 10)
+	if err != nil {
+		t.Fatalf("toolGrepFile failed: %v", err)
+	}
+	if gres["match_count"] != 1 {
+		t.Fatalf("expected 1 grep match, got %+v", gres)
+	}
+}

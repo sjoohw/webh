@@ -142,6 +142,7 @@
             <span id="hubCountBadge" class="tab-count">0</span>
           </button>
           <div class="tabs-spacer"></div>
+          <button type="button" id="contextMeterBtn" class="context-meter-pill" title="컨텍스트 사용량 (/context) · 200K 도달 시 자동 압축">0K / 256K</button>
           <span id="modelMetaPill" class="model-pill"></span>
           <button id="toggleRightSidebarBtn" class="btn-icon sidebar-toggle-btn" title="파일 · HSPICE 패널 열기/숨기기" aria-label="파일 · HSPICE 패널 열기/숨기기" aria-expanded="false">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -179,6 +180,28 @@
 
           <div class="chat-composer-wrap">
             <div class="chat-composer">
+              <div id="btwOverlay" class="btw-overlay hidden" role="region" aria-label="BTW 사이드 질문 답변">
+                <div class="btw-head">
+                  <div class="btw-title-group">
+                    <span class="btw-badge">BTW</span>
+                    <span id="btwQuestionLabel" class="btw-question"></span>
+                    <span class="btw-hint">대화 기록에 저장되지 않음</span>
+                  </div>
+                  <button type="button" id="closeBtwBtn" class="btn-icon" title="닫기" aria-label="BTW 닫기">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                  </button>
+                </div>
+                <div id="btwAnswerBody" class="btw-body md-body"></div>
+              </div>
+
+              <div id="planBanner" class="plan-banner hidden">
+                <span class="plan-badge">PLAN MODE</span>
+                <span>읽기 전용 계획 수립 모드 — 파일 수정·명령·시뮬레이션 실행이 잠겨 있습니다.</span>
+                <button type="button" id="exitPlanBtn" class="btn btn-xs">해제</button>
+              </div>
+
+              <div id="queueBar" class="queue-bar hidden"></div>
+
               <div id="activeSkillChip" class="active-skill-chip hidden">
                 <span class="chip-prefix">SKILL</span>
                 <span id="activeSkillLabel"></span>
@@ -187,29 +210,36 @@
                 </button>
               </div>
               <div id="slashMenu" class="slash-menu hidden" role="listbox"></div>
+              <div id="mentionMenu" class="slash-menu hidden" role="listbox"></div>
               <div class="composer-box">
-                <textarea id="chatInput" rows="2" placeholder="요청을 입력하세요... (/ 입력 시 로컬 스킬 자동완성, Shift+Enter 줄바꿈)"></textarea>
+                <textarea id="chatInput" rows="2" placeholder="요청을 입력하세요... (/ 명령·스킬, @ 파일, ↑ 이전 질문, Shift+Enter 줄바꿈)"></textarea>
                 <div class="composer-toolbar">
                   <div class="composer-hints">
-                    <button id="clearChatBtn" class="btn-text" title="현재 세션 대화 비우기">현재 세션 비우기</button>
+                    <button id="clearChatBtn" class="btn-text" title="현재 세션 대화 비우기">비우기</button>
                     <span class="hint-sep">·</span>
                     <button id="extractSkillBtn" class="btn btn-xs btn-skill-extract" title="현재 대화를 재사용 가능한 SKILL.md로 추출">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M12 3v12M5 10l7-7 7 7"/><path d="M4 21h16"/>
                       </svg>
-                      현재 대화 Skill화
+                      Skill화
                     </button>
+                    <button type="button" id="planModeBtn" class="btn btn-xs mode-toggle-btn" title="읽기 전용 계획 수립 모드 전환 (/plan)">Plan</button>
+                    <button type="button" id="approvalModeBtn" class="btn btn-xs mode-toggle-btn" title="파일 수정(Diff)·명령·Job 실행 전 승인 확인 켜기/끄기">승인: 확인</button>
                     <span class="hint-sep">·</span>
-                    <span class="hint-key"><code>/</code> 스킬 호출</span>
+                    <span class="hint-key"><code>/</code> <code>@</code></span>
                   </div>
                   <div class="composer-btns">
                     <select id="modelSelect" class="model-select hidden" title="LLM 모델 선택"></select>
+                    <select id="steerModeSelect" class="model-select hidden" title="실행 중 메시지 처리 방식">
+                      <option value="steer">방향 보정 (Steer)</option>
+                      <option value="queue">완료 후 예약 (Queue)</option>
+                    </select>
                     <button id="stopBtn" class="btn btn-danger btn-sm hidden">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
                       중단
                     </button>
                     <button id="sendBtn" class="btn btn-primary btn-sm">
-                      전송
+                      <span id="sendBtnLabel">전송</span>
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 5l7 7-7 7"/></svg>
                     </button>
                   </div>
@@ -616,6 +646,45 @@
         <button id="previewDownloadMdBtn" class="btn btn-ghost">.md 파일 다운로드</button>
         <button id="previewUseInChatBtn" class="btn btn-primary hidden">채팅에 적용</button>
         <button id="previewInstallLocalBtn" class="btn btn-primary">내 PC에 받기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Context Window Inspector & Compaction (/context, /compact) -->
+  <div id="contextModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="contextModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="contextModalTitle">컨텍스트 사용량 (/context)</h2>
+          <p class="modal-sub">최대 <strong>256K</strong> tokens · <strong>200K</strong> 도달 시 자동 압축(Auto-Compact)</p>
+        </div>
+        <button class="btn-icon modal-close" data-close="contextModal" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="ctx-summary-row">
+          <strong id="ctxTotalText">0 / 256,000 tokens (0%)</strong>
+          <label class="hspice-autopoll-label">
+            <input id="autoCompactCheck" type="checkbox" checked />
+            <span>200K 자동 압축</span>
+          </label>
+        </div>
+        <div class="ctx-bar-track" title="200K 지점(78%)에 자동 압축 기준선 표시">
+          <div id="ctxBarSystem" class="ctx-seg ctx-seg-sys"></div>
+          <div id="ctxBarTools" class="ctx-seg ctx-seg-tools"></div>
+          <div id="ctxBarConv" class="ctx-seg ctx-seg-conv"></div>
+          <div id="ctxBarToolRes" class="ctx-seg ctx-seg-res"></div>
+          <div class="ctx-threshold-line" style="left: 78.125%;" title="Auto-Compact 임계치 (200K)"></div>
+        </div>
+        <div id="ctxBreakdownList" class="ctx-breakdown-grid"></div>
+        <div class="ctx-compact-box">
+          <input id="compactFocusInput" type="text" placeholder="압축 시 우선 보존할 내용 (선택, 예: 최종 수렴 옵션과 .mt0 수치)" />
+          <button type="button" id="runCompactNowBtn" class="btn btn-primary btn-sm">지금 압축 (/compact)</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="contextModal">닫기</button>
       </div>
     </div>
   </div>

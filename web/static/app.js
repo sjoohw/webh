@@ -13,6 +13,20 @@
   const STORAGE_MODEL = "webh_model_v1";
   const STORAGE_LEFT_SIDEBAR = "spicemate_left_sidebar_hidden_v1";
   const STORAGE_DISABLED_DEFAULT_SKILLS = "spicemate_disabled_default_skills_v1";
+  const STORAGE_AUTO_COMPACT = "spicemate_auto_compact_v1";
+  const STORAGE_APPROVAL_GATE = "spicemate_approval_gate_v1";
+  const MAX_CONTEXT_TOKENS = 256000;
+  const AUTO_COMPACT_TOKENS = 200000;
+  const APPROVAL_REQUIRED_TOOLS = new Set(["write_file", "run_cmd", "submit_managed_hspice_job"]);
+
+  const BUILTIN_SLASH_COMMANDS = [
+    { slug: "context", title: "컨텍스트 점유율 확인", description: "현재 토큰 사용량(256K 중)과 항목별 비중을 확인합니다.", source: "cmd" },
+    { slug: "compact", title: "대화 압축 (/compact [보존할 내용])", description: "긴 대화와 툴 로그를 핵심만 남겨 요약·압축합니다.", source: "cmd" },
+    { slug: "btw", title: "샛길 질문 (/btw <질문>)", description: "대화 기록에 남기지 않고 현재 맥락으로 빠르게 질문합니다.", source: "cmd" },
+    { slug: "plan", title: "Plan 모드 전환", description: "파일 수정·명령·시뮬레이션을 잠그고 계획만 먼저 세웁니다.", source: "cmd" },
+    { slug: "rewind", title: "직전 턴으로 되감기", description: "직전 질문 이전으로 되감아 입력창에 다시 불러옵니다.", source: "cmd" },
+    { slug: "clear", title: "현재 세션 비우기", description: "현재 세션 대화 기록을 초기화합니다.", source: "cmd" },
+  ];
 
   const state = {
     config: { app_title: "SPICEmate for DVC/SRAM2", agent_scheme: "myagent", server_url: location.origin, llm_model: "" },
@@ -47,6 +61,21 @@
     hspiceAutoPollTimer: null,
     mcpConfiguredPort: null,
     wasHarnessConnected: false,
+    planMode: false,
+    approvalGate: true,
+    sessionAutoApprove: false,
+    autoCompact: true,
+    lastUsagePromptTokens: 0,
+    lastBtw: null,
+    steerQueue: [],
+    promptQueue: [],
+    promptHistory: [],
+    promptHistoryIdx: -1,
+    mentionMatches: [],
+    mentionIndex: 0,
+    mentionRange: null,
+    workspaceMentionCache: [],
+    pendingApprovalResolve: null,
     sending: false,
     abortController: null,
     slashIndex: 0,
@@ -403,7 +432,12 @@
         const tbody = `<tbody>${bodyRows
           .map((r) => `<tr>${headers.map((_, idx) => `<td>${renderInlineMd(r[idx] || "")}</td>`).join("")}</tr>`)
           .join("")}</tbody>`;
-        out.push(`<table>${thead}${tbody}</table>`);
+        out.push(
+          `<div class="md-table-wrap">` +
+            `<div class="md-table-head"><span>TABLE</span><button type="button" class="copy-table-btn" title="엑셀/PPT에 바로 붙여넣을 수 있게 탭 구분(TSV)으로 복사">엑셀 복사</button></div>` +
+            `<div class="md-table-scroll"><table>${thead}${tbody}</table></div>` +
+          `</div>`
+        );
         continue;
       }
 
@@ -457,6 +491,27 @@
         if (ok) {
           btn.textContent = "복사됨";
           setTimeout(() => { btn.textContent = "복사"; }, 1400);
+        } else {
+          showToast("클립보드 복사에 실패했습니다.");
+        }
+      };
+    });
+    container.querySelectorAll(".copy-table-btn").forEach((btn) => {
+      if (btn.dataset.wired) return;
+      btn.dataset.wired = "1";
+      btn.onclick = async () => {
+        const table = btn.closest(".md-table-wrap")?.querySelector("table");
+        if (!table) return;
+        const rows = Array.from(table.querySelectorAll("tr")).map((tr) =>
+          Array.from(tr.querySelectorAll("th, td"))
+            .map((cell) => (cell.textContent || "").replace(/\s+/g, " ").trim())
+            .join("\t")
+        );
+        const ok = await copyToClipboard(rows.join("\n"));
+        if (ok) {
+          btn.textContent = "복사됨";
+          setTimeout(() => { btn.textContent = "엑셀 복사"; }, 1400);
+          showToast("표 데이터를 탭 구분(TSV)으로 복사했습니다. 엑셀에 Ctrl+V 하세요.");
         } else {
           showToast("클립보드 복사에 실패했습니다.");
         }
@@ -769,18 +824,24 @@
 
   function renderSessionChatTranscript(session) {
     const container = $("chatMessages");
-    container.querySelectorAll(".msg").forEach((m) => m.remove());
+    container.querySelectorAll(".msg, .compact-divider").forEach((m) => m.remove());
     const welcome = $("chatWelcome");
     const turns = session?.uiTurns || [];
+    state.promptHistory = turns.filter((t) => t.role === "user" && t.text).map((t) => t.text);
+    state.promptHistoryIdx = -1;
+    state.lastUsagePromptTokens = 0;
+    updateContextMeterUI();
     if (!turns.length) {
       if (welcome) welcome.classList.remove("hidden");
       return;
     }
     if (welcome) welcome.classList.add("hidden");
 
-    turns.forEach((turn) => {
-      if (turn.role === "user") {
-        appendUserBubble(turn.text, false);
+    turns.forEach((turn, idx) => {
+      if (turn.role === "compact") {
+        appendCompactDivider(turn.text, false);
+      } else if (turn.role === "user") {
+        appendUserBubble(turn.text, false, { turnIndex: idx, isSteer: Boolean(turn.isSteer) });
       } else {
         const view = createAssistantTurnView(false);
         (turn.traces || []).forEach((tr) => {
@@ -805,6 +866,7 @@
     const wsChanged = state.activeWorkspaceId !== ws.id;
     state.activeWorkspaceId = ws.id;
     state.activeSessionId = sess.id;
+    state.sessionAutoApprove = false;
     ws.expanded = true;
     state.messages = Array.isArray(sess.messages) ? sess.messages : (sess.messages = []);
 
@@ -1420,6 +1482,9 @@
       const res = await relay.listDir(state.fileExplorerSubPath || ".");
       if (reqId !== state.fileExplorerReqSeq) return;
       state.fileExplorerEntries = Array.isArray(res?.items) ? res.items : [];
+      if (!state.fileExplorerSubPath) {
+        state.workspaceMentionCache = state.fileExplorerEntries.slice();
+      }
     } catch (e) {
       if (reqId !== state.fileExplorerReqSeq) return;
       state.fileExplorerEntries = [];
@@ -1447,7 +1512,7 @@
 
   async function previewWorkspaceFile(relPath) {
     try {
-      const res = await relay.readFile(relPath);
+      const res = await relay.readFile(relPath, { full: true });
       state.previewSkill = {
         slug: basenameOfPath(relPath),
         title: relPath,
@@ -2023,6 +2088,387 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
 
+  // ---- Context Meter, /context, /compact, Auto-Compact, /btw, Plan & Approval Gate ----
+  function estimateTokensFast(text) {
+    const s = String(text || "");
+    if (!s) return 0;
+    let nonAscii = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (s.charCodeAt(i) >= 128) nonAscii++;
+    }
+    return Math.max(1, Math.round((s.length - nonAscii) / 3.6 + nonAscii / 1.4));
+  }
+
+  function estimateCurrentContextTokens() {
+    let msgTok = 0;
+    for (const m of state.messages || []) {
+      msgTok += estimateTokensFast(typeof m.content === "string" ? m.content : JSON.stringify(m));
+    }
+    const mcpSchemaOverhead = (relay.mcpTools?.length || 0) * 140;
+    const baseOverhead = 1400 + mcpSchemaOverhead;
+    return Math.max(state.lastUsagePromptTokens || 0, baseOverhead + msgTok);
+  }
+
+  function formatKTokens(n) {
+    if (n >= 1000) return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}K`;
+    return String(n);
+  }
+
+  function updateContextMeterUI(exactTotal = null) {
+    const btn = $("contextMeterBtn");
+    if (!btn) return;
+    const total = exactTotal !== null ? exactTotal : estimateCurrentContextTokens();
+    const pct = Math.min(100, Math.round((total / MAX_CONTEXT_TOKENS) * 100));
+    btn.textContent = `${formatKTokens(total)} / 256K`;
+    btn.classList.toggle("is-warn", total >= 160000 && total < AUTO_COMPACT_TOKENS);
+    btn.classList.toggle("is-high", total >= AUTO_COMPACT_TOKENS);
+    btn.title = `컨텍스트 사용량 약 ${total.toLocaleString()} / 256,000 tokens (${pct}%) · 클릭해 /context 상세 보기`;
+  }
+
+  function loadPowerPreferences() {
+    try {
+      const ac = localStorage.getItem(STORAGE_AUTO_COMPACT);
+      state.autoCompact = ac === null ? true : ac === "1";
+    } catch (_) { state.autoCompact = true; }
+    try {
+      const ag = localStorage.getItem(STORAGE_APPROVAL_GATE);
+      state.approvalGate = ag === null ? true : ag === "1";
+    } catch (_) { state.approvalGate = true; }
+    updatePowerModeButtons();
+  }
+
+  function updatePowerModeButtons() {
+    const planBtn = $("planModeBtn");
+    const planBanner = $("planBanner");
+    if (planBtn) planBtn.classList.toggle("is-active", state.planMode);
+    if (planBanner) planBanner.classList.toggle("hidden", !state.planMode);
+
+    const appBtn = $("approvalModeBtn");
+    if (appBtn) {
+      const active = state.approvalGate && !state.sessionAutoApprove;
+      appBtn.classList.toggle("is-active", active);
+      appBtn.textContent = state.sessionAutoApprove
+        ? "승인: 세션자동"
+        : state.approvalGate
+          ? "승인: 확인"
+          : "승인: 자동";
+    }
+    const acCheck = $("autoCompactCheck");
+    if (acCheck) acCheck.checked = state.autoCompact;
+  }
+
+  function togglePlanMode(forceVal = null) {
+    state.planMode = forceVal !== null ? Boolean(forceVal) : !state.planMode;
+    updatePowerModeButtons();
+    showToast(state.planMode ? "Plan 모드 활성화 (읽기 전용 계획 수립)" : "Plan 모드 해제 (실행 가능)");
+  }
+
+  async function openContextModal() {
+    openModal("contextModal");
+    $("ctxTotalText").textContent = "계산 중...";
+    try {
+      const res = await fetch("/api/chat/context", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          messages: state.messages,
+          workspace_path: getActiveWorkspacePath(),
+          user_id: relay.userId,
+          knox_id: state.userConfig.knox_id || "",
+          local_skills: relay.localSkills,
+          disabled_default_skills: state.disabledDefaultSkills,
+          mcp_tools: relay.mcpTools,
+          harness_connected: relay.connected,
+          plan_mode: state.planMode,
+        }),
+      });
+      if (!res.ok) throw new Error("컨텍스트 조회 실패");
+      const data = await res.json();
+      const total = data.total_tokens || 0;
+      const maxC = data.max_context || MAX_CONTEXT_TOKENS;
+      const bd = data.breakdown || {};
+      updateContextMeterUI(total);
+      $("ctxTotalText").textContent = `${total.toLocaleString()} / ${maxC.toLocaleString()} tokens (${data.percent || 0}%)`;
+
+      const pctOf = (v) => `${Math.min(100, ((v || 0) / maxC) * 100).toFixed(2)}%`;
+      $("ctxBarSystem").style.width = pctOf(bd.system_prompt);
+      $("ctxBarTools").style.width = pctOf(bd.tools_schema);
+      $("ctxBarConv").style.width = pctOf(bd.conversation);
+      $("ctxBarToolRes").style.width = pctOf(bd.tool_results);
+
+      const items = [
+        { cls: "ctx-seg-sys", label: "시스템 프롬프트 · 스킬 목차", val: bd.system_prompt || 0 },
+        { cls: "ctx-seg-tools", label: `툴 스키마 (MCP ${relay.mcpTools.length}개 포함)`, val: bd.tools_schema || 0 },
+        { cls: "ctx-seg-conv", label: "사용자 · 어시스턴트 대화", val: bd.conversation || 0 },
+        { cls: "ctx-seg-res", label: "툴 출력 결과 (.lis / 명령 등)", val: bd.tool_results || 0 },
+      ];
+      $("ctxBreakdownList").innerHTML = items
+        .map(
+          (it) =>
+            `<div class="ctx-legend-item">` +
+              `<span class="ctx-dot ${it.cls}"></span>` +
+              `<span class="ctx-legend-label">${escapeHtml(it.label)}</span>` +
+              `<span class="ctx-legend-val">${it.val.toLocaleString()} tok</span>` +
+            `</div>`
+        )
+        .join("");
+    } catch (e) {
+      $("ctxTotalText").textContent = `조회 실패: ${e.message}`;
+    }
+  }
+
+  function appendCompactDivider(text, shouldScroll = true) {
+    hideWelcome();
+    const div = document.createElement("div");
+    div.className = "compact-divider";
+    div.innerHTML = `<span class="compact-divider-pill">${escapeHtml(text)}</span>`;
+    $("chatMessages").appendChild(div);
+    if (shouldScroll) scrollChatBottom();
+  }
+
+  async function runCompactChat(focus = "", isAuto = false) {
+    if (!state.messages.length) {
+      if (!isAuto) showToast("압축할 대화가 없습니다.");
+      return false;
+    }
+    showToast(isAuto ? "컨텍스트 200K 도달 → 자동 압축 중..." : "대화를 핵심 요약으로 압축하는 중...");
+    try {
+      const res = await fetch("/api/chat/compact", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          messages: state.messages,
+          focus: focus || "",
+          knox_id: state.userConfig.knox_id || "",
+          model: $("modelSelect") ? $("modelSelect").value : "",
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "압축 실패");
+      }
+      const data = await res.json();
+      const session = ensureActiveSessionForChat();
+      state.messages = data.compacted_messages || [];
+      state.lastUsagePromptTokens = data.after_tokens || 0;
+      const noticeText = `${isAuto ? "자동 " : ""}컨텍스트 압축 완료: ${formatKTokens(data.before_tokens)} → ${formatKTokens(data.after_tokens)} tokens`;
+      if (session) {
+        session.messages = state.messages;
+        session.uiTurns = session.uiTurns || [];
+        session.uiTurns.push({ role: "compact", text: noticeText });
+        session.updatedAt = Date.now();
+        saveWorkspacesState();
+      }
+      appendCompactDivider(noticeText);
+      updateContextMeterUI(data.after_tokens);
+      showToast(noticeText);
+      return true;
+    } catch (e) {
+      showToast(`대화 압축 실패: ${e.message}`);
+      return false;
+    }
+  }
+
+  async function runBtwQuestion(question) {
+    const q = String(question || "").trim();
+    const overlay = $("btwOverlay");
+    if (!q) {
+      if (state.lastBtw) {
+        $("btwQuestionLabel").textContent = state.lastBtw.question;
+        $("btwAnswerBody").innerHTML = renderMarkdown(state.lastBtw.answer);
+        wireCopyCodeButtons($("btwAnswerBody"));
+        overlay.classList.remove("hidden");
+      } else {
+        showToast("사용법: /btw <질문> (대화 기록에 남지 않는 샛길 질문)");
+      }
+      return;
+    }
+    $("btwQuestionLabel").textContent = q;
+    $("btwAnswerBody").innerHTML = `<div class="msg-status-line"><span class="spinner"></span><span>사이드 질문 답변 생성 중...</span></div>`;
+    overlay.classList.remove("hidden");
+    try {
+      const res = await fetch("/api/chat/btw", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          messages: state.messages,
+          question: q,
+          workspace_path: getActiveWorkspacePath(),
+          user_id: relay.userId,
+          knox_id: state.userConfig.knox_id || "",
+          model: $("modelSelect") ? $("modelSelect").value : "",
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "BTW 요청 실패");
+      }
+      const data = await res.json();
+      state.lastBtw = { question: q, answer: data.answer || "(빈 응답)" };
+      $("btwAnswerBody").innerHTML = renderMarkdown(state.lastBtw.answer);
+      wireCopyCodeButtons($("btwAnswerBody"));
+    } catch (e) {
+      $("btwAnswerBody").innerHTML = `<p><strong>오류:</strong> ${escapeHtml(e.message)}</p>`;
+    }
+  }
+
+  function renderQueueBar() {
+    const bar = $("queueBar");
+    if (!bar) return;
+    const all = [
+      ...state.steerQueue.map((text, idx) => ({ kind: "steer", text, idx })),
+      ...state.promptQueue.map((text, idx) => ({ kind: "queue", text, idx })),
+    ];
+    if (!all.length) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    bar.classList.remove("hidden");
+    bar.innerHTML = "";
+    all.forEach((item) => {
+      const chip = document.createElement("div");
+      chip.className = `queue-chip queue-chip-${item.kind}`;
+      chip.innerHTML = `
+        <span class="queue-tag">${item.kind === "steer" ? "STEER" : "예약"}</span>
+        <span class="queue-text" title="${escapeHtml(item.text)}">${escapeHtml(item.text)}</span>
+        <button type="button" class="btn-icon queue-del" title="취소">×</button>
+      `;
+      chip.querySelector(".queue-del").onclick = () => {
+        if (item.kind === "steer") state.steerQueue.splice(item.idx, 1);
+        else state.promptQueue.splice(item.idx, 1);
+        renderQueueBar();
+      };
+      bar.appendChild(chip);
+    });
+  }
+
+  function computeSimpleDiff(oldText, newText) {
+    const oldLines = String(oldText || "").split(/\r?\n/);
+    const newLines = String(newText || "").split(/\r?\n/);
+    // Fast prefix/suffix trim + LCS-lite for responsive UI even on large netlists
+    let start = 0;
+    while (start < oldLines.length && start < newLines.length && oldLines[start] === newLines[start]) start++;
+    let oldEnd = oldLines.length - 1;
+    let newEnd = newLines.length - 1;
+    while (oldEnd >= start && newEnd >= start && oldLines[oldEnd] === newLines[newEnd]) {
+      oldEnd--;
+      newEnd--;
+    }
+    const out = [];
+    const ctxStart = Math.max(0, start - 2);
+    for (let i = ctxStart; i < start; i++) out.push({ kind: "ctx", line: `  ${i + 1} | ${oldLines[i]}` });
+    for (let i = start; i <= oldEnd && out.length < 160; i++) out.push({ kind: "del", line: `- ${i + 1} | ${oldLines[i]}` });
+    for (let i = start; i <= newEnd && out.length < 220; i++) out.push({ kind: "add", line: `+ ${i + 1} | ${newLines[i]}` });
+    const ctxEnd = Math.min(newLines.length - 1, newEnd + 2);
+    for (let i = newEnd + 1; i <= ctxEnd && out.length < 230; i++) out.push({ kind: "ctx", line: `  ${i + 1} | ${newLines[i]}` });
+    if (!out.length) out.push({ kind: "ctx", line: "(변경된 줄 없음)" });
+    return out;
+  }
+
+  async function requestToolApproval(turnView, fnName, fnArgs) {
+    if (!state.approvalGate || state.sessionAutoApprove || !APPROVAL_REQUIRED_TOOLS.has(fnName)) {
+      return { allowed: true };
+    }
+    let detailHtml = "";
+    if (fnName === "write_file") {
+      let existingContent = "";
+      let isNew = false;
+      try {
+        const prev = await relay.readFile(fnArgs.path, { full: true });
+        existingContent = prev?.content || "";
+      } catch (_) {
+        isNew = true;
+      }
+      const diffRows = computeSimpleDiff(existingContent, fnArgs.content || "");
+      const diffHtml = diffRows
+        .map((r) => `<div class="diff-line diff-${r.kind}">${escapeHtml(r.line)}</div>`)
+        .join("");
+      detailHtml =
+        `<div class="approval-meta">대상 파일: <code>${escapeHtml(fnArgs.path || "")}</code> ${isNew ? "(신규 생성)" : "(수정)"}</div>` +
+        `<div class="diff-box">${diffHtml}</div>`;
+    } else if (fnName === "run_cmd") {
+      detailHtml = `<div class="approval-meta">실행 명령:</div><pre class="approval-cmd">${escapeHtml(fnArgs.command || "")}</pre>`;
+    } else {
+      detailHtml = `<div class="approval-meta">호출 파라미터:</div><pre class="approval-cmd">${escapeHtml(JSON.stringify(fnArgs, null, 2))}</pre>`;
+    }
+
+    return new Promise((resolve) => {
+      state.pendingApprovalResolve = resolve;
+      turnView.showApprovalCard(fnName, detailHtml, (decision) => {
+        state.pendingApprovalResolve = null;
+        if (decision === "auto") {
+          state.sessionAutoApprove = true;
+          updatePowerModeButtons();
+          resolve({ allowed: true });
+        } else {
+          resolve({ allowed: decision === "allow" });
+        }
+      });
+    });
+  }
+
+  function rewindOrForkAtTurn(turnIndex, mode = "rewind") {
+    if (state.sending) {
+      showToast("응답 생성 중에는 되감기/분기를 할 수 없습니다.");
+      return;
+    }
+    const ws = getActiveWorkspace();
+    const sess = getActiveSession();
+    if (!ws || !sess) return;
+    const turn = (sess.uiTurns || [])[turnIndex];
+    if (!turn || turn.role !== "user") return;
+
+    // Locate corresponding index in sess.messages
+    let cutMsgIdx = typeof turn.msgIndex === "number" ? turn.msgIndex : -1;
+    if (cutMsgIdx < 0 || cutMsgIdx > sess.messages.length) {
+      // Fallback: count user turns up to turnIndex
+      const userOrdinal = sess.uiTurns.slice(0, turnIndex).filter((t) => t.role === "user").length;
+      let seenUsers = 0;
+      cutMsgIdx = sess.messages.length;
+      for (let i = 0; i < sess.messages.length; i++) {
+        if (sess.messages[i].role === "user") {
+          if (seenUsers === userOrdinal) {
+            cutMsgIdx = i;
+            break;
+          }
+          seenUsers++;
+        }
+      }
+    }
+
+    if (mode === "fork") {
+      const forked = {
+        id: uid("sess"),
+        title: `${sess.title.replace(/\s*\(분기\)$/, "")} (분기)`,
+        updatedAt: Date.now(),
+        messages: JSON.parse(JSON.stringify(sess.messages.slice(0, cutMsgIdx))),
+        uiTurns: JSON.parse(JSON.stringify(sess.uiTurns.slice(0, turnIndex))),
+      };
+      ws.sessions.unshift(forked);
+      state.activeSessionId = forked.id;
+      state.messages = forked.messages;
+      saveWorkspacesState();
+      renderWorkspaceTree();
+      renderSessionChatTranscript(forked);
+      $("chatInput").value = turn.text || "";
+      $("chatInput").focus();
+      showToast("선택한 시점에서 새 세션으로 분기했습니다.");
+      return;
+    }
+
+    sess.messages = sess.messages.slice(0, cutMsgIdx);
+    sess.uiTurns = sess.uiTurns.slice(0, turnIndex);
+    sess.updatedAt = Date.now();
+    state.messages = sess.messages;
+    saveWorkspacesState();
+    renderWorkspaceTree();
+    renderSessionChatTranscript(sess);
+    $("chatInput").value = turn.text || "";
+    $("chatInput").focus();
+    showToast("선택한 시점으로 되감았습니다. 수정 후 다시 전송하세요.");
+  }
+
   // ---- Chat & 3-tier SSE Streaming Relay Loop ----
   function hideWelcome() {
     const w = $("chatWelcome");
@@ -2034,11 +2480,23 @@
     el.scrollTop = el.scrollHeight;
   }
 
-  function appendUserBubble(text, shouldScroll = true) {
+  function appendUserBubble(text, shouldScroll = true, opts = {}) {
     hideWelcome();
     const wrap = document.createElement("div");
-    wrap.className = "msg msg-user";
-    wrap.innerHTML = `<div class="msg-bubble">${escapeHtml(text)}</div>`;
+    wrap.className = `msg msg-user${opts.isSteer ? " msg-steer" : ""}`;
+    const steerBadge = opts.isSteer ? `<span class="steer-tag">STEER</span> ` : "";
+    const actionsHtml =
+      typeof opts.turnIndex === "number"
+        ? `<div class="msg-user-actions">` +
+            `<button type="button" class="btn-msg-act rewind-btn" title="이 질문 이전으로 되감고 수정">되감기</button>` +
+            `<button type="button" class="btn-msg-act fork-btn" title="이 시점에서 새 세션으로 분기">분기</button>` +
+          `</div>`
+        : "";
+    wrap.innerHTML = `<div class="msg-bubble">${steerBadge}${escapeHtml(text)}</div>${actionsHtml}`;
+    if (typeof opts.turnIndex === "number") {
+      wrap.querySelector(".rewind-btn").onclick = () => rewindOrForkAtTurn(opts.turnIndex, "rewind");
+      wrap.querySelector(".fork-btn").onclick = () => rewindOrForkAtTurn(opts.turnIndex, "fork");
+    }
     $("chatMessages").appendChild(wrap);
     if (shouldScroll) scrollChatBottom();
   }
@@ -2048,8 +2506,12 @@
     const wrap = document.createElement("div");
     wrap.className = "msg msg-assistant";
     wrap.innerHTML = `
-      <div class="msg-meta"><span>AGENT</span></div>
+      <div class="msg-meta">
+        <span>SPICEMATE</span>
+        <button type="button" class="btn-msg-act copy-msg-btn hidden" title="응답 마크다운 복사">복사</button>
+      </div>
       <div class="tool-trace-wrap"></div>
+      <div class="approval-slot"></div>
       <div class="msg-bubble">
         <div class="msg-status-line"><span class="spinner"></span><span class="status-label">응답 준비 중...</span></div>
         <div class="md-body"></div>
@@ -2062,7 +2524,17 @@
     const statusLabel = wrap.querySelector(".status-label");
     const mdBody = wrap.querySelector(".md-body");
     const traceWrap = wrap.querySelector(".tool-trace-wrap");
+    const approvalSlot = wrap.querySelector(".approval-slot");
+    const copyMsgBtn = wrap.querySelector(".copy-msg-btn");
     let streamedText = "";
+
+    copyMsgBtn.onclick = async () => {
+      const ok = await copyToClipboard(streamedText);
+      if (ok) {
+        copyMsgBtn.textContent = "복사됨";
+        setTimeout(() => { copyMsgBtn.textContent = "복사"; }, 1400);
+      }
+    };
 
     return {
       setStatus(label) {
@@ -2083,9 +2555,37 @@
       setFinalText(text) {
         streamedText = text || "";
         statusLine.classList.add("hidden");
+        approvalSlot.innerHTML = "";
         mdBody.innerHTML = renderMarkdown(streamedText || "(빈 응답)");
         wireCopyCodeButtons(mdBody);
+        if (streamedText) copyMsgBtn.classList.remove("hidden");
         if (shouldScroll) scrollChatBottom();
+      },
+      showApprovalCard(toolName, detailHtml, onDecision) {
+        statusLine.classList.remove("hidden");
+        statusLabel.textContent = `승인 대기 중 (${toolName})...`;
+        approvalSlot.innerHTML = `
+          <div class="approval-card">
+            <div class="approval-head">
+              <span class="approval-badge">APPROVAL</span>
+              <strong>${escapeHtml(toolName)}</strong> 실행을 승인할까요?
+            </div>
+            ${detailHtml}
+            <div class="approval-btns">
+              <button type="button" class="btn btn-primary btn-xs appr-allow">허용</button>
+              <button type="button" class="btn btn-xs appr-auto">이번 세션 자동 허용</button>
+              <button type="button" class="btn btn-ghost btn-xs appr-deny">거부</button>
+            </div>
+          </div>
+        `;
+        const done = (dec) => {
+          approvalSlot.innerHTML = "";
+          onDecision(dec);
+        };
+        approvalSlot.querySelector(".appr-allow").onclick = () => done("allow");
+        approvalSlot.querySelector(".appr-auto").onclick = () => done("auto");
+        approvalSlot.querySelector(".appr-deny").onclick = () => done("deny");
+        scrollChatBottom();
       },
       addToolTrace(scope, toolName, args, resultText) {
         const details = document.createElement("details");
@@ -2148,11 +2648,87 @@
   }
 
   async function sendChatMessage(overrideText = null) {
-    if (state.sending) return;
     const rawText = (overrideText !== null ? overrideText : $("chatInput").value).trim();
     if (!rawText) return;
 
+    // Built-in slash commands that work anytime (even while agent is running!)
+    const btwMatch = rawText.match(/^\/btw(?:\s+([\s\S]*))?$/i);
+    if (btwMatch) {
+      if (overrideText === null) $("chatInput").value = "";
+      hideSlashMenu();
+      hideMentionMenu();
+      await runBtwQuestion(btwMatch[1] || "");
+      return;
+    }
+    if (/^\/context$/i.test(rawText)) {
+      if (overrideText === null) $("chatInput").value = "";
+      hideSlashMenu();
+      hideMentionMenu();
+      await openContextModal();
+      return;
+    }
+
+    // Mid-flight Steer or Queue when agent is already running
+    if (state.sending) {
+      if (overrideText === null) $("chatInput").value = "";
+      hideSlashMenu();
+      hideMentionMenu();
+      const mode = $("steerModeSelect") ? $("steerModeSelect").value : "steer";
+      if (mode === "queue") {
+        state.promptQueue.push(rawText);
+        showToast("현재 응답 완료 후 자동 전송되도록 예약했습니다.");
+      } else {
+        state.steerQueue.push(rawText);
+        showToast("실행 중 방향 보정(Steer)을 등록했습니다. 다음 단계에 즉시 반영됩니다.");
+      }
+      renderQueueBar();
+      return;
+    }
+
+    // Built-in slash commands when idle
+    const compactMatch = rawText.match(/^\/compact(?:\s+([\s\S]*))?$/i);
+    if (compactMatch) {
+      if (overrideText === null) $("chatInput").value = "";
+      hideSlashMenu();
+      hideMentionMenu();
+      await runCompactChat(compactMatch[1] || "", false);
+      return;
+    }
+    if (/^\/plan$/i.test(rawText)) {
+      if (overrideText === null) $("chatInput").value = "";
+      hideSlashMenu();
+      hideMentionMenu();
+      togglePlanMode();
+      return;
+    }
+    if (/^\/clear$/i.test(rawText)) {
+      if (overrideText === null) $("chatInput").value = "";
+      hideSlashMenu();
+      hideMentionMenu();
+      $("clearChatBtn").click();
+      return;
+    }
+    if (/^\/rewind$/i.test(rawText)) {
+      if (overrideText === null) $("chatInput").value = "";
+      hideSlashMenu();
+      hideMentionMenu();
+      const sess = getActiveSession();
+      const turns = sess?.uiTurns || [];
+      let lastUserIdx = -1;
+      for (let i = turns.length - 1; i >= 0; i--) {
+        if (turns[i].role === "user") { lastUserIdx = i; break; }
+      }
+      if (lastUserIdx >= 0) rewindOrForkAtTurn(lastUserIdx, "rewind");
+      else showToast("되감을 이전 질문이 없습니다.");
+      return;
+    }
+
     const session = ensureActiveSessionForChat();
+
+    // Auto-Compact check before sending (200K / 256K hardcoded threshold)
+    if (state.autoCompact && state.messages.length >= 4 && estimateCurrentContextTokens() >= AUTO_COMPACT_TOKENS) {
+      await runCompactChat("", true);
+    }
 
     // Auto-sync active workspace path before sending
     const inputWorkspace = getActiveWorkspacePath();
@@ -2183,14 +2759,20 @@
       }
     }
 
-    $("chatInput").value = "";
+    if (overrideText === null) $("chatInput").value = "";
     hideSlashMenu();
-    appendUserBubble(rawText);
-    state.messages.push({ role: "user", content: promptText });
+    hideMentionMenu();
 
+    const msgIdxBeforePush = state.messages.length;
+    state.messages.push({ role: "user", content: promptText });
+    state.promptHistory.push(rawText);
+    state.promptHistoryIdx = -1;
+
+    let userTurnIdx = undefined;
     if (session) {
       session.uiTurns = session.uiTurns || [];
-      session.uiTurns.push({ role: "user", text: rawText });
+      userTurnIdx = session.uiTurns.length;
+      session.uiTurns.push({ role: "user", text: rawText, msgIndex: msgIdxBeforePush });
       if (session.title === "새 세션") {
         session.title = rawText.replace(/\s+/g, " ").slice(0, 28) + (rawText.length > 28 ? "…" : "");
       }
@@ -2198,22 +2780,26 @@
       saveWorkspacesState();
       renderWorkspaceTree();
     }
+    appendUserBubble(rawText, true, { turnIndex: userTurnIdx });
+    updateContextMeterUI();
 
     state.sending = true;
-    $("sendBtn").disabled = true;
+    if ($("sendBtnLabel")) $("sendBtnLabel").textContent = "보정/예약";
+    if ($("steerModeSelect")) $("steerModeSelect").classList.remove("hidden");
     $("stopBtn").classList.remove("hidden");
 
     const turnView = createAssistantTurnView();
     const collectedTraces = [];
     let finalAssistantText = "";
     let finished = false;
+    let retriedOverflowCompact = false;
 
     try {
       let explicitForThisTurn = state.activeExplicitSkill;
       state.activeExplicitSkill = null;
       $("activeSkillChip").classList.add("hidden");
 
-      const maxHops = 8;
+      const maxHops = 10;
       for (let hop = 0; hop < maxHops; hop++) {
         state.abortController = new AbortController();
         const resp = await fetch("/api/chat/stream", {
@@ -2231,6 +2817,7 @@
             mcp_tools: relay.mcpTools,
             explicit_skill: explicitForThisTurn,
             harness_connected: relay.connected,
+            plan_mode: state.planMode,
           }),
         });
         explicitForThisTurn = null;
@@ -2252,6 +2839,12 @@
           delta: (p) => {
             if (p.content) turnView.appendDelta(p.content);
           },
+          usage: (p) => {
+            if (p && typeof p.prompt_tokens === "number" && p.prompt_tokens > 0) {
+              state.lastUsagePromptTokens = p.prompt_tokens;
+              updateContextMeterUI(p.prompt_tokens);
+            }
+          },
           server_tool_result: (p) => {
             const tr = { scope: "server", tool: p.tool, arguments: p.arguments || {}, result: p.result || "" };
             collectedTraces.push(tr);
@@ -2269,6 +2862,20 @@
         });
 
         if (streamError) {
+          // Defensive Auto-Compact on context length overflow
+          if (
+            state.autoCompact &&
+            !retriedOverflowCompact &&
+            /(context.?length|maximum context|too many tokens|prompt is too long|token limit)/i.test(streamError)
+          ) {
+            retriedOverflowCompact = true;
+            turnView.setStatus("컨텍스트 초과 감지 → 자동 압축 후 재시도 중...");
+            const ok = await runCompactChat("", true);
+            if (ok) {
+              state.messages.push({ role: "user", content: promptText });
+              continue;
+            }
+          }
           finalAssistantText = `**오류:** ${streamError}`;
           turnView.setFinalText(finalAssistantText);
           finished = true;
@@ -2290,18 +2897,25 @@
             const fnName = tc.function?.name;
             let fnArgs = {};
             try { fnArgs = JSON.parse(tc.function?.arguments || "{}"); } catch (_) {}
-            turnView.setStatus(`로컬 에이전트 실행 중 (${fnName})...`);
+
+            // Approval Gate & Diff Preview for write_file / run_cmd / submit_managed_hspice_job
+            const approval = await requestToolApproval(turnView, fnName, fnArgs);
             let resultContent = "";
-            try {
-              const localRes = await relay.executeLocalTool(fnName, fnArgs);
-              resultContent = JSON.stringify(localRes);
-              if (fnName === "install_hub_skill") {
-                showToast(`Hub 스킬 '${fnArgs.slug}'을 로컬에 설치했습니다.`);
-              } else if (fnName && /hspice_job/i.test(fnName) && state.rightSidebarOpen && state.rightTab === "hspice") {
-                pollHspiceJobs(true);
+            if (!approval.allowed) {
+              resultContent = JSON.stringify({ error: "사용자가 해당 툴 실행을 거부했습니다." });
+            } else {
+              turnView.setStatus(`로컬 에이전트 실행 중 (${fnName})...`);
+              try {
+                const localRes = await relay.executeLocalTool(fnName, fnArgs);
+                resultContent = JSON.stringify(localRes);
+                if (fnName === "install_hub_skill") {
+                  showToast(`Hub 스킬 '${fnArgs.slug}'을 로컬에 설치했습니다.`);
+                } else if (fnName && /hspice_job/i.test(fnName) && state.rightSidebarOpen && state.rightTab === "hspice") {
+                  pollHspiceJobs(true);
+                }
+              } catch (err) {
+                resultContent = JSON.stringify({ error: err.message });
               }
-            } catch (err) {
-              resultContent = JSON.stringify({ error: err.message });
             }
             const displayArgs = fnName === "install_hub_skill"
               ? { skill_id: fnArgs.skill_id, slug: fnArgs.slug, title: fnArgs.title }
@@ -2316,6 +2930,24 @@
               content: resultContent,
             });
           }
+
+          // Inject any mid-flight Steer instructions immediately before the next hop!
+          if (state.steerQueue.length > 0) {
+            const steers = state.steerQueue.splice(0, state.steerQueue.length);
+            renderQueueBar();
+            const combinedSteer = steers.join("\n");
+            const steerMsgIdx = state.messages.length;
+            state.messages.push({
+              role: "user",
+              content: `[실행 중 사용자 방향 보정(Steer)]\n${combinedSteer}`,
+            });
+            if (session) {
+              const idx = session.uiTurns.length;
+              session.uiTurns.push({ role: "user", text: combinedSteer, msgIndex: steerMsgIdx, isSteer: true });
+              appendUserBubble(combinedSteer, true, { turnIndex: idx, isSteer: true });
+            }
+          }
+          updateContextMeterUI();
           continue;
         }
 
@@ -2326,7 +2958,7 @@
       }
 
       if (!finished) {
-        finalAssistantText = "연속 로컬 툴 호출 한도(8회)에 도달했습니다. 요청을 나누어 다시 시도해 주세요.";
+        finalAssistantText = "연속 로컬 툴 호출 한도(10회)에 도달했습니다. 요청을 나누어 다시 시도해 주세요.";
         state.messages.push({ role: "assistant", content: finalAssistantText });
         turnView.setFinalText(finalAssistantText);
       }
@@ -2350,12 +2982,26 @@
       }
       state.sending = false;
       state.abortController = null;
-      $("sendBtn").disabled = false;
+      if ($("sendBtnLabel")) $("sendBtnLabel").textContent = "전송";
+      if ($("steerModeSelect")) $("steerModeSelect").classList.add("hidden");
       $("stopBtn").classList.add("hidden");
+      updateContextMeterUI();
+
+      // Any remaining steer or queued message executes cleanly as the next turn
+      const nextFollowup = state.steerQueue.shift() || state.promptQueue.shift();
+      renderQueueBar();
+      if (nextFollowup) {
+        setTimeout(() => sendChatMessage(nextFollowup), 120);
+      }
     }
   }
 
   async function stopGeneration() {
+    if (state.pendingApprovalResolve) {
+      const r = state.pendingApprovalResolve;
+      state.pendingApprovalResolve = null;
+      r({ allowed: false });
+    }
     if (state.abortController) {
       state.abortController.abort();
     }
@@ -2364,14 +3010,16 @@
     }
   }
 
-  // ---- Keyboard-Navigable Slash Autocomplete ----
+  // ---- Keyboard-Navigable Slash Commands/Skills & @File Mention Autocomplete ----
   function getSlashCandidateSkills() {
-    const merged = [];
-    const seen = new Set();
+    const merged = [...BUILTIN_SLASH_COMMANDS];
+    const seen = new Set(merged.map((c) => c.slug));
     if (relay.connected) {
       for (const s of relay.localSkills || []) {
-        seen.add(s.slug);
-        merged.push({ ...s, source: "local" });
+        if (!seen.has(s.slug)) {
+          seen.add(s.slug);
+          merged.push({ ...s, source: "local" });
+        }
       }
     }
     for (const s of getEnabledDefaultSkills()) {
@@ -2385,6 +3033,20 @@
 
   async function pickSlashSkill(sk) {
     if (!sk) return;
+    if (sk.source === "cmd") {
+      if (sk.slug === "btw") {
+        $("chatInput").value = "/btw ";
+        $("chatInput").focus();
+        return;
+      }
+      if (sk.slug === "compact") {
+        $("chatInput").value = "/compact ";
+        $("chatInput").focus();
+        return;
+      }
+      await sendChatMessage(`/${sk.slug}`);
+      return;
+    }
     if (sk.source === "default") await activateExplicitDefaultSkill(sk.slug);
     else await activateExplicitSkill(sk.slug);
   }
@@ -2400,7 +3062,12 @@
       const div = document.createElement("div");
       div.className = `slash-item ${idx === state.slashIndex ? "active" : ""}`;
       div.setAttribute("role", "option");
-      const badge = sk.source === "default" ? `<span class="skill-source-badge">기본</span>` : "";
+      const badge =
+        sk.source === "cmd"
+          ? `<span class="skill-source-badge cmd-badge">명령</span>`
+          : sk.source === "default"
+            ? `<span class="skill-source-badge">기본</span>`
+            : "";
       div.innerHTML = `<div class="slash-item-name">/${escapeHtml(sk.slug)} ${badge}</div><div class="slash-item-desc">${escapeHtml(sk.description || sk.title)}</div>`;
       div.onclick = async () => {
         $("chatInput").value = "";
@@ -2414,8 +3081,12 @@
 
   function updateSlashMenu() {
     const val = $("chatInput").value;
+    if (!val.startsWith("/") || /\s/.test(val)) {
+      hideSlashMenu();
+      return;
+    }
     const candidates = getSlashCandidateSkills();
-    if (!val.startsWith("/") || /\s/.test(val) || !candidates.length) {
+    if (!candidates.length) {
       hideSlashMenu();
       return;
     }
@@ -2431,6 +3102,77 @@
     state.slashMatches = [];
     state.slashIndex = 0;
     $("slashMenu").classList.add("hidden");
+  }
+
+  function hideMentionMenu() {
+    state.mentionMatches = [];
+    state.mentionIndex = 0;
+    state.mentionRange = null;
+    if ($("mentionMenu")) $("mentionMenu").classList.add("hidden");
+  }
+
+  function renderMentionMenu() {
+    const menu = $("mentionMenu");
+    if (!menu || !state.mentionMatches.length) {
+      hideMentionMenu();
+      return;
+    }
+    menu.innerHTML = "";
+    state.mentionMatches.forEach((item, idx) => {
+      const div = document.createElement("div");
+      div.className = `slash-item ${idx === state.mentionIndex ? "active" : ""}`;
+      div.setAttribute("role", "option");
+      const label = item.is_dir ? `${item.name}/` : item.name;
+      const meta = item.is_dir ? "폴더" : formatBytes(item.size);
+      div.innerHTML = `<div class="slash-item-name">@${escapeHtml(label)}</div><div class="slash-item-desc">${escapeHtml(meta)}</div>`;
+      div.onclick = () => insertMentionChoice(item);
+      menu.appendChild(div);
+    });
+    menu.classList.remove("hidden");
+  }
+
+  function insertMentionChoice(item) {
+    if (!item || !state.mentionRange) return;
+    const inp = $("chatInput");
+    const val = inp.value;
+    const { start, end } = state.mentionRange;
+    const insertText = (item.is_dir ? `${item.name}/` : item.name) + " ";
+    inp.value = val.slice(0, start) + insertText + val.slice(end);
+    const nextPos = start + insertText.length;
+    inp.setSelectionRange(nextPos, nextPos);
+    hideMentionMenu();
+    inp.focus();
+  }
+
+  async function updateMentionMenu() {
+    const inp = $("chatInput");
+    const pos = inp.selectionStart ?? inp.value.length;
+    const before = inp.value.slice(0, pos);
+    const m = before.match(/(^|\s)@([^\s@]*)$/);
+    if (!m || !relay.connected) {
+      hideMentionMenu();
+      return;
+    }
+    const query = (m[2] || "").toLowerCase();
+    const atStart = pos - m[2].length - 1;
+    state.mentionRange = { start: atStart, end: pos };
+
+    let source = state.workspaceMentionCache.length ? state.workspaceMentionCache : state.fileExplorerEntries;
+    if (!source.length) {
+      try {
+        const res = await relay.listDir(".");
+        source = Array.isArray(res?.items) ? res.items : [];
+        state.workspaceMentionCache = source.slice();
+      } catch (_) {
+        source = [];
+      }
+    }
+    state.mentionMatches = source
+      .filter((it) => it.name.toLowerCase().includes(query))
+      .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name))
+      .slice(0, 15);
+    state.mentionIndex = 0;
+    renderMentionMenu();
   }
 
   // ---- Skill Extraction & Upload Modal ----
@@ -2968,6 +3710,31 @@
   };
   $("sendBtn").onclick = () => sendChatMessage();
   $("stopBtn").onclick = stopGeneration;
+  $("contextMeterBtn").onclick = openContextModal;
+  $("closeBtwBtn").onclick = () => $("btwOverlay").classList.add("hidden");
+  $("planModeBtn").onclick = () => togglePlanMode();
+  $("exitPlanBtn").onclick = () => togglePlanMode(false);
+  $("approvalModeBtn").onclick = () => {
+    if (state.sessionAutoApprove) {
+      state.sessionAutoApprove = false;
+      state.approvalGate = true;
+    } else {
+      state.approvalGate = !state.approvalGate;
+    }
+    try { localStorage.setItem(STORAGE_APPROVAL_GATE, state.approvalGate ? "1" : "0"); } catch (_) {}
+    updatePowerModeButtons();
+    showToast(state.approvalGate ? "파일 수정(Diff)·명령·Job 실행 전 승인 확인을 켰습니다." : "승인 확인 없이 자동 실행으로 전환했습니다.");
+  };
+  $("autoCompactCheck").onchange = (e) => {
+    state.autoCompact = Boolean(e.target.checked);
+    try { localStorage.setItem(STORAGE_AUTO_COMPACT, state.autoCompact ? "1" : "0"); } catch (_) {}
+  };
+  $("runCompactNowBtn").onclick = async () => {
+    const focus = $("compactFocusInput").value.trim();
+    closeModal("contextModal");
+    $("compactFocusInput").value = "";
+    await runCompactChat(focus, false);
+  };
 
   $("clearChatBtn").onclick = () => {
     if (state.sending) stopGeneration();
@@ -3007,9 +3774,37 @@
     $("installBanner").classList.add("hidden");
   };
 
-  // Chat input + Slash keyboard nav
-  $("chatInput").addEventListener("input", updateSlashMenu);
+  // Chat input + Slash, @File Mention & Prompt History keyboard nav
+  $("chatInput").addEventListener("input", () => {
+    updateSlashMenu();
+    updateMentionMenu();
+  });
   $("chatInput").addEventListener("keydown", async (e) => {
+    const mentionOpen = !$("mentionMenu").classList.contains("hidden") && state.mentionMatches.length > 0;
+    if (mentionOpen) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        state.mentionIndex = (state.mentionIndex + 1) % state.mentionMatches.length;
+        renderMentionMenu();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        state.mentionIndex = (state.mentionIndex - 1 + state.mentionMatches.length) % state.mentionMatches.length;
+        renderMentionMenu();
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        e.preventDefault();
+        insertMentionChoice(state.mentionMatches[state.mentionIndex]);
+        return;
+      }
+      if (e.key === "Escape") {
+        hideMentionMenu();
+        return;
+      }
+    }
+
     const menuOpen = !$("slashMenu").classList.contains("hidden") && state.slashMatches.length > 0;
     if (menuOpen) {
       if (e.key === "ArrowDown") {
@@ -3037,6 +3832,30 @@
         return;
       }
     }
+
+    // Prompt history ↑ / ↓ when input is empty or already cycling history
+    const inp = $("chatInput");
+    if (e.key === "ArrowUp" && (!inp.value.trim() || state.promptHistoryIdx >= 0) && state.promptHistory.length) {
+      if (inp.selectionStart === 0) {
+        e.preventDefault();
+        if (state.promptHistoryIdx < 0) state.promptHistoryIdx = state.promptHistory.length - 1;
+        else if (state.promptHistoryIdx > 0) state.promptHistoryIdx--;
+        inp.value = state.promptHistory[state.promptHistoryIdx] || "";
+        return;
+      }
+    }
+    if (e.key === "ArrowDown" && state.promptHistoryIdx >= 0) {
+      e.preventDefault();
+      if (state.promptHistoryIdx < state.promptHistory.length - 1) {
+        state.promptHistoryIdx++;
+        inp.value = state.promptHistory[state.promptHistoryIdx] || "";
+      } else {
+        state.promptHistoryIdx = -1;
+        inp.value = "";
+      }
+      return;
+    }
+
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       sendChatMessage();
@@ -3154,6 +3973,7 @@
     setRightSidebarOpen(false);
     loadUserConfigLocal();
     loadDisabledDefaultSkills();
+    loadPowerPreferences();
     loadWorkspacesState();
     const activeWs = getActiveWorkspace();
     const activeSess = getActiveSession();

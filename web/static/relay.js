@@ -400,8 +400,68 @@ class HarnessRelay {
     return this.call("tool.list_dir", { path });
   }
 
-  async readFile(path) {
-    return this.call("tool.read_file", { path });
+  async readFile(path, opts = {}) {
+    const params = { path };
+    if (opts && opts.full) params.full = true;
+    if (opts && opts.start_line) params.start_line = Number(opts.start_line);
+    if (opts && opts.end_line) params.end_line = Number(opts.end_line);
+    if (opts && opts.tail_lines) params.tail_lines = Number(opts.tail_lines);
+    return this.call("tool.read_file", params);
+  }
+
+  _guardLegacyReadResult(res, args) {
+    if (!res || typeof res.content !== "string" || typeof res.total_lines === "number") {
+      return res;
+    }
+    // Client-side safety slice when connected to pre-v1.5.0 binary
+    const lines = res.content.split(/\r?\n/);
+    const total = lines.length;
+    const tailN = Number(args?.tail_lines || 0);
+    const startN = Number(args?.start_line || 0);
+    const endN = Number(args?.end_line || 0);
+    if (tailN > 0) {
+      const n = Math.min(tailN, 400);
+      const from = Math.max(0, total - n);
+      const sliced = lines.slice(from).map((l, i) => `${from + i + 1}: ${l}`).join("\n").slice(0, 48 * 1024);
+      return { ...res, total_lines: total, start_line: from + 1, end_line: total, truncated: from > 0, content: sliced };
+    }
+    if (startN > 0 || endN > 0) {
+      const s = Math.max(1, startN || 1);
+      const e = Math.min(total, endN && endN >= s ? Math.min(endN, s + 399) : s + 399);
+      const sliced = lines.slice(s - 1, e).map((l, i) => `${s + i}: ${l}`).join("\n").slice(0, 48 * 1024);
+      return { ...res, total_lines: total, start_line: s, end_line: e, truncated: e < total, content: sliced };
+    }
+    if (total > 240 || res.content.length > 32 * 1024) {
+      const head = lines.slice(0, 120).map((l, i) => `${i + 1}: ${l}`).join("\n").slice(0, 16 * 1024);
+      const tailFrom = Math.max(120, total - 120);
+      const tail = lines.slice(tailFrom).map((l, i) => `${tailFrom + i + 1}: ${l}`).join("\n").slice(0, 16 * 1024);
+      const omitted = Math.max(0, tailFrom - 120);
+      return {
+        ...res,
+        total_lines: total,
+        truncated: true,
+        hint: "파일이 커서 앞/끝 일부만 표시했습니다. grep_file 또는 read_file(start_line, end_line, tail_lines)을 사용하세요.",
+        content: `${head}\n\n... [${omitted} lines omitted (total ${total} lines)] ...\n\n${tail}`,
+      };
+    }
+    return res;
+  }
+
+  async grepFile(args) {
+    try {
+      return await this.call("tool.grep_file", args);
+    } catch (err) {
+      if (err && /알 수 없는 메서드:\s*tool\.grep_file/i.test(String(err.message || ""))) {
+        const sq = (v) => "'" + String(v || "").replace(/'/g, "'\\''") + "'";
+        const ic = args.ignore_case === false ? "" : "-i";
+        const ctx = Math.max(0, Math.min(5, Number(args.context_lines ?? 2)));
+        const maxM = Math.max(1, Math.min(100, Number(args.max_matches || 40)));
+        const cmd = `grep -n -E ${ic} -C ${ctx} -m ${maxM} -- ${sq(args.pattern)} ${sq(args.path)} || true`;
+        const res = await this.call("tool.run_cmd", { command: cmd, timeout_sec: 20 });
+        return { path: args.path, pattern: args.pattern, output: (res?.stdout || "").slice(0, 32 * 1024) };
+      }
+      throw err;
+    }
   }
 
   async openInGedit(path) {
@@ -496,8 +556,12 @@ class HarnessRelay {
 
   async executeLocalTool(name, args) {
     switch (name) {
-      case "read_file":
-        return this.call("tool.read_file", args);
+      case "read_file": {
+        const res = await this.call("tool.read_file", args);
+        return this._guardLegacyReadResult(res, args);
+      }
+      case "grep_file":
+        return this.grepFile(args);
       case "write_file":
         return this.call("tool.write_file", args);
       case "list_dir":

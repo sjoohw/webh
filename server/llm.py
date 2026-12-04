@@ -145,6 +145,8 @@ class LLMClient:
                         msg = choices[0].get("message", {})
                         if msg.get("content"):
                             yield {"type": "delta", "content": msg["content"]}
+                        if isinstance(data.get("usage"), dict):
+                            yield {"type": "usage", "usage": data["usage"]}
                         yield {"type": "message", "message": msg}
                         return
 
@@ -164,6 +166,9 @@ class LLMClient:
                             chunk = json.loads(data_str)
                         except json.JSONDecodeError:
                             continue
+
+                        if isinstance(chunk.get("usage"), dict):
+                            yield {"type": "usage", "usage": chunk["usage"]}
 
                         choices = chunk.get("choices") or []
                         if not choices:

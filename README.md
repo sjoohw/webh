@@ -24,6 +24,13 @@
 - **우측 메뉴바 — `파일` 탐색기 & `HSPICE` 상태 모니터 (기본 숨김)**:
   - **`파일` 탭**: 선택한 Workspace의 파일·하위 폴더 탐색, 확장자 필터(`.sp`, `.lis`, `.mt?`, `.csv`, `.tr?` + 사용자 직접 필터), 파일 내용 미리보기, **`gedit` 바로 열기**, 채팅창 경로 삽입 지원.
   - **`HSPICE` 탭**: 연결된 `hspice-mcp`의 read-only 툴(`get_managed_hspice_job`)만 안전하게 폴링(자동 재제출 없음)해 MCP/LSF Job 상태를 표시하며, `폴더 보기` 버튼으로 `run_directory`를 즉시 `파일` 탭에서 열어볼 수 있습니다.
+- **Claude 스타일 파워 채팅 기능**:
+  - **컨텍스트 관리 (`/context`, `/compact`, Auto-Compact)**: `256K` 컨텍스트 한도 / `200K` 도달 시 자동 압축(하드코딩) + 컨텍스트 초과 에러 시 자동 압축 재시도, 항목별 토큰 시각화 모달.
+  - **Steer · 예약 큐 · 히스토리**: 응답 실행 중에도 입력창이 열려 있어 다음 step에 즉시 방향을 보정(**Steer**)하거나 완료 후 예약 실행(**Queue**) 가능, `↑`/`↓` 프롬프트 히스토리 지원.
+  - **`/btw` 샛길 질문**: 메인 대화 기록과 Skill화 대상을 오염시키지 않고 툴 없이 즉시 오버레이 답변 확인.
+  - **`@파일명` 자동완성 · 표 `[엑셀 복사]` · `/rewind` / 분기**: Workspace 파일 멘션, 결과 표 TSV 원클릭 복사, 과거 질문 시점 되감기 및 새 세션 분기.
+  - **`/plan` 모드 & Diff/명령 승인 게이트**: 읽기 전용 계획 모드 전환, `write_file`(Diff 미리보기)·`run_cmd`·`submit_managed_hspice_job` 실행 전 승인 확인(세션 자동 허용 토글 지원).
+- **대용량 `.lis` 스마트 읽기 (`read_file` 구간/tail + `grep_file` + 기본 스킬)**: 대용량 파일 전체 로드 시 앞/끝 일부(~32KB)만 반환해 컨텍스트 폭발을 차단하고, `grep_file` + `default_skills/large-log-triage.md` 기본 스킬로 선검색·후확대 분석 수행.
 - **서버 기본 제공 스킬 (`DEFAULT_SKILLS_DIR`)**: 서버의 `default_skills/` 폴더에 `.md` 또는 `<스킬폴더>/SKILL.md`를 넣어두면 재시작 없이 모든 사용자에게 기본 활성화(Default ON)되며, 각 사용자는 `Skill` 팝업에서 개별 ON/OFF 토글이 가능합니다.
 - **ZIP 패키지 멀티파일 스킬 & Skill Hub**:
   - 단일 `.md`뿐 아니라 예제 코드·스크립트가 포함된 **`.zip` 스킬 패키지** 업로드/다운로드/미리보기 지원 (기본 제한: ZIP 2MB, 해제 총 5MB, 단일 파일 1MB, 최대 50개).
@@ -37,7 +44,7 @@
 
 ## 배포 가이드
 
-### 1. Go 로컬 에이전트 정적 바이너리 배치 (`v1.4.0`)
+### 1. Go 로컬 에이전트 정적 바이너리 배치 (`v1.5.0`)
 
 GitHub Actions(`.github/workflows/build-agent.yml`) 또는 Releases에서 빌드된 `agent-linux-amd64`를 받아 `harness/agent-linux-amd64`에 배치합니다. 직접 빌드 시(Go 1.22+, 외부 모듈 0%):
 
@@ -67,7 +74,7 @@ cp .env.example .env
 | `LLM_DEFAULT_MODEL` | 첫 번째 모델 `id` | 기본 선택 모델 `id` |
 | `LLM_CUSTOM_HEADERS` | `'{"X-Custom-Auth":"{knox_id}"}'` | 커스텀 헤더 (`{knox_id}` 치환 지원) |
 | `LLM_KNOX_ID_HEADER` | 빈 값 또는 헤더명 | 별도 KNOX ID 헤더명 (비우면 미전송) |
-| `AGENT_SCHEME` / `AGENT_VERSION` | `myagent` / `1.4.0` | 로컬 에이전트 URL 스킴 및 자동업데이트 기준 버전 |
+| `AGENT_SCHEME` / `AGENT_VERSION` | `myagent` / `1.5.0` | 로컬 에이전트 URL 스킴 및 자동업데이트 기준 버전 |
 | `SKILL_ZIP_MAX_BYTES` | `2097152` (2MB) | 스킬 ZIP 업로드 최대 크기 |
 | `SKILL_ZIP_MAX_UNCOMPRESSED_BYTES` | `5242880` (5MB) | 압축 해제 후 전체 용량 제한 (ZIP 폭탄 방지) |
 | `SKILL_ZIP_MAX_FILE_BYTES` | `1048576` (1MB) | 스킬 부속 파일 1개 최대 크기 |
@@ -117,7 +124,7 @@ curl -s http://<중앙서버>:8080/install.sh | bash
 ## 검증 및 테스트
 
 ```bash
-# 중앙 서버 통합 테스트 (9개 통과)
+# 중앙 서버 통합 테스트 (10개 통과)
 python3.11 -m unittest discover -s tests -v
 
 # Go 로컬 에이전트 단위 테스트

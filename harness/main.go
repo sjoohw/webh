@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const agentVersion = "1.4.0"
+const agentVersion = "1.5.0"
 
 type rpcRequest struct {
 	ID     string         `json:"id"`
@@ -197,6 +197,18 @@ func getInt(m map[string]any, key string, def int) int {
 	if v, ok := m[key]; ok {
 		if f, ok := v.(float64); ok {
 			return int(f)
+		}
+	}
+	return def
+}
+
+func getBool(m map[string]any, key string, def bool) bool {
+	if m == nil {
+		return def
+	}
+	if v, ok := m[key]; ok {
+		if b, ok := v.(bool); ok {
+			return b
 		}
 	}
 	return def
@@ -430,7 +442,23 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 				res = map[string]any{"workspace_path": workspacePath}
 			}
 		case "tool.read_file":
-			res, callErr = toolReadFile(workspacePath, getStr(req.Params, "path"))
+			res, callErr = toolReadFile(
+				workspacePath,
+				getStr(req.Params, "path"),
+				getInt(req.Params, "start_line", 0),
+				getInt(req.Params, "end_line", 0),
+				getInt(req.Params, "tail_lines", 0),
+				getBool(req.Params, "full", false),
+			)
+		case "tool.grep_file":
+			res, callErr = toolGrepFile(
+				workspacePath,
+				getStr(req.Params, "path"),
+				getStr(req.Params, "pattern"),
+				getBool(req.Params, "ignore_case", true),
+				getInt(req.Params, "context_lines", 2),
+				getInt(req.Params, "max_matches", 40),
+			)
 		case "tool.write_file":
 			res, callErr = toolWriteFile(workspacePath, getStr(req.Params, "path"), getStr(req.Params, "content"))
 		case "tool.list_dir":

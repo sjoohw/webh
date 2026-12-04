@@ -18,23 +18,88 @@ router = APIRouter(prefix="/api/chat", tags=["chat"])
 
 SERVER_TOOL_NAMES = {"search_skill_hub", "get_hub_skill"}
 HYBRID_INSTALL_TOOL = "install_hub_skill"
-LOCAL_TOOL_NAMES = {"read_file", "write_file", "list_dir", "run_cmd", "load_skill", HYBRID_INSTALL_TOOL}
+LOCAL_TOOL_NAMES = {
+    "read_file",
+    "grep_file",
+    "write_file",
+    "list_dir",
+    "run_cmd",
+    "load_skill",
+    HYBRID_INSTALL_TOOL,
+}
+
+# Hardcoded context window & auto-compact thresholds
+MAX_CONTEXT_TOKENS = 256_000
+AUTO_COMPACT_TOKENS = 200_000
+
+# Mutating / execution tools excluded when Plan Mode is active
+PLAN_MODE_BLOCKED_EXACT = {
+    "write_file",
+    "run_cmd",
+    HYBRID_INSTALL_TOOL,
+    "submit_managed_hspice_job",
+    "monitor_managed_hspice_job",
+    "monitor_managed_hspice_job_until_terminal",
+}
+PLAN_MODE_BLOCKED_PREFIXES = ("submit_", "write_", "delete_", "remove_", "run_", "promote_", "monitor_")
 
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "사용자 PC의 지정된 workspace_path 하위 파일 내용을 읽습니다.",
+            "description": "사용자 PC의 workspace_path 하위 파일을 읽습니다. 큰 파일(.lis 등)은 자동으로 앞/끝 일부만 반환하므로 start_line/end_line, tail_lines 또는 grep_file로 필요한 구간만 읽으세요.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "workspace_path 기준 상대 경로 (예: sim/test.sp)",
-                    }
+                        "description": "workspace_path 기준 상대 경로 (예: sim/test.sp, run.lis)",
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "읽기 시작 줄 번호 (1부터 시작, 선택)",
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "읽기 종료 줄 번호 (포함, 최대 400줄, 선택)",
+                    },
+                    "tail_lines": {
+                        "type": "integer",
+                        "description": "파일 끝에서부터 읽을 줄 수 (예: 100 — .lis 에러/완료 요약 확인에 유용)",
+                    },
                 },
                 "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grep_file",
+            "description": "대용량 파일(.lis, .sp, .log, .csv 등)에서 키워드나 정규식을 검색해 매칭된 줄 번호와 전후 문맥만 가볍게 반환합니다. 큰 파일을 읽기 전에 반드시 먼저 사용하세요.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "workspace_path 기준 상대 경로"},
+                    "pattern": {
+                        "type": "string",
+                        "description": "검색할 키워드 또는 정규식 (예: error|aborted|convergence)",
+                    },
+                    "ignore_case": {
+                        "type": "boolean",
+                        "description": "대소문자 무시 여부 (기본 true)",
+                    },
+                    "context_lines": {
+                        "type": "integer",
+                        "description": "매칭 줄 전후로 함께 보여줄 문맥 줄 수 (0~5, 기본 2)",
+                    },
+                    "max_matches": {
+                        "type": "integer",
+                        "description": "최대 반환 매칭 수 (기본 40, 최대 100)",
+                    },
+                },
+                "required": ["path", "pattern"],
             },
         },
     },
@@ -186,6 +251,79 @@ class ChatTurnRequest(BaseModel):
     mcp_tools: List[MCPToolMeta] = Field(default_factory=list)
     explicit_skill: Optional[ExplicitSkillPayload] = None
     harness_connected: bool = False
+    plan_mode: bool = False
+
+
+class CompactRequest(BaseModel):
+    messages: List[Dict[str, Any]] = Field(default_factory=list)
+    focus: str = ""
+    knox_id: str = ""
+    model: str = ""
+
+
+class BtwRequest(BaseModel):
+    messages: List[Dict[str, Any]] = Field(default_factory=list)
+    question: str = Field(..., min_length=1)
+    workspace_path: str = ""
+    user_id: str = ""
+    knox_id: str = ""
+    model: str = ""
+
+
+def _estimate_tokens_str(text: str) -> int:
+    if not text:
+        return 0
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii = len(text) - ascii_chars
+    return max(1, int(ascii_chars / 3.6 + non_ascii / 1.4))
+
+
+def _estimate_obj_tokens(obj: Any) -> int:
+    if obj is None:
+        return 0
+    if isinstance(obj, str):
+        return _estimate_tokens_str(obj)
+    return _estimate_tokens_str(json.dumps(obj, ensure_ascii=False))
+
+
+def _compute_context_breakdown(
+    system_prompt: str,
+    active_tools: List[Dict[str, Any]],
+    messages: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    sys_tok = _estimate_tokens_str(system_prompt)
+    tools_tok = _estimate_obj_tokens(active_tools) if active_tools else 0
+    conv_tok = 0
+    tool_res_tok = 0
+    for m in messages:
+        role = m.get("role", "")
+        t = _estimate_obj_tokens(m)
+        if role == "tool":
+            tool_res_tok += t
+        else:
+            conv_tok += t
+    total = sys_tok + tools_tok + conv_tok + tool_res_tok
+    pct = round((total / MAX_CONTEXT_TOKENS) * 100, 1) if MAX_CONTEXT_TOKENS > 0 else 0.0
+    return {
+        "max_context": MAX_CONTEXT_TOKENS,
+        "auto_compact_at": AUTO_COMPACT_TOKENS,
+        "total_tokens": total,
+        "percent": pct,
+        "should_compact": total >= AUTO_COMPACT_TOKENS,
+        "breakdown": {
+            "system_prompt": sys_tok,
+            "tools_schema": tools_tok,
+            "conversation": conv_tok,
+            "tool_results": tool_res_tok,
+        },
+    }
+
+
+def _is_blocked_in_plan_mode(tool_name: str) -> bool:
+    low = (tool_name or "").strip().lower()
+    if low in PLAN_MODE_BLOCKED_EXACT:
+        return True
+    return any(low.startswith(pref) for pref in PLAN_MODE_BLOCKED_PREFIXES)
 
 
 def _resolve_active_default_skills(
@@ -242,6 +380,8 @@ def _build_active_tools(
                 },
             }
         )
+    if payload.plan_mode:
+        tools = [t for t in tools if not _is_blocked_in_plan_mode(t["function"]["name"])]
     return tools
 
 
@@ -315,6 +455,14 @@ def _build_system_prompt(
     if payload.explicit_skill:
         lines.append(f"\n## 사용자가 명시적으로 호출한 스킬 (/{payload.explicit_skill.slug})")
         lines.append(payload.explicit_skill.content_md)
+
+    if payload.plan_mode:
+        lines.append("\n## 현재 모드: PLAN 모드 (읽기 전용 계획 수립)")
+        lines.append(
+            "- 지금은 파일을 수정하거나 명령·시뮬레이션을 실행할 수 없습니다.\n"
+            "- 읽기/검색 툴(read_file, grep_file, list_dir, PDK/ModelGuide 조회 등)만 활용해 현황을 분석하고,\n"
+            "- 수정할 파일·옵션·실행할 코너/검증 단계를 번호 매긴 명확한 실행 계획으로 제시해 사용자 승인을 받으세요."
+        )
 
     return "\n".join(lines)
 
@@ -441,6 +589,153 @@ def _partition_tool_calls(
 
 def _sse(event: str, data: Dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@router.post("/context")
+def chat_context_info(
+    request: Request,
+    payload: ChatTurnRequest,
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Return estimated token breakdown for /context inspection and auto-compact decision."""
+    settings = request.app.state.settings
+    knox_id = (payload.knox_id or x_knox_id or "").strip()
+    active_defaults = _resolve_active_default_skills(settings, payload)
+    sys_prompt = _build_system_prompt(payload, knox_id, active_defaults=active_defaults)
+    active_tools = _build_active_tools(payload, active_defaults=active_defaults)
+    return _compute_context_breakdown(sys_prompt, active_tools, payload.messages)
+
+
+@router.post("/compact")
+async def chat_compact(
+    request: Request,
+    payload: CompactRequest,
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Summarize conversation history into a concise handoff context to free context window."""
+    if not payload.messages:
+        raise HTTPException(status_code=400, detail="압축할 대화 내용이 없습니다.")
+
+    llm: LLMClient = request.app.state.llm
+    knox_id = (payload.knox_id or x_knox_id or "").strip()
+    extra_headers = _user_llm_headers(llm, knox_id)
+
+    before_tokens = sum(_estimate_obj_tokens(m) for m in payload.messages)
+
+    transcript_parts: List[str] = []
+    for m in payload.messages:
+        role = m.get("role", "user")
+        content = m.get("content") or ""
+        if role == "tool":
+            name = m.get("name", "tool")
+            snippet = str(content)[:1800]
+            transcript_parts.append(f"[TOOL:{name}]\n{snippet}")
+        elif isinstance(content, str) and content.strip():
+            transcript_parts.append(f"[{role.upper()}]\n{content.strip()}")
+    raw_transcript = "\n\n".join(transcript_parts)
+    # Keep within safe input budget even if compacting an oversized conversation
+    if len(raw_transcript) > 180_000:
+        raw_transcript = raw_transcript[:40_000] + "\n\n...[중간 로그 생략]...\n\n" + raw_transcript[-120_000:]
+
+    focus_note = (
+        f"\n특히 사용자가 지정한 다음 항목을 최우선으로 상세히 보존하세요: {payload.focus.strip()}"
+        if payload.focus.strip()
+        else ""
+    )
+    compact_sys = (
+        "당신은 HSPICE/반도체 엔지니어링 대화의 컨텍스트를 압축하는 전문가입니다.\n"
+        "아래 대화를 이어서 작업하는 데 꼭 필요한 핵심 정보만 빠짐없이 구조화해 간결한 마크다운으로 요약하세요.\n"
+        "반드시 보존할 항목:\n"
+        "1. 목표 및 현재 진행 상태\n"
+        "2. 확인된 파일 경로, Workspace, 사용한 코너/온도/전압/HSPICE 옵션\n"
+        "3. 발생한 에러/원인 및 시도한 수정 사항\n"
+        "4. 주요 측정 수치(.mt0/.lis 결과) 및 실행 중인 Job ID\n"
+        "5. 남은 할 일 / 다음 단계"
+        + focus_note
+    )
+
+    try:
+        msg = await llm.chat_completion(
+            messages=[
+                {"role": "system", "content": compact_sys},
+                {"role": "user", "content": raw_transcript},
+            ],
+            temperature=0.1,
+            extra_headers=extra_headers,
+            model_id=payload.model,
+        )
+    except LLMClientError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    summary = (msg.get("content") or "").strip()
+    if not summary:
+        raise HTTPException(status_code=502, detail="대화 요약 결과가 비어 있습니다.")
+
+    compacted_messages = [
+        {"role": "user", "content": f"[이전 대화 압축 요약 (Compact)]\n\n{summary}"},
+        {
+            "role": "assistant",
+            "content": "이전 대화의 핵심 맥락을 유지한 채 압축했습니다. 이어서 작업을 계속해 주세요.",
+        },
+    ]
+    after_tokens = sum(_estimate_obj_tokens(m) for m in compacted_messages)
+    return {
+        "summary": summary,
+        "before_tokens": before_tokens,
+        "after_tokens": after_tokens,
+        "compacted_messages": compacted_messages,
+    }
+
+
+@router.post("/btw")
+async def chat_btw(
+    request: Request,
+    payload: BtwRequest,
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Ephemeral read-only side question using current context without tools or polluting history."""
+    llm: LLMClient = request.app.state.llm
+    knox_id = (payload.knox_id or x_knox_id or "").strip()
+    extra_headers = _user_llm_headers(llm, knox_id)
+
+    btw_sys = (
+        "당신은 SPICEmate의 사이드 질문(/btw) 도우미입니다.\n"
+        "사용자가 메인 작업을 방해하지 않고 잠시 궁금한 점을 물었습니다.\n"
+        "툴 실행 없이 현재까지의 대화 맥락과 전문 지식만으로 핵심만 간결하고 명확하게 답변하세요."
+    )
+    # Only pass text turns (strip tool_calls/tool noise to keep /btw fast and clean)
+    clean_history: List[Dict[str, Any]] = []
+    for m in payload.messages[-24:]:
+        role = m.get("role")
+        content = m.get("content")
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            clean_history.append({"role": role, "content": content[:4000]})
+        elif role == "tool" and isinstance(content, str) and content.strip():
+            clean_history.append(
+                {"role": "user", "content": f"[참고 툴 결과:{m.get('name', 'tool')}]\n{content[:1500]}"}
+            )
+
+    messages = (
+        [{"role": "system", "content": btw_sys}]
+        + clean_history
+        + [{"role": "user", "content": payload.question.strip()}]
+    )
+
+    try:
+        msg = await llm.chat_completion(
+            messages=messages,
+            tools=None,
+            temperature=0.2,
+            extra_headers=extra_headers,
+            model_id=payload.model,
+        )
+    except LLMClientError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return {
+        "question": payload.question.strip(),
+        "answer": (msg.get("content") or "").strip() or "(빈 응답)",
+    }
 
 
 @router.post("/turn")
@@ -594,6 +889,8 @@ async def chat_stream(
                     ):
                         if ev.get("type") == "delta":
                             yield _sse("delta", {"content": ev.get("content", "")})
+                        elif ev.get("type") == "usage":
+                            yield _sse("usage", ev.get("usage") or {})
                         elif ev.get("type") == "message":
                             assistant_msg = ev.get("message") or {}
                 else:

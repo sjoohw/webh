@@ -103,7 +103,7 @@ class Settings:
 
     # Local harness custom URL scheme (configurable by target system)
     agent_scheme: str = field(default_factory=lambda: os.getenv("AGENT_SCHEME", "myagent").strip())
-    agent_version: str = field(default_factory=lambda: os.getenv("AGENT_VERSION", "1.4.0").strip())
+    agent_version: str = field(default_factory=lambda: os.getenv("AGENT_VERSION", "1.5.0").strip())
     # Local stdio MCP servers launched by the Go agent under the user's OS account
     # JSON array of {"name":"hspice","command":"/path/to/run_hspice_mcp.sh","args":[]}
     local_mcp_servers: List[Dict[str, Any]] = field(

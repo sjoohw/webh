@@ -960,12 +960,18 @@
   // ---- Left & Right Sidebar Visibility & Workspace File Explorer ----
   function setLeftSidebarHidden(hidden, persist = true) {
     const el = $("leftSidebar");
-    const btn = $("toggleLeftSidebarBtn");
+    const hideBtn = $("toggleLeftSidebarBtn");
+    const openBtn = $("openLeftSidebarBtn");
+    const isHidden = Boolean(hidden);
     if (!el) return;
-    el.classList.toggle("is-collapsed", Boolean(hidden));
-    if (btn) btn.setAttribute("aria-expanded", hidden ? "false" : "true");
+    el.classList.toggle("is-collapsed", isHidden);
+    if (hideBtn) hideBtn.setAttribute("aria-expanded", isHidden ? "false" : "true");
+    if (openBtn) {
+      openBtn.classList.toggle("hidden", !isHidden);
+      openBtn.setAttribute("aria-expanded", isHidden ? "false" : "true");
+    }
     if (persist) {
-      try { localStorage.setItem(STORAGE_LEFT_SIDEBAR, hidden ? "1" : "0"); } catch (_) {}
+      try { localStorage.setItem(STORAGE_LEFT_SIDEBAR, isHidden ? "1" : "0"); } catch (_) {}
     }
   }
 
@@ -2834,10 +2840,8 @@
 
   // Topbar Logo -> Home & Left/Right Sidebar toggles
   $("brandHomeBtn").onclick = goToHomeScreen;
-  $("toggleLeftSidebarBtn").onclick = () => {
-    const isHidden = $("leftSidebar").classList.contains("is-collapsed");
-    setLeftSidebarHidden(!isHidden);
-  };
+  $("toggleLeftSidebarBtn").onclick = () => setLeftSidebarHidden(true);
+  $("openLeftSidebarBtn").onclick = () => setLeftSidebarHidden(false);
   $("toggleRightSidebarBtn").onclick = () => setRightSidebarOpen(!state.rightSidebarOpen);
   $("closeRightSidebarBtn").onclick = () => setRightSidebarOpen(false);
   document.querySelectorAll(".right-tab-btn").forEach((b) => {

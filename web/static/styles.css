@@ -166,6 +166,17 @@ html, body {
   font-weight: 600;
   color: var(--accent);
 }
+.sidebar-toggle-btn {
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+}
+#openLeftSidebarBtn {
+  margin-right: 4px;
+}
+#toggleRightSidebarBtn {
+  margin-left: 6px;
+}
 #toggleRightSidebarBtn.is-active {
   background: var(--accent-soft);
   border-color: var(--accent-border);

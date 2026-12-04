@@ -99,6 +99,9 @@ env -u HOST bash scripts/run_server.sh
 
 # 특정 Python/PyPy 인터프리터를 직접 지정하는 경우
 PYTHON_BIN=/경로/to/python3.11 bash scripts/run_server.sh
+
+# Windows 환경에서는 루트의 배치 파일 실행 (더블클릭 또는 cmd)
+run_server.bat
 ```
 
 ### 5. 사용자 PC 1회 설치 (`sudo` 불필요)

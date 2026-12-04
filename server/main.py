@@ -60,6 +60,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "agent_version": cfg.agent_version,
             "server_url": _public_url(request),
             "llm_model": cfg.llm_model,
+            "llm_models": cfg.llm_models,
+            "llm_default_model": cfg.llm_default_model
+            or (cfg.llm_models[0]["id"] if cfg.llm_models else ""),
+            "skill_zip_max_bytes": cfg.skill_zip_max_bytes,
+            "skill_zip_max_uncompressed_bytes": cfg.skill_zip_max_uncompressed_bytes,
+            "skill_zip_max_file_bytes": cfg.skill_zip_max_file_bytes,
+            "skill_zip_max_files": cfg.skill_zip_max_files,
+            "local_mcp_servers": cfg.local_mcp_servers,
         }
 
     @app.get("/api/agent/version")

@@ -193,6 +193,48 @@ func toolListDir(workspaceRoot, relPath string) (map[string]any, error) {
 	}, nil
 }
 
+func toolOpenGedit(workspaceRoot, relPath string) (map[string]any, error) {
+	if strings.TrimSpace(relPath) == "" {
+		return nil, errors.New("열 파일 경로가 비어 있습니다")
+	}
+	safePath, err := resolveSafePath(workspaceRoot, relPath)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(safePath)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, errors.New("디렉토리는 gedit으로 열 수 없습니다")
+	}
+	if strings.TrimSpace(os.Getenv("DISPLAY")) == "" && strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) == "" {
+		return nil, errors.New("GUI 디스플레이(DISPLAY)가 설정되지 않아 gedit을 실행할 수 없습니다")
+	}
+	geditPath, err := exec.LookPath("gedit")
+	if err != nil {
+		return nil, errors.New("시스템에서 gedit 명령어를 찾을 수 없습니다")
+	}
+
+	cmd := exec.Command(geditPath, "--", safePath)
+	cmd.Dir = filepath.Dir(safePath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("gedit 실행 실패: %w", err)
+	}
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+	go func() { _ = cmd.Wait() }()
+
+	return map[string]any{
+		"opened": true,
+		"path":   safePath,
+		"pid":    pid,
+	}, nil
+}
+
 type limitedBuffer struct {
 	buf       bytes.Buffer
 	limit     int

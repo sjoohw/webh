@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"testing"
@@ -94,5 +95,98 @@ func TestSaveAndLoadUserConfig(t *testing.T) {
 	}
 	if cfgPath == "" {
 		t.Fatal("expected non-empty config path")
+	}
+}
+
+func TestMultiFileSkillSaveListReadDelete(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	md := "---\nname: hspice-kit\ntitle: HSPICE Kit\ndescription: With example netlist\ntags: [hspice]\n---\n\n## Guide\nSee examples/run.sp\n"
+	exampleSP := "* test netlist\n.tran 1n 100n\n"
+	files := []skillFileInput{
+		{
+			Path:       "examples/run.sp",
+			ContentB64: base64.StdEncoding.EncodeToString([]byte(exampleSP)),
+		},
+	}
+
+	if _, err := saveLocalSkill("hspice-kit", md, files); err != nil {
+		t.Fatalf("saveLocalSkill failed: %v", err)
+	}
+
+	// Reject path traversal
+	if _, err := saveLocalSkill("bad-kit", md, []skillFileInput{{Path: "../escape.sp", ContentB64: ""}}); err == nil {
+		t.Fatal("expected path traversal in companion file to fail")
+	}
+
+	list, err := listLocalSkillMeta()
+	if err != nil {
+		t.Fatalf("listLocalSkillMeta failed: %v", err)
+	}
+	if len(list) != 1 || list[0].Slug != "hspice-kit" || len(list[0].Files) != 1 || list[0].Files[0] != "examples/run.sp" {
+		t.Fatalf("unexpected skill meta list: %+v", list)
+	}
+
+	mainRes, err := readLocalSkill("hspice-kit", "")
+	if err != nil {
+		t.Fatalf("readLocalSkill main failed: %v", err)
+	}
+	if mainRes["title"] != "HSPICE Kit" {
+		t.Fatalf("unexpected title: %v", mainRes["title"])
+	}
+
+	fileRes, err := readLocalSkill("hspice-kit", "examples/run.sp")
+	if err != nil {
+		t.Fatalf("readLocalSkill companion failed: %v", err)
+	}
+	if fileRes["content"] != exampleSP {
+		t.Fatalf("unexpected companion content: %q", fileRes["content"])
+	}
+
+	if _, err := deleteLocalSkill("hspice-kit"); err != nil {
+		t.Fatalf("deleteLocalSkill failed: %v", err)
+	}
+	after, _ := listLocalSkillMeta()
+	if len(after) != 0 {
+		t.Fatalf("expected 0 skills after delete, got %d", len(after))
+	}
+}
+
+func TestHspiceJobTrackingAndSnapshotNormalization(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HSPICE_MCP_STORAGE_ROOT", tmp)
+
+	if err := recordTrackedHspiceJob("job-001"); err != nil {
+		t.Fatalf("recordTrackedHspiceJob failed: %v", err)
+	}
+	if err := recordTrackedHspiceJob("job-002"); err != nil {
+		t.Fatalf("recordTrackedHspiceJob failed: %v", err)
+	}
+
+	st := loadTrackedJobsStore()
+	if len(st.Jobs) != 2 || st.Jobs[0].JobID != "job-002" {
+		t.Fatalf("unexpected tracked jobs: %+v", st.Jobs)
+	}
+
+	if err := removeTrackedHspiceJob("job-001"); err != nil {
+		t.Fatalf("removeTrackedHspiceJob failed: %v", err)
+	}
+	st2 := loadTrackedJobsStore()
+	if len(st2.Jobs) != 1 || st2.Jobs[0].JobID != "job-002" {
+		t.Fatalf("unexpected tracked jobs after remove: %+v", st2.Jobs)
+	}
+
+	snap := normalizeHspiceJobSnapshot("job-002", map[string]any{
+		"status": "running",
+		"attempts": []any{
+			map[string]any{
+				"scheduler_status": "RUN",
+				"run_directory":    "/user/eng/sim/run_01",
+			},
+		},
+	}, "")
+	if snap["status"] != "running" || snap["scheduler_status"] != "RUN" || snap["run_directory"] != "/user/eng/sim/run_01" {
+		t.Fatalf("unexpected job snapshot: %+v", snap)
 	}
 }

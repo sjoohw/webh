@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const agentVersion = "1.2.0"
+const agentVersion = "1.4.0"
 
 type rpcRequest struct {
 	ID     string         `json:"id"`
@@ -40,6 +40,7 @@ type agentServer struct {
 	allowedOrigin string
 	idleTimeout   time.Duration
 	pidFile       string
+	mcp           *MCPManager
 
 	mu           sync.Mutex
 	lastActivity time.Time
@@ -52,6 +53,9 @@ func (a *agentServer) touch() {
 }
 
 func (a *agentServer) cleanup() {
+	if a.mcp != nil {
+		a.mcp.CloseAll()
+	}
 	if a.pidFile != "" {
 		_ = os.Remove(a.pidFile)
 	}
@@ -323,6 +327,73 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		// Handle async/cancellable MCP calls & HSPICE polling without blocking the WS reader loop
+		if req.Method == "mcp.configure" {
+			reqID := req.ID
+			cfgs := parseMCPServerConfigs(req.Params["servers"])
+			go func() {
+				defer a.touch()
+				cfgCtx, cancel := context.WithTimeout(connCtx, 60*time.Second)
+				defer cancel()
+				res := a.mcp.Configure(cfgCtx, cfgs)
+				send(rpcResponse{ID: reqID, Result: res})
+			}()
+			continue
+		}
+
+		if req.Method == "mcp.call_tool" {
+			reqID := req.ID
+			srvName := getStr(req.Params, "server")
+			toolName := getStr(req.Params, "name")
+			args, _ := req.Params["arguments"].(map[string]any)
+			timeoutSec := getInt(req.Params, "timeout_sec", 300)
+			if timeoutSec <= 0 || timeoutSec > 1800 {
+				timeoutSec = 300
+			}
+
+			callCtx, callCancel := context.WithTimeout(connCtx, time.Duration(timeoutSec)*time.Second)
+			cmdMu.Lock()
+			activeCmds[reqID] = callCancel
+			cmdMu.Unlock()
+
+			go func() {
+				defer func() {
+					callCancel()
+					cmdMu.Lock()
+					delete(activeCmds, reqID)
+					cmdMu.Unlock()
+					a.touch()
+				}()
+				res, callErr := a.mcp.CallTool(callCtx, srvName, toolName, args)
+				if callErr != nil {
+					send(rpcResponse{ID: reqID, Error: callErr.Error()})
+				} else {
+					send(rpcResponse{ID: reqID, Result: res})
+				}
+			}()
+			continue
+		}
+
+		if req.Method == "hspice.jobs_poll" {
+			reqID := req.ID
+			var extraIDs []string
+			if rawIDs, ok := req.Params["job_ids"].([]any); ok {
+				for _, v := range rawIDs {
+					if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+						extraIDs = append(extraIDs, strings.TrimSpace(s))
+					}
+				}
+			}
+			go func() {
+				defer a.touch()
+				pollCtx, cancel := context.WithTimeout(connCtx, 30*time.Second)
+				defer cancel()
+				res := a.mcp.PollHspiceJobs(pollCtx, extraIDs)
+				send(rpcResponse{ID: reqID, Result: res})
+			}()
+			continue
+		}
+
 		if req.Method == "tool.cancel" {
 			targetID := strings.TrimSpace(getStr(req.Params, "id"))
 			cancelled := 0
@@ -347,6 +418,8 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		var callErr error
 
 		switch req.Method {
+		case "ping":
+			res = map[string]any{"pong": true, "ts": time.Now().Unix()}
 		case "session.set_workspace":
 			wp := strings.TrimSpace(getStr(req.Params, "workspace_path"))
 			resolved, err := resolveSafePath(wp, ".")
@@ -362,6 +435,8 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			res, callErr = toolWriteFile(workspacePath, getStr(req.Params, "path"), getStr(req.Params, "content"))
 		case "tool.list_dir":
 			res, callErr = toolListDir(workspacePath, getStr(req.Params, "path"))
+		case "tool.open_gedit":
+			res, callErr = toolOpenGedit(workspacePath, getStr(req.Params, "path"))
 		case "config.get":
 			userCfg, cfgPath, err := loadUserConfig()
 			if err != nil {
@@ -383,11 +458,29 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 				res = map[string]any{"skills": skills}
 			}
 		case "skill.read":
-			res, callErr = readLocalSkill(getStr(req.Params, "slug"))
+			res, callErr = readLocalSkill(getStr(req.Params, "slug"), getStr(req.Params, "path"))
 		case "skill.save":
-			res, callErr = saveLocalSkill(getStr(req.Params, "slug"), getStr(req.Params, "content_md"))
+			files, parseErr := parseSkillFilesParam(req.Params["files"])
+			if parseErr != nil {
+				callErr = parseErr
+			} else {
+				res, callErr = saveLocalSkill(getStr(req.Params, "slug"), getStr(req.Params, "content_md"), files)
+			}
 		case "skill.delete":
 			res, callErr = deleteLocalSkill(getStr(req.Params, "slug"))
+		case "mcp.list_tools":
+			res = a.mcp.ListSummary()
+		case "hspice.jobs_track":
+			jid := getStr(req.Params, "job_id")
+			action := strings.ToLower(strings.TrimSpace(getStr(req.Params, "action")))
+			if action == "remove" {
+				callErr = removeTrackedHspiceJob(jid)
+			} else {
+				callErr = recordTrackedHspiceJob(jid)
+			}
+			if callErr == nil {
+				res = map[string]any{"ok": true, "job_id": jid, "action": action}
+			}
 		default:
 			callErr = fmt.Errorf("알 수 없는 메서드: %s", req.Method)
 		}
@@ -446,6 +539,7 @@ func main() {
 		allowedOrigin: origin,
 		idleTimeout:   time.Duration(*idleMin) * time.Minute,
 		pidFile:       pidFile,
+		mcp:           newMCPManager(),
 		lastActivity:  time.Now(),
 	}
 	defer srv.cleanup()

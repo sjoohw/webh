@@ -6,6 +6,7 @@ automatically probes FTS5 and json_each availability and falls back cleanly.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import sqlite3
@@ -38,6 +39,15 @@ CREATE TABLE IF NOT EXISTS skill_likes (
     user_id     TEXT NOT NULL,
     created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (skill_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS skill_files (
+    skill_id    INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+    rel_path    TEXT NOT NULL,
+    content     BLOB NOT NULL,
+    size_bytes  INTEGER NOT NULL,
+    is_text     INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (skill_id, rel_path)
 );
 """
 
@@ -162,6 +172,39 @@ class SkillDB:
         ).fetchall()
         return {r["skill_id"] for r in rows}
 
+    def _attach_files_meta(
+        self,
+        conn: sqlite3.Connection,
+        items: List[Dict[str, Any]],
+        *,
+        include_contents: bool = False,
+    ) -> List[Dict[str, Any]]:
+        if not items:
+            return items
+        ids = [it["id"] for it in items]
+        placeholders = ",".join("?" for _ in ids)
+        cols = "skill_id, rel_path, size_bytes, is_text, content" if include_contents else "skill_id, rel_path, size_bytes, is_text"
+        rows = conn.execute(
+            f"SELECT {cols} FROM skill_files WHERE skill_id IN ({placeholders}) ORDER BY rel_path ASC",
+            ids,
+        ).fetchall()
+        by_skill: Dict[int, List[Dict[str, Any]]] = {sid: [] for sid in ids}
+        for r in rows:
+            entry: Dict[str, Any] = {
+                "path": r["rel_path"],
+                "size": int(r["size_bytes"]),
+                "is_text": bool(r["is_text"]),
+            }
+            if include_contents:
+                raw = bytes(r["content"])
+                entry["content_b64"] = base64.b64encode(raw).decode("ascii")
+            by_skill[r["skill_id"]].append(entry)
+        for it in items:
+            flist = by_skill.get(it["id"], [])
+            it["files"] = flist
+            it["file_count"] = len(flist)
+        return items
+
     def create_skill(
         self,
         *,
@@ -171,6 +214,7 @@ class SkillDB:
         content_md: str,
         tags: List[str],
         author: str,
+        files: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         base_slug = slugify(slug or title)
         clean_tags = []
@@ -196,16 +240,72 @@ class SkillDB:
                 (candidate, title.strip(), description.strip(), content_md, tags_json, author.strip()),
             )
             skill_id = cur.lastrowid
+            for f in files or []:
+                raw_bytes = bytes(f["content"])
+                conn.execute(
+                    """
+                    INSERT INTO skill_files (skill_id, rel_path, content, size_bytes, is_text)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        skill_id,
+                        f["path"],
+                        sqlite3.Binary(raw_bytes),
+                        len(raw_bytes),
+                        1 if f.get("is_text", True) else 0,
+                    ),
+                )
             row = conn.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()
-            return self._row_to_dict(row, liked_ids=set())
+            item = self._row_to_dict(row, liked_ids=set())
+            self._attach_files_meta(conn, [item], include_contents=False)
+            return item
 
-    def get_skill(self, skill_id: int, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def get_skill(
+        self,
+        skill_id: int,
+        user_id: Optional[str] = None,
+        *,
+        include_file_contents: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()
             if not row:
                 return None
             liked_ids = self._get_user_liked_ids(conn, user_id)
-            return self._row_to_dict(row, liked_ids=liked_ids)
+            item = self._row_to_dict(row, liked_ids=liked_ids)
+            self._attach_files_meta(conn, [item], include_contents=include_file_contents)
+            return item
+
+    def get_skill_file(self, skill_id: int, rel_path: str) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT rel_path, content, size_bytes, is_text FROM skill_files WHERE skill_id = ? AND rel_path = ?",
+                (skill_id, rel_path),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "path": row["rel_path"],
+                "content": bytes(row["content"]),
+                "size": int(row["size_bytes"]),
+                "is_text": bool(row["is_text"]),
+            }
+
+    def get_skill_files_raw(self, skill_id: int) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT rel_path, content, size_bytes, is_text FROM skill_files WHERE skill_id = ? ORDER BY rel_path ASC",
+                (skill_id,),
+            ).fetchall()
+            return [
+                {
+                    "path": r["rel_path"],
+                    "content": bytes(r["content"]),
+                    "size": int(r["size_bytes"]),
+                    "is_text": bool(r["is_text"]),
+                }
+                for r in rows
+            ]
 
     def list_popular_tags(self, limit: int = 20) -> List[Dict[str, Any]]:
         with self.connect() as conn:
@@ -247,6 +347,7 @@ class SkillDB:
 
     def _finalize_rows(
         self,
+        conn: sqlite3.Connection,
         rows: List[sqlite3.Row],
         liked_ids: set,
         clean_tag: str,
@@ -256,7 +357,8 @@ class SkillDB:
         if clean_tag and not self._has_json1:
             target = clean_tag.lower()
             items = [it for it in items if any(t.lower() == target for t in it["tags"])]
-        return items[:limit]
+        sliced = items[:limit]
+        return self._attach_files_meta(conn, sliced, include_contents=False)
 
     def list_skills(
         self,
@@ -296,7 +398,7 @@ class SkillDB:
                             sql += f" ORDER BY {order_clause} LIMIT ?"
                             params.append(sql_limit)
                             rows = conn.execute(sql, params).fetchall()
-                            results = self._finalize_rows(rows, liked_ids, clean_tag, limit)
+                            results = self._finalize_rows(conn, rows, liked_ids, clean_tag, limit)
                             if results:
                                 return results
                         except sqlite3.OperationalError:
@@ -318,14 +420,14 @@ class SkillDB:
                 sql += f" ORDER BY {order_clause} LIMIT ?"
                 params.append(sql_limit)
                 rows = conn.execute(sql, params).fetchall()
-                return self._finalize_rows(rows, liked_ids, clean_tag, limit)
+                return self._finalize_rows(conn, rows, liked_ids, clean_tag, limit)
 
             sql = "SELECT s.* FROM skills s WHERE 1=1"
             sql = self._append_tag_filter(sql, params, clean_tag)
             sql += f" ORDER BY {order_clause} LIMIT ?"
             params.append(sql_limit)
             rows = conn.execute(sql, params).fetchall()
-            return self._finalize_rows(rows, liked_ids, clean_tag, limit)
+            return self._finalize_rows(conn, rows, liked_ids, clean_tag, limit)
 
     def get_top5(self, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
         return self.list_skills(sort="popular", limit=5, user_id=user_id)

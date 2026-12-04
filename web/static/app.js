@@ -10,9 +10,11 @@
   const STORAGE_THEME = "webh_theme";
   const STORAGE_WORKSPACES = "webh_workspaces_v1";
   const STORAGE_USER_CONFIG = "webh_user_config_v1";
+  const STORAGE_MODEL = "webh_model_v1";
+  const STORAGE_LEFT_SIDEBAR = "spicemate_left_sidebar_hidden_v1";
 
   const state = {
-    config: { app_title: "DVC/SRAM2 LLM for SPICE", agent_scheme: "myagent", server_url: location.origin, llm_model: "" },
+    config: { app_title: "SPICEmate for DVC/SRAM2", agent_scheme: "myagent", server_url: location.origin, llm_model: "" },
     userConfig: { knox_id: "", default_workspace: "", onboarded: false },
     workspaces: [],
     activeWorkspaceId: null,
@@ -25,6 +27,20 @@
     hubSort: "popular",
     hubTagFilter: "",
     previewSkill: null,
+    editorFiles: [],
+    rightSidebarOpen: false,
+    rightTab: "files",
+    fileExplorerSubPath: "",
+    fileExplorerEntries: [],
+    fileExplorerLoading: false,
+    fileExplorerError: "",
+    fileFilterPresets: [],
+    fileCustomFilter: "",
+    hspiceJobs: [],
+    hspiceMcpReady: false,
+    hspiceLoading: false,
+    hspiceAutoPollTimer: null,
+    mcpConfiguredPort: null,
     sending: false,
     abortController: null,
     slashIndex: 0,
@@ -41,9 +57,11 @@
     heartSm: `<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>`,
     arrowUpRight: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M7 7h10v10"/></svg>`,
     trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>`,
+    edit: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>`,
     chevron: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>`,
     plus: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>`,
     folder: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
+    file: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`,
   };
 
   // ---- Utilities ----
@@ -112,6 +130,24 @@
     const d = new Date(ts);
     const pad = (n) => String(n).padStart(2, "0");
     return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function formatBytes(n) {
+    const bytes = Number(n) || 0;
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${bytes} B`;
+  }
+
+  async function fileToBase64(file) {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let binary = "";
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
   }
 
   function slugifyClient(text) {
@@ -205,7 +241,7 @@
     $("firstUseNoticeBox").classList.toggle("hidden", !isFirstUse);
     $("cfgKnoxId").value = state.userConfig.knox_id || "";
     $("cfgWorkspacePath").value =
-      state.userConfig.default_workspace || $("workspaceInput").value.trim() || "";
+      state.userConfig.default_workspace || getActiveWorkspacePath() || "";
     $("settingsInstallSection").classList.toggle("hidden", relay.connected);
     $("settingsConnectStatus").textContent = relay.connected
       ? `연결됨 (${relay.userId})`
@@ -510,10 +546,14 @@
     return state.workspaces.find((w) => w.id === state.activeWorkspaceId) || null;
   }
 
+  function getActiveWorkspacePath() {
+    return getActiveWorkspace()?.path || relay.workspacePath || state.userConfig.default_workspace || "";
+  }
+
   function getActiveSession() {
     const ws = getActiveWorkspace();
-    if (!ws) return null;
-    return ws.sessions.find((s) => s.id === state.activeSessionId) || ws.sessions[0] || null;
+    if (!ws || !state.activeSessionId) return null;
+    return ws.sessions.find((s) => s.id === state.activeSessionId) || null;
   }
 
   function updateActiveSessionHeader() {
@@ -522,9 +562,65 @@
     const tag = $("activeSessionTag");
     if (ws && sess) {
       tag.textContent = `${ws.name} / ${sess.title}`;
+    } else if (ws) {
+      tag.textContent = ws.name;
     } else {
       tag.textContent = "";
     }
+  }
+
+  function startInlineRename(targetEl, currentVal, onCommit) {
+    if (!targetEl || targetEl.dataset.editing === "1") return;
+    targetEl.dataset.editing = "1";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "inline-rename-input";
+    input.value = currentVal || "";
+    targetEl.textContent = "";
+    targetEl.appendChild(input);
+
+    let finished = false;
+    const finish = (save) => {
+      if (finished) return;
+      finished = true;
+      delete targetEl.dataset.editing;
+      const next = input.value.trim();
+      if (save && next && next !== currentVal) {
+        onCommit(next);
+      } else {
+        renderWorkspaceTree();
+      }
+    };
+
+    input.addEventListener("click", (e) => e.stopPropagation());
+    input.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") {
+        e.preventDefault();
+        finish(true);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        finish(false);
+      }
+    });
+    input.addEventListener("blur", () => finish(true));
+    input.focus();
+    input.select();
+  }
+
+  function goToHomeScreen() {
+    if (state.sending) {
+      showToast("응답 생성 중에는 첫 화면으로 이동할 수 없습니다. 먼저 중단해 주세요.");
+      return;
+    }
+    state.activeSessionId = null;
+    state.messages = [];
+    state.activeExplicitSkill = null;
+    $("activeSkillChip").classList.add("hidden");
+    switchTab("chat");
+    renderWorkspaceTree();
+    renderSessionChatTranscript(null);
+    $("chatInput").focus();
   }
 
   function renderWorkspaceTree() {
@@ -554,12 +650,24 @@
           </div>
         </div>
         <div class="ws-head-actions">
+          <button type="button" class="btn-icon edit-ws-btn" title="Workspace 별칭 변경">${ICONS.edit}</button>
           <button type="button" class="btn-icon new-sess-btn" title="이 Workspace에 새 세션 추가">${ICONS.plus}</button>
           <button type="button" class="btn-icon del-ws-btn" title="Workspace 삭제">${ICONS.trash}</button>
         </div>
       `;
 
+      const wsNameEl = head.querySelector(".ws-name");
+      const beginRenameWs = () => {
+        startInlineRename(wsNameEl, ws.name, (newAlias) => {
+          ws.name = newAlias;
+          saveWorkspacesState();
+          renderWorkspaceTree();
+          showToast(`Workspace 별칭을 '${newAlias}'(으)로 변경했습니다.`);
+        });
+      };
+
       head.querySelector(".ws-group-left").onclick = () => {
+        if (wsNameEl.dataset.editing === "1") return;
         ws.expanded = !ws.expanded;
         if (!isActiveWs && ws.sessions.length) {
           selectSession(ws.id, ws.sessions[0].id, true);
@@ -567,6 +675,16 @@
         }
         saveWorkspacesState();
         renderWorkspaceTree();
+      };
+
+      wsNameEl.ondblclick = (e) => {
+        e.stopPropagation();
+        beginRenameWs();
+      };
+
+      head.querySelector(".edit-ws-btn").onclick = (e) => {
+        e.stopPropagation();
+        beginRenameWs();
       };
 
       head.querySelector(".new-sess-btn").onclick = (e) => {
@@ -591,9 +709,31 @@
             <span class="session-title" title="${escapeHtml(sess.title)}">${escapeHtml(sess.title)}</span>
             <span class="session-meta">${turnCount}턴 · ${escapeHtml(formatShortTime(sess.updatedAt))}</span>
           </div>
-          <button type="button" class="btn-icon session-del-btn" title="세션 삭제">${ICONS.trash}</button>
+          <div class="session-actions">
+            <button type="button" class="btn-icon session-edit-btn" title="세션 이름 변경">${ICONS.edit}</button>
+            <button type="button" class="btn-icon session-del-btn" title="세션 삭제">${ICONS.trash}</button>
+          </div>
         `;
-        li.querySelector(".session-main").onclick = () => selectSession(ws.id, sess.id, true);
+        const sessTitleEl = li.querySelector(".session-title");
+        const beginRenameSess = () => {
+          startInlineRename(sessTitleEl, sess.title, (newTitle) => {
+            sess.title = newTitle;
+            saveWorkspacesState();
+            renderWorkspaceTree();
+          });
+        };
+        li.querySelector(".session-main").onclick = () => {
+          if (sessTitleEl.dataset.editing === "1") return;
+          selectSession(ws.id, sess.id, true);
+        };
+        sessTitleEl.ondblclick = (e) => {
+          e.stopPropagation();
+          beginRenameSess();
+        };
+        li.querySelector(".session-edit-btn").onclick = (e) => {
+          e.stopPropagation();
+          beginRenameSess();
+        };
         li.querySelector(".session-del-btn").onclick = (e) => {
           e.stopPropagation();
           deleteSession(ws.id, sess.id);
@@ -644,14 +784,11 @@
     if (!ws.sessions.length) ws.sessions.push(createEmptySession());
     const sess = ws.sessions.find((s) => s.id === sessionId) || ws.sessions[0];
 
+    const wsChanged = state.activeWorkspaceId !== ws.id;
     state.activeWorkspaceId = ws.id;
     state.activeSessionId = sess.id;
     ws.expanded = true;
     state.messages = Array.isArray(sess.messages) ? sess.messages : (sess.messages = []);
-
-    if (ws.path) {
-      $("workspaceInput").value = ws.path;
-    }
 
     saveWorkspacesState();
     renderWorkspaceTree();
@@ -666,7 +803,12 @@
         showToast(`Workspace 전환 실패: ${e.message}`);
       }
     }
-    syncWorkspaceDirtyUI();
+    if (wsChanged) {
+      state.fileExplorerSubPath = "";
+    }
+    if (state.rightSidebarOpen) {
+      loadWorkspaceFiles(state.fileExplorerSubPath);
+    }
   }
 
   function registerWorkspace(rawPath, rawName = "", activate = true) {
@@ -763,7 +905,27 @@
   function ensureActiveSessionForChat() {
     let sess = getActiveSession();
     if (sess) return sess;
-    const currentPath = $("workspaceInput").value.trim() || relay.workspacePath || "/workspace";
+    const activeWs = getActiveWorkspace();
+    if (activeWs) {
+      const top = activeWs.sessions[0];
+      if (top && (!top.messages || !top.messages.length) && (!top.uiTurns || !top.uiTurns.length)) {
+        state.activeSessionId = top.id;
+        state.messages = top.messages || (top.messages = []);
+        activeWs.expanded = true;
+        saveWorkspacesState();
+        renderWorkspaceTree();
+        return top;
+      }
+      const fresh = createEmptySession("새 세션");
+      activeWs.sessions.unshift(fresh);
+      activeWs.expanded = true;
+      state.activeSessionId = fresh.id;
+      state.messages = fresh.messages;
+      saveWorkspacesState();
+      renderWorkspaceTree();
+      return fresh;
+    }
+    const currentPath = getActiveWorkspacePath() || "/workspace";
     const ws = registerWorkspace(currentPath, "", false);
     if (ws) {
       state.activeWorkspaceId = ws.id;
@@ -776,24 +938,528 @@
     return null;
   }
 
+  // ---- Left & Right Sidebar Visibility & Workspace File Explorer ----
+  function setLeftSidebarHidden(hidden, persist = true) {
+    const el = $("leftSidebar");
+    const btn = $("toggleLeftSidebarBtn");
+    if (!el) return;
+    el.classList.toggle("is-collapsed", Boolean(hidden));
+    if (btn) btn.setAttribute("aria-expanded", hidden ? "false" : "true");
+    if (persist) {
+      try { localStorage.setItem(STORAGE_LEFT_SIDEBAR, hidden ? "1" : "0"); } catch (_) {}
+    }
+  }
+
+  function initLeftSidebar() {
+    let hidden = false;
+    try { hidden = localStorage.getItem(STORAGE_LEFT_SIDEBAR) === "1"; } catch (_) {}
+    setLeftSidebarHidden(hidden, false);
+  }
+
+  function setRightSidebarOpen(open) {
+    state.rightSidebarOpen = Boolean(open);
+    const el = $("rightSidebar");
+    const btn = $("toggleRightSidebarBtn");
+    if (el) el.classList.toggle("is-collapsed", !state.rightSidebarOpen);
+    if (btn) {
+      btn.setAttribute("aria-expanded", state.rightSidebarOpen ? "true" : "false");
+      btn.classList.toggle("is-active", state.rightSidebarOpen);
+    }
+    if (state.rightSidebarOpen) {
+      if (state.rightTab === "hspice") {
+        pollHspiceJobs();
+        syncHspiceAutoPoll();
+      } else {
+        loadWorkspaceFiles(state.fileExplorerSubPath);
+      }
+    } else {
+      stopHspiceAutoPoll();
+    }
+  }
+
+  function switchRightTab(tabName) {
+    state.rightTab = tabName === "hspice" ? "hspice" : "files";
+    document.querySelectorAll(".right-tab-btn").forEach((b) => {
+      const active = b.dataset.rightTab === state.rightTab;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    document.querySelectorAll(".right-tab-panel").forEach((p) => {
+      p.classList.toggle("active", p.id === `rightTab-${state.rightTab}`);
+    });
+    if (state.rightSidebarOpen) {
+      if (state.rightTab === "hspice") {
+        pollHspiceJobs();
+        syncHspiceAutoPoll();
+      } else {
+        stopHspiceAutoPoll();
+        loadWorkspaceFiles(state.fileExplorerSubPath);
+      }
+    }
+  }
+
+  function stopHspiceAutoPoll() {
+    if (state.hspiceAutoPollTimer) {
+      clearInterval(state.hspiceAutoPollTimer);
+      state.hspiceAutoPollTimer = null;
+    }
+  }
+
+  function syncHspiceAutoPoll() {
+    stopHspiceAutoPoll();
+    const enabled = $("hspiceAutoPollCheck") ? $("hspiceAutoPollCheck").checked : false;
+    if (enabled && state.rightSidebarOpen && state.rightTab === "hspice" && relay.connected) {
+      state.hspiceAutoPollTimer = setInterval(() => {
+        if (state.rightSidebarOpen && state.rightTab === "hspice" && relay.connected && !state.hspiceLoading) {
+          pollHspiceJobs(true);
+        }
+      }, 10000);
+    }
+  }
+
+  async function syncLocalMCPServers() {
+    const servers = Array.isArray(state.config.local_mcp_servers) ? state.config.local_mcp_servers : [];
+    if (!relay.connected || !servers.length) {
+      renderHspiceStatusBanner();
+      return;
+    }
+    if (state.mcpConfiguredPort === relay.port && relay.mcpTools.length > 0) return;
+    state.mcpConfiguredPort = relay.port;
+    await relay.configureMCP(servers);
+    renderHspiceStatusBanner();
+    if (state.rightSidebarOpen && state.rightTab === "hspice") {
+      pollHspiceJobs();
+      syncHspiceAutoPoll();
+    }
+  }
+
+  function renderHspiceStatusBanner() {
+    const el = $("hspiceMcpStatus");
+    if (!el) return;
+    el.classList.remove("is-ready", "is-error");
+    if (!relay.connected) {
+      el.textContent = "로컬 에이전트 미연결";
+      return;
+    }
+    const configured = Array.isArray(state.config.local_mcp_servers) ? state.config.local_mcp_servers : [];
+    if (!configured.length) {
+      el.textContent = "LOCAL_MCP_SERVERS 미설정 (.env 확인)";
+      return;
+    }
+    const readySrvs = (relay.mcpServers || []).filter((s) => s.ready);
+    const failedSrvs = (relay.mcpServers || []).filter((s) => !s.ready && s.error);
+    if (readySrvs.length > 0) {
+      el.classList.add("is-ready");
+      const names = readySrvs.map((s) => `${s.name}(${s.tool_count})`).join(", ");
+      el.textContent = `MCP 연결됨 · ${names}`;
+    } else if (failedSrvs.length > 0) {
+      el.classList.add("is-error");
+      el.textContent = `MCP 오류: ${failedSrvs[0].error}`;
+    } else {
+      el.textContent = "MCP 연결 초기화 중...";
+    }
+  }
+
+  function hspiceStatusBadgeClass(raw) {
+    const s = String(raw || "").toLowerCase();
+    if (/(run|active|exec|start)/.test(s)) return "hspice-pill-run";
+    if (/(pend|queue|wait|subm)/.test(s)) return "hspice-pill-pend";
+    if (/(done|comp|succ|ok|pass)/.test(s)) return "hspice-pill-done";
+    if (/(err|fail|exit|kill|abort|canc)/.test(s)) return "hspice-pill-err";
+    return "hspice-pill-neutral";
+  }
+
+  function renderHspiceJobsList() {
+    renderHspiceStatusBanner();
+    const ul = $("hspiceJobsList");
+    const countEl = $("hspiceJobCount");
+    if (!ul) return;
+    if (countEl) countEl.textContent = String(state.hspiceJobs.length);
+
+    if (!relay.connected) {
+      ul.innerHTML = `<li class="empty-hint">로컬 에이전트를 연결하면 HSPICE Job 상태를 실시간으로 조회할 수 있습니다.</li>`;
+      return;
+    }
+    if (state.hspiceLoading && !state.hspiceJobs.length) {
+      ul.innerHTML = `<li class="empty-hint">HSPICE Job 상태를 불러오는 중...</li>`;
+      return;
+    }
+    if (!state.hspiceMcpReady && !state.hspiceJobs.length) {
+      ul.innerHTML = `<li class="empty-hint">HSPICE MCP(<code>get_managed_hspice_job</code>)가 준비되지 않았습니다. 서버 <code>.env</code>의 <code>LOCAL_MCP_SERVERS</code> 설정을 확인해 주세요.</li>`;
+      return;
+    }
+    if (!state.hspiceJobs.length) {
+      ul.innerHTML = `<li class="empty-hint">추적 중인 HSPICE Job이 없습니다.<br/>채팅에서 시뮬레이션을 실행하면 자동 등록되며, 위 입력란에서 Job ID를 직접 추가할 수도 있습니다.</li>`;
+      return;
+    }
+
+    ul.innerHTML = "";
+    state.hspiceJobs.forEach((job) => {
+      const li = document.createElement("li");
+      li.className = "hspice-job-card";
+      const mcpStatus = job.status || "unknown";
+      const lsfStatus = job.scheduler_status || "";
+      const runDir = job.run_directory || "";
+      const attemptsLabel = job.attempt_count ? `#${job.attempt_count}` : "";
+      li.innerHTML = `
+        <div class="hspice-job-head">
+          <span class="hspice-job-id" title="${escapeHtml(job.job_id)}">${escapeHtml(job.job_id)}</span>
+          <button type="button" class="btn-icon hspice-job-rm" title="추적 목록에서 제거">×</button>
+        </div>
+        <div class="hspice-job-pills">
+          <span class="hspice-pill ${hspiceStatusBadgeClass(mcpStatus)}">${escapeHtml(mcpStatus)}</span>
+          ${lsfStatus ? `<span class="hspice-pill ${hspiceStatusBadgeClass(lsfStatus)}">LSF: ${escapeHtml(lsfStatus)}</span>` : ""}
+          ${attemptsLabel ? `<span class="hspice-meta-txt">${escapeHtml(attemptsLabel)}</span>` : ""}
+        </div>
+        ${job.name ? `<div class="hspice-job-sub" title="${escapeHtml(job.name)}">${escapeHtml(job.name)}</div>` : ""}
+        ${job.error ? `<div class="hspice-job-err">${escapeHtml(job.error)}</div>` : ""}
+        ${runDir ? `
+          <div class="hspice-job-dir-row">
+            <span class="hspice-job-dir" title="${escapeHtml(runDir)}">${escapeHtml(runDir)}</span>
+            <button type="button" class="btn btn-xs hspice-open-dir-btn" title="이 결과 폴더를 파일 탭에서 열기">폴더 보기</button>
+          </div>
+        ` : ""}
+      `;
+      li.querySelector(".hspice-job-rm").onclick = async () => {
+        try {
+          await relay.trackHspiceJob(job.job_id, "remove");
+          state.hspiceJobs = state.hspiceJobs.filter((j) => j.job_id !== job.job_id);
+          renderHspiceJobsList();
+        } catch (e) {
+          showToast(`Job 제거 실패: ${e.message}`);
+        }
+      };
+      const openDirBtn = li.querySelector(".hspice-open-dir-btn");
+      if (openDirBtn && runDir) {
+        openDirBtn.onclick = () => openRunDirectoryInFileExplorer(runDir);
+      }
+      ul.appendChild(li);
+    });
+  }
+
+  async function openRunDirectoryInFileExplorer(runDir) {
+    const cleanDir = String(runDir || "").trim().replace(/\/+$/, "");
+    if (!cleanDir) return;
+    const activeWsPath = (getActiveWorkspacePath() || "").replace(/\/+$/, "");
+    if (activeWsPath && (cleanDir === activeWsPath || cleanDir.startsWith(activeWsPath + "/"))) {
+      const sub = cleanDir === activeWsPath ? "" : cleanDir.slice(activeWsPath.length + 1);
+      state.fileExplorerSubPath = sub;
+      switchRightTab("files");
+      return;
+    }
+    // Outside current workspace: register/switch to runDir as a workspace and inspect files immediately
+    registerWorkspace(cleanDir, basenameOfPath(cleanDir), true);
+    state.fileExplorerSubPath = "";
+    switchRightTab("files");
+  }
+
+  async function pollHspiceJobs(silent = false) {
+    if (!relay.connected) {
+      state.hspiceJobs = [];
+      state.hspiceMcpReady = false;
+      renderHspiceJobsList();
+      return;
+    }
+    if (!silent) {
+      state.hspiceLoading = true;
+      renderHspiceJobsList();
+    }
+    try {
+      const res = await relay.pollHspiceJobs();
+      state.hspiceMcpReady = Boolean(res?.mcp_ready);
+      state.hspiceJobs = Array.isArray(res?.jobs) ? res.jobs : [];
+    } catch (e) {
+      if (!silent) showToast(`HSPICE 상태 조회 실패: ${e.message}`);
+    } finally {
+      state.hspiceLoading = false;
+      renderHspiceJobsList();
+    }
+  }
+
+  function _patternToRegex(rawPattern) {
+    const pat = rawPattern.trim();
+    if (!pat) return null;
+    const isExt = pat.startsWith(".") || pat.startsWith("*.");
+    const body = pat.startsWith("*.") ? pat.slice(1) : pat;
+    if (isExt) {
+      // '?' matches digit(s) (e.g. .mt? -> .mt0, .mt1, .mt10; .tr? -> .tr0)
+      let rx = "";
+      for (let i = 0; i < body.length; i++) {
+        const ch = body[i];
+        if (ch === "?") {
+          while (body[i + 1] === "?") i++;
+          rx += "\\d+";
+        } else if (ch === "*") {
+          rx += ".*";
+        } else {
+          rx += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+        }
+      }
+      return { kind: "ext", regex: new RegExp(rx + "$", "i") };
+    }
+    if (body.includes("*") || body.includes("?")) {
+      let rx = "";
+      for (let i = 0; i < body.length; i++) {
+        const ch = body[i];
+        if (ch === "?") rx += "\\d";
+        else if (ch === "*") rx += ".*";
+        else rx += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      }
+      return { kind: "glob", regex: new RegExp("^" + rx + "$", "i") };
+    }
+    return { kind: "text", text: body.toLowerCase() };
+  }
+
+  function matchesWorkspaceFileFilter(filename) {
+    const extMatchers = [];
+    const textMatchers = [];
+
+    for (const p of state.fileFilterPresets) {
+      const m = _patternToRegex(p);
+      if (m) extMatchers.push(m);
+    }
+    const customTokens = (state.fileCustomFilter || "")
+      .split(/[,;\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const tok of customTokens) {
+      const m = _patternToRegex(tok);
+      if (!m) continue;
+      if (m.kind === "ext") extMatchers.push(m);
+      else textMatchers.push(m);
+    }
+
+    if (extMatchers.length > 0) {
+      const extOk = extMatchers.some((m) => m.regex.test(filename));
+      if (!extOk) return false;
+    }
+    if (textMatchers.length > 0) {
+      const lower = filename.toLowerCase();
+      const textOk = textMatchers.some((m) => (m.kind === "glob" ? m.regex.test(filename) : lower.includes(m.text)));
+      if (!textOk) return false;
+    }
+    return true;
+  }
+
+  function renderWorkspaceFileList() {
+    const ul = $("workspaceFileList");
+    const countEl = $("fileExplorerCount");
+    const pathEl = $("fileExplorerPath");
+    const upBtn = $("fileNavUpBtn");
+    if (!ul) return;
+
+    const wsPath = getActiveWorkspacePath();
+    const sub = state.fileExplorerSubPath || "";
+    if (pathEl) {
+      pathEl.textContent = sub ? `./${sub}` : (wsPath ? basenameOfPath(wsPath) : ".");
+      pathEl.title = sub ? `${wsPath}/${sub}` : wsPath;
+    }
+    if (upBtn) {
+      upBtn.disabled = !relay.connected || !sub;
+    }
+
+    if (!relay.connected) {
+      if (countEl) countEl.textContent = "0";
+      ul.innerHTML = `<li class="empty-hint">로컬 에이전트를 연결하면 선택한 Workspace의 파일 목록이 표시됩니다.</li>`;
+      return;
+    }
+    if (state.fileExplorerLoading) {
+      ul.innerHTML = `<li class="empty-hint">파일 목록을 불러오는 중...</li>`;
+      return;
+    }
+    if (state.fileExplorerError) {
+      if (countEl) countEl.textContent = "0";
+      ul.innerHTML = `<li class="empty-hint">${escapeHtml(state.fileExplorerError)}</li>`;
+      return;
+    }
+
+    const dirs = state.fileExplorerEntries
+      .filter((it) => it.is_dir)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const files = state.fileExplorerEntries
+      .filter((it) => !it.is_dir && matchesWorkspaceFileFilter(it.name))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    if (countEl) countEl.textContent = String(files.length);
+
+    if (!dirs.length && !files.length) {
+      const hasFilter = state.fileFilterPresets.length > 0 || Boolean((state.fileCustomFilter || "").trim());
+      ul.innerHTML = `<li class="empty-hint">${
+        hasFilter ? "필터 조건에 맞는 파일이 없습니다." : "이 디렉토리에 파일이 없습니다."
+      }</li>`;
+      return;
+    }
+
+    ul.innerHTML = "";
+    dirs.forEach((d) => {
+      const li = document.createElement("li");
+      li.className = "file-row file-row-dir";
+      li.innerHTML = `
+        <span class="file-row-icon">${ICONS.folder}</span>
+        <span class="file-row-name" title="${escapeHtml(d.name)}">${escapeHtml(d.name)}/</span>
+      `;
+      li.onclick = () => {
+        const nextSub = sub ? `${sub}/${d.name}` : d.name;
+        loadWorkspaceFiles(nextSub);
+      };
+      ul.appendChild(li);
+    });
+
+    files.forEach((f) => {
+      const relPath = sub ? `${sub}/${f.name}` : f.name;
+      const li = document.createElement("li");
+      li.className = "file-row";
+      li.innerHTML = `
+        <span class="file-row-icon">${ICONS.file}</span>
+        <span class="file-row-name" title="${escapeHtml(relPath)}">${escapeHtml(f.name)}</span>
+        <span class="file-row-size">${escapeHtml(formatBytes(f.size))}</span>
+        <div class="file-row-actions">
+          <button type="button" class="btn-gedit file-gedit-btn" title="gedit으로 열기">gedit</button>
+          <button type="button" class="btn-icon file-insert-btn" title="채팅 입력창에 파일 경로 넣기">${ICONS.plus}</button>
+        </div>
+      `;
+      li.onclick = () => previewWorkspaceFile(relPath);
+      li.querySelector(".file-gedit-btn").onclick = (e) => {
+        e.stopPropagation();
+        openWorkspaceFileInGedit(relPath);
+      };
+      li.querySelector(".file-insert-btn").onclick = (e) => {
+        e.stopPropagation();
+        const inp = $("chatInput");
+        const cur = inp.value;
+        const spacer = cur && !cur.endsWith(" ") && !cur.endsWith("\n") ? " " : "";
+        inp.value = `${cur}${spacer}${relPath} `;
+        switchTab("chat");
+        inp.focus();
+      };
+      ul.appendChild(li);
+    });
+  }
+
+  async function loadWorkspaceFiles(subPath = "") {
+    state.fileExplorerSubPath = subPath || "";
+    if (!relay.connected) {
+      state.fileExplorerEntries = [];
+      state.fileExplorerError = "";
+      renderWorkspaceFileList();
+      return;
+    }
+    const targetWsPath = getActiveWorkspace()?.path;
+    if (targetWsPath && targetWsPath !== relay.workspacePath) {
+      try {
+        await relay.setWorkspace(targetWsPath);
+      } catch (e) {
+        state.fileExplorerEntries = [];
+        state.fileExplorerError = `Workspace 전환 실패: ${e.message}`;
+        renderWorkspaceFileList();
+        return;
+      }
+    }
+    state.fileExplorerLoading = true;
+    state.fileExplorerError = "";
+    renderWorkspaceFileList();
+    try {
+      const res = await relay.listDir(state.fileExplorerSubPath || ".");
+      state.fileExplorerEntries = Array.isArray(res?.items) ? res.items : [];
+    } catch (e) {
+      state.fileExplorerEntries = [];
+      state.fileExplorerError = e.message || "파일 목록 조회 실패";
+    } finally {
+      state.fileExplorerLoading = false;
+      renderWorkspaceFileList();
+    }
+  }
+
+  async function openWorkspaceFileInGedit(relPath) {
+    if (!relay.connected) {
+      showToast("로컬 에이전트가 연결되어 있어야 gedit으로 열 수 있습니다.");
+      return;
+    }
+    try {
+      await relay.openInGedit(relPath);
+      showToast(`gedit으로 '${basenameOfPath(relPath)}'을(를) 열었습니다.`);
+    } catch (e) {
+      showToast(`gedit 실행 실패: ${e.message}`);
+    }
+  }
+
+  async function previewWorkspaceFile(relPath) {
+    try {
+      const res = await relay.readFile(relPath);
+      state.previewSkill = {
+        slug: basenameOfPath(relPath),
+        title: relPath,
+        relPath,
+        content_md: res.content || "",
+        isWorkspaceFile: true,
+      };
+      $("previewTitle").textContent = basenameOfPath(relPath);
+      $("previewMeta").textContent = `${relPath} · ${formatBytes(res.size)}${res.truncated ? " (일부 생략됨)" : ""}`;
+      $("previewContent").textContent = res.content || "(빈 파일)";
+      $("previewOpenGeditBtn").classList.remove("hidden");
+      $("previewInstallLocalBtn").classList.add("hidden");
+      $("previewUseInChatBtn").classList.add("hidden");
+      $("previewDownloadMdBtn").textContent = "파일 다운로드";
+      const bar = $("previewFilesBar");
+      if (bar) {
+        bar.classList.add("hidden");
+        bar.innerHTML = "";
+      }
+      openModal("previewModal");
+    } catch (e) {
+      showToast(`파일 열기 실패: ${e.message}`);
+    }
+  }
+
+  function renderFileFilterChips() {
+    document.querySelectorAll("#fileFilterChips .filter-chip").forEach((btn) => {
+      const f = btn.dataset.filter;
+      const active = f === "all" ? state.fileFilterPresets.length === 0 : state.fileFilterPresets.includes(f);
+      btn.classList.toggle("active", active);
+    });
+  }
+
   // ---- Config & Local Agent Status ----
   async function loadConfig() {
     const res = await fetch("/api/config");
     state.config = await res.json();
-    const title = state.config.app_title || "DVC/SRAM2 LLM for SPICE";
-    $("appTitle").textContent = title;
+    const title = state.config.app_title || "SPICEmate for DVC/SRAM2";
     document.title = title;
+    relay.setLaunchContext(state.config.agent_scheme, state.config.server_url);
     const installCmd = `curl -s ${state.config.server_url}/install.sh | bash`;
     $("installCmdText").textContent = installCmd;
     $("bannerInstallCmd").textContent = installCmd;
     $("settingsInstallCmd").textContent = installCmd;
     $("modelMetaPill").textContent = state.config.llm_model ? `model: ${state.config.llm_model}` : "";
+    populateModelSelect();
   }
 
-  function syncWorkspaceDirtyUI() {
-    const inputVal = $("workspaceInput").value.trim();
-    const isDirty = relay.connected && inputVal !== "" && inputVal !== relay.workspacePath;
-    $("workspaceBox").classList.toggle("is-dirty", isDirty);
+  function populateModelSelect() {
+    const sel = $("modelSelect");
+    if (!sel) return;
+    const models = Array.isArray(state.config.llm_models) ? state.config.llm_models : [];
+    sel.innerHTML = "";
+    if (models.length <= 1) {
+      sel.classList.add("hidden");
+      return;
+    }
+    let saved = "";
+    try { saved = localStorage.getItem(STORAGE_MODEL) || ""; } catch (_) {}
+    const def = state.config.llm_default_model || models[0].id;
+    for (const m of models) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.name || m.id;
+      sel.appendChild(opt);
+    }
+    sel.value = models.some((m) => m.id === saved) ? saved : def;
+    sel.classList.remove("hidden");
+    sel.onchange = () => {
+      try { localStorage.setItem(STORAGE_MODEL, sel.value); } catch (_) {}
+      const cur = models.find((m) => m.id === sel.value);
+      if (cur) $("modelMetaPill").textContent = `model: ${cur.model || cur.id} (${cur.name || cur.id})`;
+    };
+    sel.dispatchEvent(new Event("change"));
   }
 
   function stopAutoPolling() {
@@ -816,12 +1482,8 @@
       try { localStorage.setItem(STORAGE_INSTALLED, "1"); } catch (_) {}
 
       // Auto-register connected workspace if none registered yet
-      if (info.workspacePath) {
-        if (!state.workspaces.length) {
-          registerWorkspace(info.workspacePath, "", true);
-        } else if (!$("workspaceInput").value.trim()) {
-          $("workspaceInput").value = info.workspacePath;
-        }
+      if (info.workspacePath && !state.workspaces.length) {
+        registerWorkspace(info.workspacePath, "", true);
       }
       if (info.workspaceWarning) {
         showToast(`Workspace 경로 안내: ${info.workspaceWarning}`);
@@ -833,21 +1495,35 @@
       stopAutoPolling();
       closeModal("installModal");
       syncPersonalConfigWithHarness(info.userConfig);
+      syncLocalMCPServers();
       loadHubSkills();
       loadTop5();
+      if (state.rightSidebarOpen) {
+        if (state.rightTab === "hspice") {
+          pollHspiceJobs(true);
+          syncHspiceAutoPoll();
+        } else {
+          loadWorkspaceFiles(state.fileExplorerSubPath);
+        }
+      }
     } else if (info.connecting) {
       badge.classList.add("status-connecting");
-      txt.textContent = "LLM 연결 중...";
+      txt.textContent = "로컬 에이전트 연결 중...";
     } else {
       badge.classList.add("status-offline");
-      txt.textContent = "LLM 미연결";
+      txt.textContent = "로컬 에이전트 미연결";
+      state.mcpConfiguredPort = null;
+      stopHspiceAutoPoll();
       $("skAuthorLabel").textContent = state.userConfig.knox_id || "미연결";
       $("settingsInstallSection").classList.remove("hidden");
       if (!state.bannerDismissed) {
         $("installBanner").classList.remove("hidden");
       }
+      if (state.rightSidebarOpen) {
+        if (state.rightTab === "hspice") renderHspiceJobsList();
+        else renderWorkspaceFileList();
+      }
     }
-    syncWorkspaceDirtyUI();
     renderLocalSkills(info.localSkills || []);
   }
 
@@ -870,10 +1546,13 @@
     skills.forEach((sk) => {
       const li = document.createElement("li");
       li.className = "compact-item";
+      const fCount = Array.isArray(sk.files) ? sk.files.length : 0;
+      const fileBadge = fCount > 0 ? `<span class="file-badge">+${fCount} 파일</span>` : "";
       li.innerHTML = `
         <div class="compact-item-top">
           <div class="compact-title-wrap">
             <span class="compact-title mono-slug" title="${escapeHtml(sk.description || sk.title)}">/${escapeHtml(sk.slug)}</span>
+            ${fileBadge}
           </div>
           <div class="compact-actions">
             <button class="btn-icon use-btn" title="채팅에 적용">${ICONS.arrowUpRight}</button>
@@ -903,11 +1582,14 @@
   async function previewLocalSkill(slug) {
     try {
       const res = await relay.readLocalSkill(slug);
+      const localFiles = Array.isArray(res.files) ? res.files.map((p) => ({ path: p })) : [];
       openPreviewModal({
         slug,
         title: res.title || slug,
         author: "로컬 설치됨",
         content_md: res.content_md || "",
+        files: localFiles,
+        file_count: localFiles.length,
         isLocal: true,
       });
     } catch (e) {
@@ -1029,11 +1711,15 @@
       const tagsHtml = (sk.tags || [])
         .map((t) => `<span class="tag" data-tag="${escapeHtml(t)}">#${escapeHtml(t)}</span>`)
         .join("");
+      const pkgBadge = sk.file_count > 0 ? `<span class="file-badge">ZIP · +${sk.file_count} 파일</span>` : "";
       card.innerHTML = `
         <div class="skill-card-head">
           <div class="skill-card-titles">
             <h4>${escapeHtml(sk.title)}</h4>
-            <span class="skill-slug-sub">/${escapeHtml(sk.slug)}</span>
+            <div class="skill-slug-row">
+              <span class="skill-slug-sub">/${escapeHtml(sk.slug)}</span>
+              ${pkgBadge}
+            </div>
           </div>
           <button class="like-btn ${sk.liked_by_me ? "liked" : ""}" title="좋아요 (계정당 1회 토글)">
             ${ICONS.heart}
@@ -1087,8 +1773,20 @@
   }
 
   async function installHubSkillToLocal(sk) {
+    const hasFiles = (sk.file_count || 0) > 0;
     if (relay.connected) {
       try {
+        if (hasFiles) {
+          const res = await fetch(`/api/skills/${sk.id}?include_files=1`, { headers: apiHeaders() });
+          if (!res.ok) throw new Error("스킬 패키지 파일을 불러오지 못했습니다.");
+          const full = await res.json();
+          const filesPayload = (full.files || [])
+            .filter((f) => typeof f.content_b64 === "string")
+            .map((f) => ({ path: f.path, content_b64: f.content_b64 }));
+          await relay.saveLocalSkill(full.slug, full.content_md, filesPayload);
+          showToast(`'${full.slug}/' 폴더(부속 파일 ${filesPayload.length}개 포함)로 로컬 스킬에 저장했습니다.`);
+          return;
+        }
         await relay.saveLocalSkill(sk.slug, sk.content_md);
         showToast(`'${sk.slug}.md'를 내 PC 로컬 스킬에 저장했습니다.`);
         return;
@@ -1096,8 +1794,19 @@
         showToast(`로컬 저장 실패: ${e.message}`);
       }
     }
+    if (hasFiles && sk.id) {
+      triggerHubZipDownload(sk.id);
+      showToast("로컬 에이전트 미연결 상태여서 .zip 패키지로 다운로드했습니다.");
+      return;
+    }
     downloadTextFile(`${sk.slug || "skill"}.md`, sk.content_md || "");
-    showToast("LLM 미연결 상태여서 .md 파일로 다운로드했습니다.");
+    showToast("로컬 에이전트 미연결 상태여서 .md 파일로 다운로드했습니다.");
+  }
+
+  function triggerHubZipDownload(skillId) {
+    const a = document.createElement("a");
+    a.href = `/api/skills/${skillId}/download`;
+    a.click();
   }
 
   function downloadTextFile(filename, content) {
@@ -1240,8 +1949,8 @@
 
     const session = ensureActiveSessionForChat();
 
-    // Auto-sync dirty workspace path before sending
-    const inputWorkspace = $("workspaceInput").value.trim();
+    // Auto-sync active workspace path before sending
+    const inputWorkspace = getActiveWorkspacePath();
     if (relay.connected && inputWorkspace && inputWorkspace !== relay.workspacePath) {
       try {
         await relay.setWorkspace(inputWorkspace);
@@ -1303,7 +2012,9 @@
             workspace_path: relay.workspacePath || inputWorkspace,
             user_id: relay.userId,
             knox_id: state.userConfig.knox_id || "",
+            model: $("modelSelect") ? $("modelSelect").value : "",
             local_skills: relay.localSkills,
+            mcp_tools: relay.mcpTools,
             explicit_skill: explicitForThisTurn,
             harness_connected: relay.connected,
           }),
@@ -1372,6 +2083,8 @@
               resultContent = JSON.stringify(localRes);
               if (fnName === "install_hub_skill") {
                 showToast(`Hub 스킬 '${fnArgs.slug}'을 로컬에 설치했습니다.`);
+              } else if (fnName && /hspice_job/i.test(fnName) && state.rightSidebarOpen && state.rightTab === "hspice") {
+                pollHspiceJobs(true);
               }
             } catch (err) {
               resultContent = JSON.stringify({ error: err.message });
@@ -1481,6 +2194,35 @@
   }
 
   // ---- Skill Extraction & Upload Modal ----
+  function renderEditorFiles() {
+    const countEl = $("skFilesCount");
+    const listEl = $("skFilesList");
+    if (!countEl || !listEl) return;
+    countEl.textContent = String(state.editorFiles.length);
+    if (!state.editorFiles.length) {
+      const maxZipMb = formatBytes(state.config.skill_zip_max_bytes || 2 * 1024 * 1024);
+      const maxUncompMb = formatBytes(state.config.skill_zip_max_uncompressed_bytes || 5 * 1024 * 1024);
+      const maxCnt = state.config.skill_zip_max_files || 50;
+      listEl.innerHTML = `<span class="field-hint">선택 사항 · <code>.zip</code>을 올리거나 예제 코드(<code>.py</code>, <code>.sp</code>, <code>.sh</code> 등)를 추가할 수 있습니다. (ZIP 최대 ${maxZipMb} / 해제 총 ${maxUncompMb} / 최대 ${maxCnt}개)</span>`;
+      return;
+    }
+    listEl.innerHTML = "";
+    state.editorFiles.forEach((f, idx) => {
+      const row = document.createElement("div");
+      row.className = "editor-file-item";
+      row.innerHTML = `
+        <span class="editor-file-path" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span>
+        <span class="editor-file-meta">${escapeHtml(formatBytes(f.size))}${f.is_text === false ? " · bin" : ""}</span>
+        <button type="button" class="btn-icon editor-file-del" title="파일 제거" aria-label="파일 제거">×</button>
+      `;
+      row.querySelector(".editor-file-del").onclick = () => {
+        state.editorFiles.splice(idx, 1);
+        renderEditorFiles();
+      };
+      listEl.appendChild(row);
+    });
+  }
+
   function openSkillEditor(data = {}, titleText = "스킬 편집 & 저장") {
     $("skillModalTitle").textContent = titleText;
     $("skTitle").value = data.title || "";
@@ -1488,8 +2230,57 @@
     $("skDesc").value = data.description || "";
     $("skTags").value = (data.tags || []).join(", ");
     $("skContent").value = data.content_md || "";
-    $("skAuthorLabel").textContent = relay.userId || "미연결";
+    $("skAuthorLabel").textContent = relay.userId || state.userConfig.knox_id || "미연결";
+    state.editorFiles = Array.isArray(data.files)
+      ? data.files.map((f) => ({
+          path: f.path,
+          size: Number(f.size) || 0,
+          is_text: f.is_text !== false,
+          content_b64: f.content_b64 || "",
+        }))
+      : [];
+    renderEditorFiles();
     openModal("skillModal");
+  }
+
+  async function addExtraFilesToEditor(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const maxFiles = state.config.skill_zip_max_files || 50;
+    const maxFileBytes = state.config.skill_zip_max_file_bytes || 1 * 1024 * 1024;
+    const maxTotalBytes = state.config.skill_zip_max_uncompressed_bytes || 5 * 1024 * 1024;
+
+    let currentTotal = state.editorFiles.reduce((acc, f) => acc + (f.size || 0), 0);
+    for (const file of files) {
+      if (file.name.toLowerCase() === "skill.md") {
+        showToast("SKILL.md는 위 본문 입력란에서 편집해 주세요.");
+        continue;
+      }
+      if (state.editorFiles.length >= maxFiles) {
+        showToast(`부속 파일은 최대 ${maxFiles}개까지 추가할 수 있습니다.`);
+        break;
+      }
+      if (file.size > maxFileBytes) {
+        showToast(`'${file.name}' 크기가 단일 파일 제한(${formatBytes(maxFileBytes)})을 초과했습니다.`);
+        continue;
+      }
+      if (currentTotal + file.size > maxTotalBytes) {
+        showToast(`전체 부속 파일 크기가 제한(${formatBytes(maxTotalBytes)})을 초과했습니다.`);
+        break;
+      }
+      const relPath = (file.webkitRelativePath || file.name).replace(/\\/g, "/").replace(/^\/+/, "");
+      const contentB64 = await fileToBase64(file);
+      const existingIdx = state.editorFiles.findIndex((f) => f.path.toLowerCase() === relPath.toLowerCase());
+      const entry = { path: relPath, size: file.size, is_text: true, content_b64: contentB64 };
+      if (existingIdx >= 0) {
+        currentTotal -= state.editorFiles[existingIdx].size || 0;
+        state.editorFiles[existingIdx] = entry;
+      } else {
+        state.editorFiles.push(entry);
+      }
+      currentTotal += file.size;
+    }
+    renderEditorFiles();
   }
 
   async function extractChatToSkill() {
@@ -1534,16 +2325,28 @@
     }
 
     const safeSlug = slugifyClient(rawSlug || title);
+    const filesPayload = state.editorFiles.map((f) => ({
+      path: f.path,
+      content_b64: f.content_b64,
+    }));
 
     if (shareHub) {
-      if (!relay.userId) {
-        showToast("공용 Skill Hub 업로드는 로컬 에이전트 연결(OS 계정 식별)이 필요합니다.");
+      if (!relay.userId && !state.userConfig.knox_id) {
+        showToast("공용 Skill Hub 업로드는 로컬 에이전트 연결 또는 KNOX ID 설정이 필요합니다.");
         return;
       }
       const res = await fetch("/api/skills", {
         method: "POST",
         headers: apiHeaders(),
-        body: JSON.stringify({ slug: safeSlug, title, description, tags, content_md, author: relay.userId }),
+        body: JSON.stringify({
+          slug: safeSlug,
+          title,
+          description,
+          tags,
+          content_md,
+          author: relay.userId || state.userConfig.knox_id,
+          files: filesPayload,
+        }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -1553,40 +2356,94 @@
       const created = await res.json();
       if (saveLocal && relay.connected) {
         try {
-          await relay.saveLocalSkill(created.slug, created.content_md);
+          let localFilesPayload = filesPayload;
+          if ((created.file_count || 0) > 0) {
+            const fullRes = await fetch(`/api/skills/${created.id}?include_files=1`, { headers: apiHeaders() });
+            if (fullRes.ok) {
+              const full = await fullRes.json();
+              localFilesPayload = (full.files || [])
+                .filter((f) => typeof f.content_b64 === "string")
+                .map((f) => ({ path: f.path, content_b64: f.content_b64 }));
+            }
+          }
+          await relay.saveLocalSkill(created.slug, created.content_md, localFilesPayload);
         } catch (e) {
           showToast(`Hub 공유 완료 (로컬 저장 실패: ${e.message})`);
         }
       }
       await Promise.all([loadHubSkills(), loadTop5(), loadHubTags()]);
-      showToast("공용 Skill Hub에 공유했습니다.");
+      showToast(
+        filesPayload.length > 0
+          ? `공용 Skill Hub에 패키지(부속 파일 ${filesPayload.length}개 포함)를 공유했습니다.`
+          : "공용 Skill Hub에 공유했습니다."
+      );
     } else if (saveLocal) {
       const fullLocalMd = buildSkillMdClient({
         slug: safeSlug,
         title,
         description,
         tags,
-        author: relay.userId || "local",
+        author: relay.userId || state.userConfig.knox_id || "local",
         content_md,
       });
       if (!relay.connected) {
         downloadTextFile(`${safeSlug}.md`, fullLocalMd);
-        showToast("LLM 미연결 상태여서 .md 파일로 다운로드했습니다.");
+        showToast(
+          filesPayload.length > 0
+            ? "로컬 에이전트 미연결 상태여서 SKILL.md만 다운로드했습니다. (부속 파일 포함 저장은 로컬 에이전트 연결 또는 Hub 공유 필요)"
+            : "로컬 에이전트 미연결 상태여서 .md 파일로 다운로드했습니다."
+        );
       } else {
         try {
-          await relay.saveLocalSkill(safeSlug, fullLocalMd);
-          showToast(`'${safeSlug}.md'를 내 PC 로컬 스킬에 저장했습니다.`);
+          await relay.saveLocalSkill(safeSlug, fullLocalMd, filesPayload);
+          showToast(
+            filesPayload.length > 0
+              ? `'${safeSlug}/' 폴더(부속 파일 ${filesPayload.length}개 포함)로 로컬 스킬에 저장했습니다.`
+              : `'${safeSlug}.md'를 내 PC 로컬 스킬에 저장했습니다.`
+          );
         } catch (e) {
           showToast(`로컬 저장 실패: ${e.message}`);
           return;
         }
       }
     }
+    state.editorFiles = [];
     closeModal("skillModal");
   }
 
   async function handleDroppedMdFile(file) {
     if (!file) return;
+    const lowerName = (file.name || "").toLowerCase();
+    if (lowerName.endsWith(".zip")) {
+      const maxZipBytes = state.config.skill_zip_max_bytes || 2 * 1024 * 1024;
+      if (file.size > maxZipBytes) {
+        showToast(`ZIP 파일 크기가 최대 제한(${formatBytes(maxZipBytes)})을 초과했습니다.`);
+        return;
+      }
+      showToast("ZIP 스킬 패키지를 분석·마스킹하는 중...");
+      try {
+        const headers = apiHeaders({
+          "Content-Type": "application/zip",
+          "X-Filename": encodeURIComponent(file.name),
+        });
+        const res = await fetch("/api/skills/parse-zip", {
+          method: "POST",
+          headers,
+          body: file,
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          showToast(err.detail || "ZIP 패키지 분석 실패");
+          return;
+        }
+        const data = await res.json();
+        openSkillEditor(data, `ZIP 패키지 업로드 검토 (${file.name})`);
+      } catch (e) {
+        showToast(`ZIP 업로드 오류: ${e.message}`);
+      }
+      return;
+    }
+
     const text = await file.text();
     try {
       const res = await fetch("/api/skills/parse-md", {
@@ -1597,20 +2454,80 @@
       const data = await res.json();
       openSkillEditor(data, `파일 업로드 검토 (${file.name})`);
     } catch (_) {
-      openSkillEditor({ slug: slugifyClient(file.name.replace(/\.md$/i, "")), content_md: text }, file.name);
+      openSkillEditor({ slug: slugifyClient(file.name.replace(/\.md$/i, "")), content_md: text, files: [] }, file.name);
     }
   }
 
   // ---- Preview & Modal Helpers ----
   function openPreviewModal(sk) {
     state.previewSkill = sk;
+    const files = Array.isArray(sk.files) ? sk.files : [];
+    const hasFiles = files.length > 0;
     $("previewTitle").textContent = sk.title || sk.slug;
     $("previewMeta").textContent = sk.isLocal
-      ? `로컬 스킬 · /${sk.slug}`
-      : `등록자 @${sk.author} · 좋아요 ${sk.like_count} · /${sk.slug}`;
+      ? `로컬 스킬 · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
+      : `등록자 @${sk.author} · 좋아요 ${sk.like_count} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`;
     $("previewContent").textContent = sk.content_md || "";
+    $("previewOpenGeditBtn").classList.add("hidden");
     $("previewInstallLocalBtn").classList.toggle("hidden", Boolean(sk.isLocal));
     $("previewUseInChatBtn").classList.toggle("hidden", !sk.isLocal);
+    $("previewDownloadMdBtn").textContent = !sk.isLocal && hasFiles ? ".zip 패키지 다운로드" : ".md 파일 다운로드";
+
+    const bar = $("previewFilesBar");
+    if (bar) {
+      if (!hasFiles) {
+        bar.classList.add("hidden");
+        bar.innerHTML = "";
+      } else {
+        bar.classList.remove("hidden");
+        bar.innerHTML = "";
+        const setActiveChip = (activeBtn) => {
+          bar.querySelectorAll(".preview-file-chip").forEach((b) => b.classList.toggle("active", b === activeBtn));
+        };
+        const mainBtn = document.createElement("button");
+        mainBtn.type = "button";
+        mainBtn.className = "preview-file-chip active";
+        mainBtn.textContent = "SKILL.md";
+        mainBtn.onclick = () => {
+          setActiveChip(mainBtn);
+          $("previewContent").textContent = sk.content_md || "";
+        };
+        bar.appendChild(mainBtn);
+
+        files.forEach((f) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "preview-file-chip";
+          const sz = typeof f.size === "number" ? ` (${formatBytes(f.size)})` : "";
+          btn.textContent = `${f.path}${sz}`;
+          btn.onclick = async () => {
+            setActiveChip(btn);
+            $("previewContent").textContent = "불러오는 중...";
+            try {
+              if (sk.isLocal) {
+                const res = await relay.readLocalSkill(sk.slug, f.path);
+                $("previewContent").textContent =
+                  res.is_text === false
+                    ? `[바이너리 파일: ${f.path}, ${formatBytes(res.size)}]`
+                    : res.content || "";
+              } else {
+                const encodedPath = f.path.split("/").map(encodeURIComponent).join("/");
+                const res = await fetch(`/api/skills/${sk.id}/files/${encodedPath}`, { headers: apiHeaders() });
+                if (!res.ok) throw new Error("부속 파일을 불러오지 못했습니다.");
+                const data = await res.json();
+                $("previewContent").textContent =
+                  data.is_text === false
+                    ? `[바이너리 파일: ${data.path}, ${formatBytes(data.size)} — .zip 패키지로 다운로드해 확인하세요]`
+                    : data.content_text || "";
+              }
+            } catch (e) {
+              $("previewContent").textContent = `파일을 불러올 수 없습니다: ${e.message}`;
+            }
+          };
+          bar.appendChild(btn);
+        });
+      }
+    }
     openModal("previewModal");
   }
 
@@ -1638,7 +2555,7 @@
     const ok = await relay.launchAndConnect(
       state.config.agent_scheme,
       state.config.server_url,
-      $("workspaceInput").value.trim(),
+      getActiveWorkspacePath(),
       2
     );
     if (statusTarget) {
@@ -1667,6 +2584,62 @@
     const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
     applyTheme(next);
   };
+
+  // Topbar Logo -> Home & Left/Right Sidebar toggles
+  $("brandHomeBtn").onclick = goToHomeScreen;
+  $("toggleLeftSidebarBtn").onclick = () => {
+    const isHidden = $("leftSidebar").classList.contains("is-collapsed");
+    setLeftSidebarHidden(!isHidden);
+  };
+  $("toggleRightSidebarBtn").onclick = () => setRightSidebarOpen(!state.rightSidebarOpen);
+  $("closeRightSidebarBtn").onclick = () => setRightSidebarOpen(false);
+  document.querySelectorAll(".right-tab-btn").forEach((b) => {
+    b.onclick = () => switchRightTab(b.dataset.rightTab);
+  });
+  $("refreshRightPanelBtn").onclick = () => {
+    if (state.rightTab === "hspice") pollHspiceJobs();
+    else loadWorkspaceFiles(state.fileExplorerSubPath);
+  };
+  $("hspiceAutoPollCheck").onchange = () => syncHspiceAutoPoll();
+  $("addHspiceJobForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const jid = $("addHspiceJobInput").value.trim();
+    if (!jid) return;
+    if (!relay.connected) {
+      showToast("로컬 에이전트를 먼저 연결해 주세요.");
+      return;
+    }
+    try {
+      await relay.trackHspiceJob(jid, "add");
+      $("addHspiceJobInput").value = "";
+      await pollHspiceJobs();
+    } catch (err) {
+      showToast(`Job 추가 실패: ${err.message}`);
+    }
+  });
+  $("fileNavUpBtn").onclick = () => {
+    const parts = (state.fileExplorerSubPath || "").split("/").filter(Boolean);
+    parts.pop();
+    loadWorkspaceFiles(parts.join("/"));
+  };
+  document.querySelectorAll("#fileFilterChips .filter-chip").forEach((btn) => {
+    btn.onclick = () => {
+      const f = btn.dataset.filter;
+      if (f === "all") {
+        state.fileFilterPresets = [];
+      } else {
+        const idx = state.fileFilterPresets.indexOf(f);
+        if (idx >= 0) state.fileFilterPresets.splice(idx, 1);
+        else state.fileFilterPresets.push(f);
+      }
+      renderFileFilterChips();
+      renderWorkspaceFileList();
+    };
+  });
+  $("fileCustomFilter").addEventListener("input", (e) => {
+    state.fileCustomFilter = e.target.value;
+    renderWorkspaceFileList();
+  });
 
   // Settings / First-Use Notice Modal
   $("openSettingsBtn").onclick = () => openSettingsModal(!state.userConfig.knox_id);
@@ -1701,8 +2674,8 @@
     const willShow = form.classList.contains("hidden");
     form.classList.toggle("hidden", !willShow);
     if (willShow) {
-      if (!$("newWsPathInput").value.trim() && $("workspaceInput").value.trim()) {
-        $("newWsPathInput").value = $("workspaceInput").value.trim();
+      if (!$("newWsPathInput").value.trim() && getActiveWorkspacePath()) {
+        $("newWsPathInput").value = getActiveWorkspacePath();
       }
       $("newWsPathInput").focus();
     }
@@ -1728,6 +2701,16 @@
   $("extractSkillBtn").onclick = extractChatToSkill;
   $("saveSkillBtn").onclick = saveSkillFromModal;
   $("newSkillBtn").onclick = () => openSkillEditor({}, "새 스킬 직접 등록");
+  $("skLoadZipBtn").onclick = () => $("skZipLoadInput").click();
+  $("skZipLoadInput").onchange = (e) => {
+    handleDroppedMdFile(e.target.files[0]);
+    e.target.value = "";
+  };
+  $("skAddFilesBtn").onclick = () => $("skExtraFileInput").click();
+  $("skExtraFileInput").onchange = async (e) => {
+    await addExtraFilesToEditor(e.target.files);
+    e.target.value = "";
+  };
   $("sendBtn").onclick = () => sendChatMessage();
   $("stopBtn").onclick = stopGeneration;
 
@@ -1805,29 +2788,6 @@
     }
   });
 
-  // Topbar Workspace apply & sync with Sidebar Workspace list
-  $("workspaceInput").addEventListener("input", syncWorkspaceDirtyUI);
-  $("workspaceInput").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") $("applyWorkspaceBtn").click();
-  });
-  $("applyWorkspaceBtn").onclick = async () => {
-    const p = $("workspaceInput").value.trim();
-    if (!p) return;
-    if (relay.connected) {
-      try {
-        await relay.setWorkspace(p);
-        registerWorkspace(relay.workspacePath, "", true);
-        syncWorkspaceDirtyUI();
-        showToast(`작업 경로를 ${relay.workspacePath}로 고정했습니다.`);
-      } catch (e) {
-        showToast(e.message);
-      }
-    } else {
-      registerWorkspace(p, "", true);
-      showToast(`Workspace '${basenameOfPath(p)}' 등록됨 (연결 시 자동 적용)`);
-    }
-  };
-
   $("refreshLocalSkillsBtn").onclick = () => relay.connected && relay.refreshLocalSkills();
   $("refreshTop5Btn").onclick = loadTop5;
 
@@ -1880,7 +2840,7 @@
       const ok = await relay.launchAndConnect(
         state.config.agent_scheme,
         state.config.server_url,
-        $("workspaceInput").value.trim(),
+        getActiveWorkspacePath(),
         1
       );
       if (ok) stopAutoPolling();
@@ -1891,15 +2851,31 @@
     const token = $("manualTokenInput").value.trim();
     if (!port || !token) return showToast("포트와 토큰을 모두 입력해 주세요.");
     try {
-      await relay.connectDirect(port, token, $("workspaceInput").value.trim());
+      await relay.connectDirect(port, token, getActiveWorkspacePath());
       showToast("수동 연결에 성공했습니다.");
     } catch (e) {
       showToast(e.message);
     }
   };
 
+  $("previewOpenGeditBtn").onclick = () => {
+    const sk = state.previewSkill;
+    if (sk && sk.isWorkspaceFile && sk.relPath) {
+      openWorkspaceFileInGedit(sk.relPath);
+    }
+  };
   $("previewDownloadMdBtn").onclick = () => {
-    if (state.previewSkill) downloadTextFile(`${state.previewSkill.slug || "skill"}.md`, state.previewSkill.content_md || "");
+    const sk = state.previewSkill;
+    if (!sk) return;
+    if (sk.isWorkspaceFile) {
+      downloadTextFile(sk.slug || "file.txt", sk.content_md || "");
+      return;
+    }
+    if (!sk.isLocal && (sk.file_count || 0) > 0 && sk.id) {
+      triggerHubZipDownload(sk.id);
+      return;
+    }
+    downloadTextFile(`${sk.slug || "skill"}.md`, sk.content_md || "");
   };
   $("previewInstallLocalBtn").onclick = () => {
     if (state.previewSkill) installHubSkillToLocal(state.previewSkill);
@@ -1915,12 +2891,13 @@
   // ---- Boot ----
   (async () => {
     initTheme();
+    initLeftSidebar();
+    setRightSidebarOpen(false);
     loadUserConfigLocal();
     loadWorkspacesState();
     const activeWs = getActiveWorkspace();
     const activeSess = getActiveSession();
     if (activeWs && activeSess) {
-      if (activeWs.path) $("workspaceInput").value = activeWs.path;
       state.messages = activeSess.messages || (activeSess.messages = []);
       renderSessionChatTranscript(activeSess);
     }
@@ -1929,20 +2906,23 @@
     await loadConfig();
     await Promise.all([loadTop5(), loadHubSkills(), loadHubTags()]);
 
-    let previouslyInstalled = false;
-    try { previouslyInstalled = localStorage.getItem(STORAGE_INSTALLED) === "1"; } catch (_) {}
+    const initialWsPath = activeWs?.path || state.userConfig.default_workspace || "";
+    let connected = await relay.tryReconnectStored(initialWsPath);
 
-    if (previouslyInstalled) {
-      const ok = await relay.launchAndConnect(
-        state.config.agent_scheme,
-        state.config.server_url,
-        activeWs?.path || state.userConfig.default_workspace || "",
-        1
-      );
-      if (!ok && !state.bannerDismissed) {
-        $("installBanner").classList.remove("hidden");
+    if (!connected) {
+      let previouslyInstalled = false;
+      try { previouslyInstalled = localStorage.getItem(STORAGE_INSTALLED) === "1"; } catch (_) {}
+
+      if (previouslyInstalled) {
+        connected = await relay.launchAndConnect(
+          state.config.agent_scheme,
+          state.config.server_url,
+          initialWsPath,
+          1
+        );
       }
-    } else if (!state.bannerDismissed) {
+    }
+    if (!connected && !state.bannerDismissed) {
       $("installBanner").classList.remove("hidden");
     }
 

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 )
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -89,6 +90,10 @@ func upgradeWebSocket(w http.ResponseWriter, r *http.Request, allowedOrigin stri
 	conn, brw, err := hj.Hijack()
 	if err != nil {
 		return nil, err
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
 
 	h := sha1.Sum([]byte(key + wsGUID))

@@ -6,7 +6,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict, List, Tuple
 
 
 def _parse_json_headers(raw: str) -> Dict[str, str]:
@@ -22,6 +22,56 @@ def _parse_json_headers(raw: str) -> Dict[str, str]:
     return {}
 
 
+def _parse_llm_models(raw: str) -> List[Dict[str, str]]:
+    """Parse LLM_MODELS env (JSON array of {id, name, base_url, model})."""
+    raw = (raw or "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    models: List[Dict[str, str]] = []
+    if isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, dict) and str(item.get("id") or "").strip():
+                models.append(
+                    {
+                        "id": str(item["id"]).strip(),
+                        "name": str(item.get("name") or item["id"]).strip(),
+                        "base_url": str(item.get("base_url") or "").strip().rstrip("/"),
+                        "model": str(item.get("model") or "").strip(),
+                    }
+                )
+    return models
+
+
+def _parse_local_mcp_servers(raw: str) -> List[Dict[str, Any]]:
+    """Parse LOCAL_MCP_SERVERS env (JSON array of {name, command, args?, env?})."""
+    raw = (raw or "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    servers: List[Dict[str, Any]] = []
+    if isinstance(parsed, list):
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            cmd = str(item.get("command") or "").strip()
+            if not name or not cmd:
+                continue
+            raw_args = item.get("args") or []
+            args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+            raw_env = item.get("env") or {}
+            env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
+            servers.append({"name": name, "command": cmd, "args": args, "env": env})
+    return servers
+
+
 @dataclass
 class Settings:
     # Internal OpenAI-compatible LLM endpoint
@@ -30,6 +80,11 @@ class Settings:
     )
     llm_api_key: str = field(default_factory=lambda: os.getenv("LLM_API_KEY", ""))
     llm_model: str = field(default_factory=lambda: os.getenv("LLM_MODEL", "internal-llm"))
+    # Multi-model registry (LLM_MODELS: JSON array); empty -> single LLM_BASE_URL/LLM_MODEL
+    llm_models: List[Dict[str, str]] = field(
+        default_factory=lambda: _parse_llm_models(os.getenv("LLM_MODELS", "[]"))
+    )
+    llm_default_model: str = field(default_factory=lambda: os.getenv("LLM_DEFAULT_MODEL", "").strip())
     llm_timeout_sec: float = field(
         default_factory=lambda: float(os.getenv("LLM_TIMEOUT_SEC", "120"))
     )
@@ -48,7 +103,12 @@ class Settings:
 
     # Local harness custom URL scheme (configurable by target system)
     agent_scheme: str = field(default_factory=lambda: os.getenv("AGENT_SCHEME", "myagent").strip())
-    agent_version: str = field(default_factory=lambda: os.getenv("AGENT_VERSION", "1.2.0").strip())
+    agent_version: str = field(default_factory=lambda: os.getenv("AGENT_VERSION", "1.4.0").strip())
+    # Local stdio MCP servers launched by the Go agent under the user's OS account
+    # JSON array of {"name":"hspice","command":"/path/to/run_hspice_mcp.sh","args":[]}
+    local_mcp_servers: List[Dict[str, Any]] = field(
+        default_factory=lambda: _parse_local_mcp_servers(os.getenv("LOCAL_MCP_SERVERS", "[]"))
+    )
     agent_bin_path: Path = field(
         default_factory=lambda: Path(
             os.getenv("AGENT_BIN_PATH", str(Path(__file__).resolve().parent.parent / "harness" / "agent-linux-amd64"))
@@ -57,7 +117,7 @@ class Settings:
 
     # Storage & server metadata
     app_title: str = field(
-        default_factory=lambda: os.getenv("APP_TITLE", "DVC/SRAM2 LLM for SPICE")
+        default_factory=lambda: os.getenv("APP_TITLE", "SPICEmate for DVC/SRAM2")
     )
     db_path: Path = field(
         default_factory=lambda: Path(
@@ -70,6 +130,32 @@ class Settings:
     max_server_tool_hops: int = field(
         default_factory=lambda: int(os.getenv("MAX_SERVER_TOOL_HOPS", "5"))
     )
+
+    # Skill ZIP package upload limits (safe defaults for ~100 users / ~10 concurrent)
+    skill_zip_max_bytes: int = field(
+        default_factory=lambda: int(os.getenv("SKILL_ZIP_MAX_BYTES", str(2 * 1024 * 1024)))
+    )
+    skill_zip_max_uncompressed_bytes: int = field(
+        default_factory=lambda: int(
+            os.getenv("SKILL_ZIP_MAX_UNCOMPRESSED_BYTES", str(5 * 1024 * 1024))
+        )
+    )
+    skill_zip_max_file_bytes: int = field(
+        default_factory=lambda: int(os.getenv("SKILL_ZIP_MAX_FILE_BYTES", str(1 * 1024 * 1024)))
+    )
+    skill_zip_max_files: int = field(
+        default_factory=lambda: int(os.getenv("SKILL_ZIP_MAX_FILES", "50"))
+    )
+
+    def model_endpoint(self, model_id: str = "") -> Tuple[str, str]:
+        """Resolve (base_url, model) for a model id; unknown ids fall back to the default model."""
+        if self.llm_models:
+            default = (self.llm_default_model or self.llm_models[0]["id"]).strip()
+            for want in ((model_id or default).strip(), default):
+                for m in self.llm_models:
+                    if m["id"] == want:
+                        return m["base_url"], m["model"]
+        return self.llm_base_url, self.llm_model
 
 
 def get_settings() -> Settings:

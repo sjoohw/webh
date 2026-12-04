@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Generic stdio launcher template for shared-NFS Python HSPICE MCP.
+# Copy to your shared NFS release directory and replace placeholders with real paths.
+set -euo pipefail
+
+export HSPICE_MCP_HOME="${HSPICE_MCP_HOME:-<NFS_ROOT>/current}"
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="${HSPICE_MCP_HOME}/src:${PYTHONPATH:-}"
+export HSPICE_MCP_STORAGE_ROOT="${HSPICE_MCP_STORAGE_ROOT:-${HOME}/.agent-harness/hspice-mcp}"
+# Optional shared read-only Canonical DB path:
+# export HSPICE_MCP_DB="<NFS_ROOT>/store/canonical/canonical.db"
+
+mkdir -p "${HSPICE_MCP_STORAGE_ROOT}"
+chmod 700 "${HSPICE_MCP_STORAGE_ROOT}" 2>/dev/null || true
+
+exec "<NFS_VENV>/bin/python" -m hspice_mcp.server --transport stdio "$@"

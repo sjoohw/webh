@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -20,8 +23,8 @@ class FakeLLMClient:
         self.calls = []
         self.scripted_responses = []
 
-    async def chat_completion(self, *, messages, tools=None, temperature=0.2, extra_headers=None):
-        self.calls.append({"messages": messages, "tools": tools, "extra_headers": extra_headers})
+    async def chat_completion(self, *, messages, tools=None, temperature=0.2, extra_headers=None, model_id=None):
+        self.calls.append({"messages": messages, "tools": tools, "extra_headers": extra_headers, "model_id": model_id})
         if self.scripted_responses:
             return self.scripted_responses.pop(0)
         return {"role": "assistant", "content": "기본 응답입니다."}
@@ -262,6 +265,231 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertNotIn("/user/hong_gildong", data["content_md"])
         self.assertNotIn("192.168.10.25", data["content_md"])
         self.assertNotIn("supersecret12345", data["content_md"])
+
+    @staticmethod
+    def _make_zip(entries: dict, *, symlinks: dict = None) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, content in entries.items():
+                data = content.encode("utf-8") if isinstance(content, str) else content
+                zf.writestr(name, data)
+            for link_name, target in (symlinks or {}).items():
+                zi = zipfile.ZipInfo(link_name)
+                zi.create_system = 3  # Unix
+                zi.external_attr = (0o120777 << 16)
+                zf.writestr(zi, target.encode("utf-8"))
+        return buf.getvalue()
+
+    def test_zip_skill_parse_create_preview_download_and_chat_install(self):
+        raw_zip = self._make_zip(
+            {
+                "hspice-kit/SKILL.md": (
+                    "---\n"
+                    "name: hspice-kit\n"
+                    "title: HSPICE 예제 키트\n"
+                    "description: 예제 넷리스트와 파서 스크립트 포함\n"
+                    "tags: [hspice, kit]\n"
+                    "---\n\n"
+                    "## 절차\n/user/alice/work/run.sh 실행\n"
+                ),
+                "hspice-kit/examples/run.sp": "* /user/alice/sim/test.sp on 10.20.30.40\n.tran 1n 100n\n",
+                "hspice-kit/scripts/parse.py": "TOKEN='api_key=supersecret999'\nprint('ok')\n",
+                "hspice-kit/__MACOSX/._SKILL.md": b"\x00\x05",
+                "hspice-kit/.DS_Store": b"\x00\x01",
+            }
+        )
+
+        # 1) Parse ZIP (raw body, no python-multipart)
+        parse_res = self.client.post(
+            "/api/skills/parse-zip",
+            headers={"Content-Type": "application/zip", "X-Filename": "hspice-kit.zip"},
+            content=raw_zip,
+        )
+        self.assertEqual(parse_res.status_code, 200)
+        parsed = parse_res.json()
+        self.assertEqual(parsed["slug"], "hspice-kit")
+        self.assertIn("<WORKSPACE_PATH>/work/run.sh", parsed["content_md"])
+        self.assertEqual(len(parsed["files"]), 2)
+        paths = [f["path"] for f in parsed["files"]]
+        self.assertEqual(paths, ["examples/run.sp", "scripts/parse.py"])
+
+        # Verify companion text files were masked
+        sp_text = base64.b64decode(parsed["files"][0]["content_b64"]).decode("utf-8")
+        self.assertIn("<WORKSPACE_PATH>/sim/test.sp", sp_text)
+        self.assertIn("<INTERNAL_IP>", sp_text)
+        self.assertNotIn("/user/alice", sp_text)
+        py_text = base64.b64decode(parsed["files"][1]["content_b64"]).decode("utf-8")
+        self.assertIn("api_key=<SECRET>", py_text)
+        self.assertNotIn("supersecret999", py_text)
+
+        # 2) Save multi-file skill to Hub
+        create_res = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "slug": parsed["slug"],
+                "title": parsed["title"],
+                "description": parsed["description"],
+                "tags": parsed["tags"],
+                "content_md": parsed["content_md"],
+                "files": [
+                    {"path": f["path"], "content_b64": f["content_b64"]}
+                    for f in parsed["files"]
+                ],
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+        created = create_res.json()
+        skill_id = created["id"]
+        self.assertEqual(created["file_count"], 2)
+
+        # 3) Preview single companion file
+        file_res = self.client.get(f"/api/skills/{skill_id}/files/examples/run.sp")
+        self.assertEqual(file_res.status_code, 200)
+        self.assertTrue(file_res.json()["is_text"])
+        self.assertIn(".tran 1n 100n", file_res.json()["content_text"])
+
+        # 4) Download .zip package
+        dl_res = self.client.get(f"/api/skills/{skill_id}/download")
+        self.assertEqual(dl_res.status_code, 200)
+        self.assertEqual(dl_res.headers.get("content-type"), "application/zip")
+        with zipfile.ZipFile(io.BytesIO(dl_res.content), "r") as zf:
+            names = sorted(zf.namelist())
+            self.assertEqual(names, ["SKILL.md", "examples/run.sp", "scripts/parse.py"])
+
+        # 5) Verify chat install_hub_skill forwards companion files to harness
+        self.fake_llm.scripted_responses = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_install_zip",
+                        "type": "function",
+                        "function": {
+                            "name": "install_hub_skill",
+                            "arguments": json.dumps({"skill_id": skill_id}),
+                        },
+                    }
+                ],
+            }
+        ]
+        chat_res = self.client.post(
+            "/api/chat/turn",
+            json={
+                "messages": [{"role": "user", "content": "이 스킬 설치해줘"}],
+                "harness_connected": True,
+            },
+        )
+        self.assertEqual(chat_res.status_code, 200)
+        install_args = json.loads(chat_res.json()["local_tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(len(install_args["files"]), 2)
+        self.assertEqual(install_args["files"][0]["path"], "examples/run.sp")
+
+    def test_zip_skill_validation_limits_and_security(self):
+        # Missing SKILL.md
+        no_md = self._make_zip({"scripts/a.py": "print(1)"})
+        r = self.client.post("/api/skills/parse-zip", content=no_md)
+        self.assertEqual(r.status_code, 400)
+
+        # Path traversal
+        bad_path = self._make_zip({"SKILL.md": "# hi", "../evil.txt": "nope"})
+        r = self.client.post("/api/skills/parse-zip", content=bad_path)
+        self.assertEqual(r.status_code, 400)
+
+        # Symlink inside ZIP rejected
+        sym_zip = self._make_zip({"SKILL.md": "# hi"}, symlinks={"link.txt": "/etc/passwd"})
+        r = self.client.post("/api/skills/parse-zip", content=sym_zip)
+        self.assertEqual(r.status_code, 400)
+
+        # Oversized compressed ZIP rejected with 413
+        self.app.state.settings.skill_zip_max_bytes = 50
+        big_zip = self._make_zip({"SKILL.md": "# title\n" + ("a" * 2000)})
+        r = self.client.post("/api/skills/parse-zip", content=big_zip)
+        self.assertEqual(r.status_code, 413)
+
+        # ZIP bomb (small compressed size, oversized uncompressed total) rejected with 413
+        self.app.state.settings.skill_zip_max_bytes = 2 * 1024 * 1024
+        self.app.state.settings.skill_zip_max_uncompressed_bytes = 500
+        r = self.client.post("/api/skills/parse-zip", content=big_zip)
+        self.assertEqual(r.status_code, 413)
+        self.app.state.settings.skill_zip_max_uncompressed_bytes = 5 * 1024 * 1024
+
+        # Too many files rejected with 400
+        self.app.state.settings.skill_zip_max_bytes = 2 * 1024 * 1024
+        self.app.state.settings.skill_zip_max_files = 2
+        many_zip = self._make_zip(
+            {"SKILL.md": "# hi", "a.py": "1", "b.py": "2", "c.py": "3"}
+        )
+        r = self.client.post("/api/skills/parse-zip", content=many_zip)
+        self.assertEqual(r.status_code, 400)
+
+        # Invalid ZIP bytes
+        r = self.client.post("/api/skills/parse-zip", content=b"not a zip")
+        self.assertEqual(r.status_code, 400)
+
+    def test_dynamic_mcp_tools_forwarding_and_config(self):
+        self.app.state.settings.local_mcp_servers = [
+            {"name": "hspice", "command": "/nfs/shared/run_hspice_mcp.sh", "args": [], "env": {}}
+        ]
+        cfg = self.client.get("/api/config").json()
+        self.assertEqual(len(cfg["local_mcp_servers"]), 1)
+        self.assertEqual(cfg["local_mcp_servers"][0]["name"], "hspice")
+
+        self.fake_llm.scripted_responses = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_mcp_1",
+                        "type": "function",
+                        "function": {
+                            "name": "get_managed_hspice_job",
+                            "arguments": json.dumps({"job_id": "job-123"}),
+                        },
+                    }
+                ],
+            }
+        ]
+
+        res = self.client.post(
+            "/api/chat/turn",
+            json={
+                "messages": [{"role": "user", "content": "job-123 상태 확인해줘"}],
+                "harness_connected": True,
+                "mcp_tools": [
+                    {
+                        "name": "get_managed_hspice_job",
+                        "description": "Read-only HSPICE job status",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"job_id": {"type": "string"}},
+                            "required": ["job_id"],
+                        },
+                        "server": "hspice",
+                    },
+                    {
+                        "name": "pdk_get_context",
+                        "description": "Get PDK context",
+                        "input_schema": {"type": "object", "properties": {}},
+                        "server": "hspice",
+                    },
+                ],
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["status"], "tool_calls")
+        self.assertEqual(body["local_tool_calls"][0]["function"]["name"], "get_managed_hspice_job")
+
+        # Verify dynamic MCP tools were passed to LLM and system prompt mentions read-only guidance
+        last_call = self.fake_llm.calls[-1]
+        tool_names = [t["function"]["name"] for t in last_call["tools"]]
+        self.assertIn("get_managed_hspice_job", tool_names)
+        self.assertIn("pdk_get_context", tool_names)
+        sys_prompt = last_call["messages"][0]["content"]
+        self.assertIn("get_managed_hspice_job", sys_prompt)
 
 
 if __name__ == "__main__":

@@ -89,11 +89,15 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "load_skill",
-            "description": "사용자 PC 로컬에 설치된 스킬의 전체 SKILL.md 본문을 불러옵니다. 시스템 프롬프트의 로컬 스킬 목록 중 현재 작업에 유용한 스킬이 있으면 먼저 호출하세요.",
+            "description": "사용자 PC 로컬에 설치된 스킬의 전체 SKILL.md 본문 또는 부속 파일(예제 코드/스크립트)을 불러옵니다. 시스템 프롬프트의 로컬 스킬 목록 중 현재 작업에 유용한 스킬이 있으면 먼저 호출하세요.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "slug": {"type": "string", "description": "로컬 스킬의 slug(name)"}
+                    "slug": {"type": "string", "description": "로컬 스킬의 slug(name)"},
+                    "path": {
+                        "type": "string",
+                        "description": "스킬 내 부속 파일 상대 경로 (예: examples/run.sp). 생략하면 SKILL.md 본문과 부속 파일 목록을 반환합니다.",
+                    },
                 },
                 "required": ["slug"],
             },
@@ -153,6 +157,7 @@ class LocalSkillMeta(BaseModel):
     slug: str
     title: str = ""
     description: str = ""
+    files: List[str] = Field(default_factory=list)
 
 
 class ExplicitSkillPayload(BaseModel):
@@ -161,14 +166,61 @@ class ExplicitSkillPayload(BaseModel):
     content_md: str
 
 
+class MCPToolMeta(BaseModel):
+    name: str
+    description: str = ""
+    input_schema: Dict[str, Any] = Field(default_factory=dict)
+    server: str = ""
+
+
 class ChatTurnRequest(BaseModel):
     messages: List[Dict[str, Any]] = Field(default_factory=list)
     workspace_path: str = ""
     user_id: str = ""
     knox_id: str = ""
+    model: str = ""
     local_skills: List[LocalSkillMeta] = Field(default_factory=list)
+    mcp_tools: List[MCPToolMeta] = Field(default_factory=list)
     explicit_skill: Optional[ExplicitSkillPayload] = None
     harness_connected: bool = False
+
+
+def _build_active_tools(payload: ChatTurnRequest) -> List[Dict[str, Any]]:
+    """Build OpenAI tool definitions: server tools + built-in local tools + dynamic local MCP tools."""
+    if not payload.harness_connected:
+        return [t for t in TOOL_DEFINITIONS if t["function"]["name"] in SERVER_TOOL_NAMES]
+
+    tools: List[Dict[str, Any]] = list(TOOL_DEFINITIONS)
+    seen_names = {t["function"]["name"] for t in tools}
+
+    for mt in payload.mcp_tools:
+        raw_name = (mt.name or "").strip()
+        if not raw_name:
+            continue
+        exposed_name = raw_name if raw_name not in seen_names else f"mcp__{mt.server or 'local'}__{raw_name}"
+        if exposed_name in seen_names:
+            continue
+        seen_names.add(exposed_name)
+        schema = mt.input_schema if isinstance(mt.input_schema, dict) and mt.input_schema else {
+            "type": "object",
+            "properties": {},
+        }
+        if "type" not in schema:
+            schema = {**schema, "type": "object"}
+        desc = (mt.description or "").strip()
+        if mt.server:
+            desc = f"[MCP:{mt.server}] {desc}" if desc else f"[MCP:{mt.server}] {raw_name}"
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": exposed_name,
+                    "description": desc,
+                    "parameters": schema,
+                },
+            }
+        )
+    return tools
 
 
 def _user_llm_headers(llm: Any, knox_id: str) -> Optional[Dict[str, str]]:
@@ -195,7 +247,27 @@ def _build_system_prompt(payload: ChatTurnRequest, knox_id: str = "") -> str:
         )
         for sk in payload.local_skills:
             desc = sk.description or sk.title
-            lines.append(f"- `{sk.slug}`: {desc}")
+            if sk.files:
+                preview_files = ", ".join(sk.files[:6])
+                more = f" 외 {len(sk.files) - 6}개" if len(sk.files) > 6 else ""
+                lines.append(
+                    f"- `{sk.slug}`: {desc} (부속 파일: {preview_files}{more} — `load_skill(slug, path)`로 읽기 가능)"
+                )
+            else:
+                lines.append(f"- `{sk.slug}`: {desc}")
+
+    if payload.mcp_tools:
+        servers = sorted({t.server for t in payload.mcp_tools if t.server})
+        srv_label = ", ".join(servers) if servers else "local"
+        tool_names = [t.name for t in payload.mcp_tools]
+        lines.append(f"\n## 연결된 로컬 MCP 툴 ({srv_label}, 총 {len(tool_names)}개)")
+        lines.append(
+            "- 제공된 MCP 툴은 사용자 본인 OS 계정으로 실행됩니다. PDK/ModelGuide 조회, 넷리스트 린트, HSPICE job 제출/결과 파싱 등에 적극 활용하세요."
+        )
+        if "get_managed_hspice_job" in tool_names:
+            lines.append(
+                "- HSPICE job 단순 상태 조회 시에는 부수효과가 없는 `get_managed_hspice_job(job_id)`를 사용하고, 자동 재제출(Retry)이 필요할 때만 `monitor_managed_hspice_job`을 호출하세요."
+            )
 
     if payload.explicit_skill:
         lines.append(f"\n## 사용자가 명시적으로 호출한 스킬 (/{payload.explicit_skill.slug})")
@@ -268,13 +340,13 @@ def _partition_tool_calls(
                     (tc, json.dumps({"error": "유효한 skill_id(정수)가 필요합니다."}, ensure_ascii=False))
                 )
                 continue
-            item = db.get_skill(skill_id)
+            item = db.get_skill(skill_id, include_file_contents=True)
             if not item:
                 immediate_errors.append(
                     (tc, json.dumps({"error": f"skill_id={skill_id} 스킬을 Hub에서 찾을 수 없습니다."}, ensure_ascii=False))
                 )
                 continue
-            # Forward resolved skill payload to browser so harness saves via skill.save without LLM re-emitting content_md
+            # Forward resolved skill payload (including companion files) to browser so harness saves via skill.save
             local_calls.append(
                 {
                     "id": tc.get("id", ""),
@@ -287,6 +359,11 @@ def _partition_tool_calls(
                                 "slug": item["slug"],
                                 "title": item["title"],
                                 "content_md": item["content_md"],
+                                "files": [
+                                    {"path": f["path"], "content_b64": f["content_b64"]}
+                                    for f in (item.get("files") or [])
+                                    if "content_b64" in f
+                                ],
                             },
                             ensure_ascii=False,
                         ),
@@ -320,11 +397,7 @@ async def chat_turn(
     system_msg = {"role": "system", "content": _build_system_prompt(payload, knox_id)}
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
 
-    active_tools = (
-        TOOL_DEFINITIONS
-        if payload.harness_connected
-        else [t for t in TOOL_DEFINITIONS if t["function"]["name"] in SERVER_TOOL_NAMES]
-    )
+    active_tools = _build_active_tools(payload)
 
     server_tool_logs: List[Dict[str, Any]] = []
     appended_messages: List[Dict[str, Any]] = []
@@ -335,6 +408,7 @@ async def chat_turn(
                 messages=working_messages,
                 tools=active_tools,
                 extra_headers=extra_headers,
+                model_id=payload.model,
             )
         except LLMClientError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -423,11 +497,7 @@ async def chat_stream(
     system_msg = {"role": "system", "content": _build_system_prompt(payload, knox_id)}
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
 
-    active_tools = (
-        TOOL_DEFINITIONS
-        if payload.harness_connected
-        else [t for t in TOOL_DEFINITIONS if t["function"]["name"] in SERVER_TOOL_NAMES]
-    )
+    active_tools = _build_active_tools(payload)
 
     async def event_generator() -> AsyncIterator[str]:
         server_tool_logs: List[Dict[str, Any]] = []
@@ -443,6 +513,7 @@ async def chat_stream(
                         messages=working_messages,
                         tools=active_tools,
                         extra_headers=extra_headers,
+                        model_id=payload.model,
                     ):
                         if ev.get("type") == "delta":
                             yield _sse("delta", {"content": ev.get("content", "")})
@@ -453,6 +524,7 @@ async def chat_stream(
                         messages=working_messages,
                         tools=active_tools,
                         extra_headers=extra_headers,
+                        model_id=payload.model,
                     )
                     if assistant_msg.get("content"):
                         yield _sse("delta", {"content": assistant_msg["content"]})

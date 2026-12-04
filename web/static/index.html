@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DVC/SRAM2 LLM for SPICE</title>
+  <title>SPICEmate for DVC/SRAM2</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -11,28 +11,34 @@
     <!-- Top Bar -->
     <header class="topbar">
       <div class="topbar-left">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3" y="3" width="7" height="7" rx="1.5"/>
-              <rect x="14" y="3" width="7" height="7" rx="1.5"/>
-              <rect x="3" y="14" width="7" height="7" rx="1.5"/>
-              <path d="M14 17.5h7M17.5 14v7"/>
-            </svg>
-          </span>
-          <span id="appTitle" class="brand-name">DVC/SRAM2 LLM for SPICE</span>
-        </div>
+        <button id="toggleLeftSidebarBtn" class="btn-icon" title="Workspace 메뉴 숨기기/열기" aria-label="Workspace 메뉴 숨기기/열기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2.5"/>
+            <line x1="9" y1="3" x2="9" y2="21"/>
+          </svg>
+        </button>
 
-        <div class="workspace-control" id="workspaceBox">
-          <span class="workspace-label">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+        <button type="button" id="brandHomeBtn" class="brand brand-home-btn" title="SPICEmate 첫 화면으로 이동">
+          <span class="brand-mark brand-logo-svg" aria-hidden="true">
+            <svg width="30" height="30" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <linearGradient id="smLogoGrad" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#0b5d5d"/>
+                  <stop offset="100%" stop-color="#1ca79b"/>
+                </linearGradient>
+              </defs>
+              <rect x="2" y="2" width="28" height="28" rx="8" fill="url(#smLogoGrad)"/>
+              <rect x="3" y="3" width="26" height="26" rx="7" stroke="rgba(255,255,255,0.22)" stroke-width="1"/>
+              <!-- Chip pins -->
+              <path d="M10 2V5M16 2V5M22 2V5M10 27V30M16 27V30M22 27V30" stroke="rgba(255,255,255,0.45)" stroke-width="1.4" stroke-linecap="round"/>
+              <!-- SPICE transient damped waveform -->
+              <path d="M6.5 20.5H10L12.6 10.5L16.2 21.8L19.2 14.5L21.5 17.5H25.5" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+              <!-- Accent convergence node -->
+              <circle cx="25.2" cy="17.5" r="2.2" fill="#fb923c" stroke="#ffffff" stroke-width="1"/>
             </svg>
-            Workspace
           </span>
-          <input id="workspaceInput" type="text" spellcheck="false" placeholder="/user/<계정>/work" />
-          <button id="applyWorkspaceBtn" class="btn btn-xs" title="작업 경로 고정 및 등록">적용</button>
-        </div>
+          <span id="appTitle" class="brand-name"><span class="brand-spice">SPICE</span><span class="brand-mate">mate</span></span>
+        </button>
       </div>
 
       <div class="topbar-right">
@@ -53,9 +59,17 @@
           <span id="skillBtnCount" class="btn-count-pill">0</span>
         </button>
 
-        <button id="harnessBadge" class="status-pill status-offline" title="로컬 에이전트 연결 및 설치 관리">
+        <button id="harnessBadge" class="status-pill status-offline" title="로컬 에이전트(파일/명령 실행 브릿지) 연결 상태 — 중앙 서버 LLM 대화와는 별개">
           <span class="status-indicator" aria-hidden="true"></span>
-          <span id="harnessStatusText">LLM 미연결</span>
+          <span id="harnessStatusText">로컬 에이전트 미연결</span>
+        </button>
+
+        <button id="toggleRightSidebarBtn" class="btn btn-sm" title="Workspace 파일 및 HSPICE 상태 패널 열기/숨기기" aria-expanded="false">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2.5"/>
+            <line x1="15" y1="3" x2="15" y2="21"/>
+          </svg>
+          파일 · HSPICE
         </button>
 
         <button id="themeToggleBtn" class="btn-icon" title="라이트/다크 테마 전환" aria-label="테마 전환">
@@ -65,13 +79,6 @@
           <svg id="themeIconMoon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
           </svg>
-        </button>
-
-        <button id="extractSkillBtn" class="btn btn-primary btn-sm">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3v12M5 10l7-7 7 7"/><path d="M4 21h16"/>
-          </svg>
-          현재 대화 Skill화
         </button>
       </div>
     </header>
@@ -95,7 +102,7 @@
     <!-- Main Body -->
     <div class="main-layout">
       <!-- Left Sidebar: Herdr-style Workspaces & Sessions -->
-      <aside class="sidebar">
+      <aside id="leftSidebar" class="sidebar">
         <div class="sidebar-top">
           <div class="section-head">
             <div class="section-title-group">
@@ -143,7 +150,7 @@
         <section id="tab-chat" class="tab-panel active">
           <div id="chatMessages" class="chat-messages">
             <div id="chatWelcome" class="chat-welcome">
-              <div class="welcome-eyebrow">DVC / SRAM2 · SPICE AGENT WORKBENCH</div>
+              <div class="welcome-eyebrow">SPICEMATE · DVC / SRAM2 WORKBENCH</div>
               <h1 class="welcome-title">여러분의 HSPICE 노하우를<br/>LLM에게 알려주고 맘껏 시켜주세요.</h1>
               <p class="welcome-desc">
                 첫 사용이라면, 신입사원에게 알려주듯이 알려주시고, SKILL화를 눌러주세요.
@@ -181,9 +188,17 @@
                   <div class="composer-hints">
                     <button id="clearChatBtn" class="btn-text" title="현재 세션 대화 비우기">현재 세션 비우기</button>
                     <span class="hint-sep">·</span>
+                    <button id="extractSkillBtn" class="btn btn-xs btn-skill-extract" title="현재 대화를 재사용 가능한 SKILL.md로 추출">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 3v12M5 10l7-7 7 7"/><path d="M4 21h16"/>
+                      </svg>
+                      현재 대화 Skill화
+                    </button>
+                    <span class="hint-sep">·</span>
                     <span class="hint-key"><code>/</code> 스킬 호출</span>
                   </div>
                   <div class="composer-btns">
+                    <select id="modelSelect" class="model-select hidden" title="LLM 모델 선택"></select>
                     <button id="stopBtn" class="btn btn-danger btn-sm hidden">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
                       중단
@@ -221,17 +236,92 @@
             <div id="hubTagBar" class="tag-filter-bar hidden"></div>
 
             <div id="dropZone" class="drop-zone">
-              <input id="mdFileInput" type="file" accept=".md,text/markdown" class="hidden" />
+              <input id="mdFileInput" type="file" accept=".md,.zip,text/markdown,application/zip" class="hidden" />
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
               </svg>
-              <span>기존 <strong>.md</strong> 스킬 파일을 끌어다 놓거나 <button id="browseMdBtn" class="link-btn">파일 선택</button>으로 업로드하세요 (Frontmatter 누락 시 LLM 자동 보완)</span>
+              <span>기존 <strong>.md</strong> 또는 <strong>.zip</strong> 스킬 패키지(예제 코드·스크립트 포함, 최대 2MB)를 끌어다 놓거나 <button id="browseMdBtn" class="link-btn">파일 선택</button>으로 업로드하세요</span>
             </div>
 
             <div id="hubCards" class="hub-grid"></div>
           </div>
         </section>
       </main>
+
+      <!-- Right Sidebar: Workspace File Explorer & HSPICE Job State (hidden by default) -->
+      <aside id="rightSidebar" class="right-sidebar is-collapsed" aria-label="Workspace 파일 및 HSPICE 상태">
+        <div class="right-sidebar-header">
+          <div class="right-tabs" role="tablist">
+            <button type="button" class="right-tab-btn active" data-right-tab="files" role="tab" aria-selected="true">
+              파일
+              <span id="fileExplorerCount" class="count-pill">0</span>
+            </button>
+            <button type="button" class="right-tab-btn" data-right-tab="hspice" role="tab" aria-selected="false">
+              HSPICE
+              <span id="hspiceJobCount" class="count-pill">0</span>
+            </button>
+          </div>
+          <div class="right-head-actions">
+            <button id="refreshRightPanelBtn" class="btn-icon" title="새로고침" aria-label="새로고침">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
+              </svg>
+            </button>
+            <button id="closeRightSidebarBtn" class="btn-icon" title="오른쪽 메뉴 숨기기" aria-label="오른쪽 메뉴 숨기기">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18 6 6 18M6 6l12 12"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Right Tab 1: Workspace Files -->
+        <div id="rightTab-files" class="right-tab-panel active">
+          <div class="right-sidebar-top">
+            <div class="file-nav-bar">
+              <button id="fileNavUpBtn" class="btn btn-xs" title="상위 폴더로 이동" disabled>↑ 상위</button>
+              <span id="fileExplorerPath" class="file-path-crumb" title="">.</span>
+            </div>
+
+            <div id="fileFilterChips" class="file-filter-chips" role="group" aria-label="확장자 필터">
+              <button type="button" class="filter-chip active" data-filter="all">전체</button>
+              <button type="button" class="filter-chip" data-filter=".sp">.sp</button>
+              <button type="button" class="filter-chip" data-filter=".lis">.lis</button>
+              <button type="button" class="filter-chip" data-filter=".mt?">.mt?</button>
+              <button type="button" class="filter-chip" data-filter=".csv">.csv</button>
+              <button type="button" class="filter-chip" data-filter=".tr?">.tr?</button>
+            </div>
+
+            <input id="fileCustomFilter" type="search" class="file-custom-filter" spellcheck="false" placeholder="사용자 필터 (예: .log, .sw?, vdd)" />
+          </div>
+
+          <ul id="workspaceFileList" class="file-explorer-list">
+            <li class="empty-hint">로컬 에이전트를 연결하면 선택한 Workspace의 파일 목록이 표시됩니다.</li>
+          </ul>
+        </div>
+
+        <!-- Right Tab 2: HSPICE Job State (read-only get_managed_hspice_job polling) -->
+        <div id="rightTab-hspice" class="right-tab-panel">
+          <div class="right-sidebar-top">
+            <div id="hspiceMcpStatus" class="hspice-mcp-status">MCP 미연결</div>
+            <div class="hspice-controls-row">
+              <label class="hspice-autopoll-label">
+                <input id="hspiceAutoPollCheck" type="checkbox" checked />
+                <span>10초 자동 갱신</span>
+              </label>
+              <span class="field-hint">read-only 조회</span>
+            </div>
+            <form id="addHspiceJobForm" class="hspice-add-form">
+              <input id="addHspiceJobInput" type="text" class="file-custom-filter" spellcheck="false" placeholder="Job ID 추가 추적..." />
+              <button type="submit" class="btn btn-xs">추가</button>
+            </form>
+          </div>
+
+          <ul id="hspiceJobsList" class="file-explorer-list">
+            <li class="empty-hint">로컬 에이전트와 HSPICE MCP가 연결되면 Job 상태가 표시됩니다.</li>
+          </ul>
+        </div>
+      </aside>
     </div>
   </div>
 
@@ -389,6 +479,23 @@
           SKILL.md 본문
           <textarea id="skContent" rows="12" class="mono"></textarea>
         </label>
+        <div class="editor-files-box">
+          <div class="editor-files-head">
+            <span class="editor-files-title">
+              부속 파일 (예제 코드 / 스크립트)
+              <span id="skFilesCount" class="count-pill">0</span>
+            </span>
+            <div class="editor-files-actions">
+              <input id="skExtraFileInput" type="file" multiple class="hidden" />
+              <input id="skZipLoadInput" type="file" accept=".zip,application/zip" class="hidden" />
+              <button type="button" id="skLoadZipBtn" class="btn btn-xs">.zip 불러오기</button>
+              <button type="button" id="skAddFilesBtn" class="btn btn-xs">+ 파일 추가</button>
+            </div>
+          </div>
+          <div id="skFilesList" class="editor-files-list">
+            <span class="field-hint">선택 사항 · <code>.zip</code>을 올리거나 예제 코드(<code>.py</code>, <code>.sp</code>, <code>.sh</code> 등)를 추가할 수 있습니다. (ZIP 최대 2MB / 해제 총 5MB / 최대 50개)</span>
+          </div>
+        </div>
         <div class="share-options">
           <label class="checkbox-label">
             <input id="skSaveLocal" type="checkbox" checked />
@@ -479,9 +586,11 @@
         </button>
       </div>
       <div class="modal-body">
+        <div id="previewFilesBar" class="preview-files-bar hidden"></div>
         <pre id="previewContent" class="preview-pre"></pre>
       </div>
       <div class="modal-footer">
+        <button id="previewOpenGeditBtn" class="btn hidden">gedit으로 열기</button>
         <button id="previewDownloadMdBtn" class="btn btn-ghost">.md 파일 다운로드</button>
         <button id="previewUseInChatBtn" class="btn btn-primary hidden">채팅에 적용</button>
         <button id="previewInstallLocalBtn" class="btn btn-primary">내 PC에 받기</button>

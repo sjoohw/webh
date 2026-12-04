@@ -33,7 +33,10 @@ class LLMClient:
         headers: Dict[str, str] = {"Content-Type": "application/json"}
         if self.settings.llm_api_key:
             headers["Authorization"] = f"Bearer {self.settings.llm_api_key}"
-        headers.update(self.settings.llm_custom_headers)
+        # Headers containing the {knox_id} placeholder are injected per-request via extra_headers
+        headers.update(
+            {k: v for k, v in self.settings.llm_custom_headers.items() if "{knox_id}" not in v}
+        )
         if extra_headers:
             headers.update(extra_headers)
         return headers
@@ -45,9 +48,10 @@ class LLMClient:
         tools: Optional[List[Dict[str, Any]]] = None,
         temperature: float = 0.2,
         stream: bool = False,
+        model: Optional[str] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
-            "model": self.settings.llm_model,
+            "model": model or self.settings.llm_model,
             "messages": messages,
             "temperature": temperature,
         }
@@ -65,10 +69,12 @@ class LLMClient:
         tools: Optional[List[Dict[str, Any]]] = None,
         temperature: float = 0.2,
         extra_headers: Optional[Dict[str, str]] = None,
+        model_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        url = f"{self.settings.llm_base_url}/chat/completions"
+        base_url, model = self.settings.model_endpoint(model_id or "")
+        url = f"{base_url}/chat/completions"
         payload = self._build_payload(
-            messages=messages, tools=tools, temperature=temperature, stream=False
+            messages=messages, tools=tools, temperature=temperature, stream=False, model=model
         )
 
         async with httpx.AsyncClient(
@@ -102,11 +108,13 @@ class LLMClient:
         tools: Optional[List[Dict[str, Any]]] = None,
         temperature: float = 0.2,
         extra_headers: Optional[Dict[str, str]] = None,
+        model_id: Optional[str] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Stream OpenAI-compatible SSE chunks and yield delta events followed by final assembled message."""
-        url = f"{self.settings.llm_base_url}/chat/completions"
+        base_url, model = self.settings.model_endpoint(model_id or "")
+        url = f"{base_url}/chat/completions"
         payload = self._build_payload(
-            messages=messages, tools=tools, temperature=temperature, stream=True
+            messages=messages, tools=tools, temperature=temperature, stream=True, model=model
         )
 
         async with httpx.AsyncClient(

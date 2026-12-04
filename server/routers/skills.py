@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import io
+import posixpath
 import re
+import urllib.parse
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from server.config import Settings
 from server.db import SkillDB, slugify
 from server.llm import LLMClient, LLMClientError
 
@@ -99,6 +107,66 @@ def build_skill_md(
     )
 
 
+_IGNORED_SEGMENTS = {"__MACOSX", ".git", "__pycache__"}
+_IGNORED_BASENAMES = {".DS_Store", "Thumbs.db"}
+
+
+def _is_ignored_zip_entry(raw_name: str) -> bool:
+    norm = raw_name.replace("\\", "/").strip("/")
+    if not norm:
+        return True
+    parts = norm.split("/")
+    if any(p in _IGNORED_SEGMENTS for p in parts):
+        return True
+    base = parts[-1]
+    if base in _IGNORED_BASENAMES or base.endswith(".pyc"):
+        return True
+    return False
+
+
+def _normalize_rel_path(raw_path: str) -> str:
+    """Validate and normalize a companion file relative path (POSIX style)."""
+    if not raw_path or "\x00" in raw_path:
+        raise HTTPException(status_code=400, detail="유효하지 않은 파일 경로입니다.")
+    s = raw_path.replace("\\", "/").strip()
+    if s.startswith("/") or re.match(r"^[a-zA-Z]:", s):
+        raise HTTPException(status_code=400, detail=f"절대 경로는 허용되지 않습니다: {raw_path}")
+    while s.startswith("./"):
+        s = s[2:]
+    parts = [p for p in s.split("/") if p != ""]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise HTTPException(status_code=400, detail=f"상위 디렉토리 참조(..)가 포함된 경로는 허용되지 않습니다: {raw_path}")
+    cleaned = posixpath.normpath("/".join(parts))
+    if cleaned in (".", "..") or cleaned.startswith("../") or cleaned.startswith("/"):
+        raise HTTPException(status_code=400, detail=f"허용되지 않는 파일 경로입니다: {raw_path}")
+    if len(cleaned) > 240:
+        raise HTTPException(status_code=400, detail=f"파일 경로가 너무 깁니다: {cleaned[:60]}...")
+    return cleaned
+
+
+def _decode_and_mask_file(raw_bytes: bytes) -> Tuple[bytes, bool]:
+    """Return (possibly masked bytes, is_text). UTF-8 text files are auto-masked."""
+    if b"\x00" not in raw_bytes:
+        try:
+            text = raw_bytes.decode("utf-8")
+            masked = mask_sensitive_paths(text)
+            return masked.encode("utf-8"), True
+        except UnicodeDecodeError:
+            pass
+    return raw_bytes, False
+
+
+def _format_mb(n_bytes: int) -> str:
+    mb = n_bytes / (1024 * 1024)
+    return f"{mb:.1f}MB" if mb >= 1 else f"{max(1, n_bytes // 1024)}KB"
+
+
+class SkillFileInput(BaseModel):
+    path: str = Field(..., min_length=1, max_length=240)
+    content_b64: Optional[str] = None
+    content_text: Optional[str] = None
+
+
 class SkillCreateRequest(BaseModel):
     slug: Optional[str] = None
     title: str = Field(..., min_length=1, max_length=200)
@@ -106,6 +174,7 @@ class SkillCreateRequest(BaseModel):
     content_md: str = Field(..., min_length=1)
     tags: List[str] = Field(default_factory=list)
     author: Optional[str] = None
+    files: List[SkillFileInput] = Field(default_factory=list)
 
 
 class LikeRequest(BaseModel):
@@ -128,6 +197,70 @@ def _get_db(request: Request) -> SkillDB:
 
 def _get_llm(request: Request) -> LLMClient:
     return request.app.state.llm
+
+
+def _get_settings(request: Request) -> Settings:
+    return request.app.state.settings
+
+
+def _prepare_validated_files(
+    file_inputs: List[SkillFileInput], settings: Settings
+) -> List[Dict[str, Any]]:
+    """Validate, decode, and mask companion skill files before DB persistence."""
+    if not file_inputs:
+        return []
+    if len(file_inputs) > settings.skill_zip_max_files:
+        raise HTTPException(
+            status_code=400,
+            detail=f"스킬 부속 파일은 최대 {settings.skill_zip_max_files}개까지 등록할 수 있습니다.",
+        )
+
+    prepared: List[Dict[str, Any]] = []
+    seen_lower: set = set()
+    total_bytes = 0
+
+    for item in file_inputs:
+        rel_path = _normalize_rel_path(item.path)
+        if rel_path.lower() == "skill.md":
+            raise HTTPException(
+                status_code=400,
+                detail="SKILL.md는 메인 본문으로 저장되므로 부속 파일 목록에 중복 포함할 수 없습니다.",
+            )
+        if rel_path.lower() in seen_lower:
+            raise HTTPException(status_code=400, detail=f"중복된 부속 파일 경로입니다: {rel_path}")
+        seen_lower.add(rel_path.lower())
+
+        if item.content_b64 is not None:
+            try:
+                raw = base64.b64decode(item.content_b64, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"부속 파일({rel_path})의 base64 인코딩이 올바르지 않습니다."
+                ) from exc
+        elif item.content_text is not None:
+            raw = item.content_text.encode("utf-8")
+        else:
+            raise HTTPException(
+                status_code=400, detail=f"부속 파일({rel_path})의 내용이 비어 있습니다."
+            )
+
+        if len(raw) > settings.skill_zip_max_file_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"부속 파일 '{rel_path}' 크기가 단일 파일 제한({_format_mb(settings.skill_zip_max_file_bytes)})을 초과했습니다.",
+            )
+
+        masked_bytes, is_text = _decode_and_mask_file(raw)
+        total_bytes += len(masked_bytes)
+        if total_bytes > settings.skill_zip_max_uncompressed_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"부속 파일 전체 크기가 제한({_format_mb(settings.skill_zip_max_uncompressed_bytes)})을 초과했습니다.",
+            )
+
+        prepared.append({"path": rel_path, "content": masked_bytes, "is_text": is_text})
+
+    return prepared
 
 
 def _resolve_user(
@@ -209,6 +342,7 @@ def create_skill(
 ) -> Dict[str, Any]:
     author = _resolve_user(x_agent_user, payload.author, x_knox_id)
     db = _get_db(request)
+    settings = _get_settings(request)
 
     meta, body = parse_frontmatter(payload.content_md)
     slug = slugify(payload.slug or meta.get("name") or payload.title)
@@ -223,6 +357,7 @@ def create_skill(
         body=masked_body,
         version=meta.get("version") or "1.0",
     )
+    validated_files = _prepare_validated_files(payload.files, settings)
 
     created = db.create_skill(
         slug=slug,
@@ -231,6 +366,7 @@ def create_skill(
         content_md=full_md,
         tags=tags,
         author=author,
+        files=validated_files,
     )
     return created
 
@@ -239,13 +375,69 @@ def create_skill(
 def get_skill(
     request: Request,
     skill_id: int,
+    include_files: bool = Query(default=False),
     x_agent_user: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     db = _get_db(request)
-    item = db.get_skill(skill_id, user_id=x_agent_user)
+    item = db.get_skill(skill_id, user_id=x_agent_user, include_file_contents=include_files)
     if not item:
         raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
     return item
+
+
+@router.get("/{skill_id}/files/{rel_path:path}")
+def get_skill_file(
+    request: Request,
+    skill_id: int,
+    rel_path: str,
+) -> Dict[str, Any]:
+    """Return a single companion file belonging to a skill for preview."""
+    norm = _normalize_rel_path(rel_path)
+    db = _get_db(request)
+    f = db.get_skill_file(skill_id, norm)
+    if not f:
+        raise HTTPException(status_code=404, detail="부속 파일을 찾을 수 없습니다.")
+    result: Dict[str, Any] = {
+        "path": f["path"],
+        "size": f["size"],
+        "is_text": f["is_text"],
+    }
+    if f["is_text"]:
+        result["content_text"] = f["content"].decode("utf-8", errors="replace")
+    else:
+        result["content_b64"] = base64.b64encode(f["content"]).decode("ascii")
+    return result
+
+
+@router.get("/{skill_id}/download")
+def download_skill_package(
+    request: Request,
+    skill_id: int,
+) -> Response:
+    """Download a skill as a .zip package (containing SKILL.md + companion files)."""
+    db = _get_db(request)
+    item = db.get_skill(skill_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
+    raw_files = db.get_skill_files_raw(skill_id)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("SKILL.md", item["content_md"].encode("utf-8"))
+        for f in raw_files:
+            zf.writestr(f["path"], f["content"])
+    zip_bytes = buf.getvalue()
+
+    slug = item["slug"] or f"skill-{skill_id}"
+    ascii_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", slug).strip("._-") or f"skill-{skill_id}"
+    utf8_name = urllib.parse.quote(f"{slug}.zip")
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{ascii_name}.zip"; filename*=UTF-8\'\'{utf8_name}'
+        },
+    )
 
 
 @router.post("/{skill_id}/like")
@@ -393,4 +585,146 @@ async def parse_uploaded_markdown(
         "description": description,
         "tags": tags,
         "content_md": cleaned_md,
+        "files": [],
     }
+
+
+@router.post("/parse-zip")
+async def parse_uploaded_zip(
+    request: Request,
+    x_filename: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Parse an uploaded .zip skill package (SKILL.md + example code/scripts) without python-multipart."""
+    settings = _get_settings(request)
+
+    cl_header = request.headers.get("content-length")
+    if cl_header:
+        try:
+            if int(cl_header) > settings.skill_zip_max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"ZIP 파일 크기가 최대 제한({_format_mb(settings.skill_zip_max_bytes)})을 초과했습니다.",
+                )
+        except ValueError:
+            pass
+
+    raw_zip = await request.body()
+    if not raw_zip:
+        raise HTTPException(status_code=400, detail="업로드된 ZIP 파일이 비어 있습니다.")
+    if len(raw_zip) > settings.skill_zip_max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"ZIP 파일 크기가 최대 제한({_format_mb(settings.skill_zip_max_bytes)})을 초과했습니다.",
+        )
+
+    filename = urllib.parse.unquote(x_filename or "skill.zip")
+    zip_stem = Path(filename).stem
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_zip), "r")
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(status_code=400, detail="유효한 ZIP 압축 파일이 아닙니다.") from exc
+
+    with zf:
+        raw_entries: List[Tuple[str, zipfile.ZipInfo]] = []
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            # Reject symlinks inside ZIP (Unix mode 0120000)
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode == 0o120000:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"보안상 심볼릭 링크({info.filename})가 포함된 ZIP은 업로드할 수 없습니다.",
+                )
+            if _is_ignored_zip_entry(info.filename):
+                continue
+            norm = _normalize_rel_path(info.filename)
+            raw_entries.append((norm, info))
+
+        if not raw_entries:
+            raise HTTPException(status_code=400, detail="ZIP 안에 유효한 파일이 없습니다.")
+
+        # Strip single common top-level wrapper folder (e.g. my-skill/SKILL.md -> SKILL.md)
+        root_hint = ""
+        first_parts = [p.split("/", 1) for p, _ in raw_entries]
+        if all(len(parts) == 2 for parts in first_parts):
+            common_root = first_parts[0][0]
+            if all(parts[0] == common_root for parts in first_parts):
+                root_hint = common_root
+                raw_entries = [(parts[1], info) for parts, (_, info) in zip(first_parts, raw_entries)]
+
+        # Enforce file count limit (main SKILL.md + up to skill_zip_max_files companions)
+        if len(raw_entries) > settings.skill_zip_max_files + 1:
+            raise HTTPException(
+                status_code=400,
+                detail=f"ZIP 내 파일 수가 최대 제한({settings.skill_zip_max_files}개 + SKILL.md)을 초과했습니다.",
+            )
+
+        # Read entries with strict decompressed size checks (ZIP bomb defense)
+        extracted: Dict[str, bytes] = {}
+        seen_lower: set = set()
+        total_uncompressed = 0
+
+        for rel_path, info in raw_entries:
+            if rel_path.lower() in seen_lower:
+                raise HTTPException(status_code=400, detail=f"ZIP 내 중복 경로가 있습니다: {rel_path}")
+            seen_lower.add(rel_path.lower())
+
+            with zf.open(info, "r") as fp:
+                chunk = fp.read(settings.skill_zip_max_file_bytes + 1)
+            if len(chunk) > settings.skill_zip_max_file_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"ZIP 내 파일 '{rel_path}' 크기가 단일 파일 제한({_format_mb(settings.skill_zip_max_file_bytes)})을 초과했습니다.",
+                )
+            total_uncompressed += len(chunk)
+            if total_uncompressed > settings.skill_zip_max_uncompressed_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"ZIP 압축 해제 총 용량이 제한({_format_mb(settings.skill_zip_max_uncompressed_bytes)})을 초과했습니다.",
+                )
+            extracted[rel_path] = chunk
+
+    # Locate main SKILL.md at root (case-insensitive), or single root .md fallback
+    main_key = next((p for p in extracted if p.lower() == "skill.md"), None)
+    if main_key is None:
+        root_mds = [p for p in extracted if "/" not in p and p.lower().endswith(".md")]
+        if len(root_mds) == 1:
+            main_key = root_mds[0]
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="ZIP 패키지 루트에 SKILL.md(또는 단일 .md 파일)가 필요합니다.",
+            )
+
+    try:
+        main_md_raw = extracted.pop(main_key).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=400, detail=f"{main_key} 파일은 UTF-8 텍스트여야 합니다.") from exc
+
+    # Reuse parse_uploaded_markdown logic for frontmatter/LLM fill/masking
+    parsed_md = await parse_uploaded_markdown(
+        request,
+        ParseMdRequest(filename=f"{root_hint or zip_stem}.md", content_md=main_md_raw),
+        x_knox_id=x_knox_id,
+    )
+
+    companion_files: List[Dict[str, Any]] = []
+    total_companion_bytes = 0
+    for rel_path in sorted(extracted.keys()):
+        masked_bytes, is_text = _decode_and_mask_file(extracted[rel_path])
+        total_companion_bytes += len(masked_bytes)
+        companion_files.append(
+            {
+                "path": rel_path,
+                "size": len(masked_bytes),
+                "is_text": is_text,
+                "content_b64": base64.b64encode(masked_bytes).decode("ascii"),
+            }
+        )
+
+    parsed_md["files"] = companion_files
+    parsed_md["total_bytes"] = len(parsed_md["content_md"].encode("utf-8")) + total_companion_bytes
+    return parsed_md

@@ -22,12 +22,14 @@
               </defs>
               <rect x="2" y="2" width="28" height="28" rx="8" fill="url(#smLogoGrad)"/>
               <rect x="3" y="3" width="26" height="26" rx="7" stroke="rgba(255,255,255,0.22)" stroke-width="1"/>
-              <!-- Chip pins -->
-              <path d="M10 2V5M16 2V5M22 2V5M10 27V30M16 27V30M22 27V30" stroke="rgba(255,255,255,0.45)" stroke-width="1.4" stroke-linecap="round"/>
-              <!-- SPICE transient damped waveform -->
-              <path d="M6.5 20.5H10L12.6 10.5L16.2 21.8L19.2 14.5L21.5 17.5H25.5" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
-              <!-- Accent convergence node -->
-              <circle cx="25.2" cy="17.5" r="2.2" fill="#fb923c" stroke="#ffffff" stroke-width="1"/>
+              <!-- Id-Vg axes -->
+              <path d="M8 8V24H25" stroke="rgba(255,255,255,0.45)" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+              <!-- Linear-scale Id-Vg secondary curve -->
+              <path d="M9.2 23.2H14.2C16.5 23.2 18.2 21.2 24.4 12.6" stroke="rgba(255,255,255,0.45)" stroke-width="1.35" stroke-linecap="round"/>
+              <!-- Log-scale Id-Vg main transfer curve (subthreshold slope + Vth rollover) -->
+              <path d="M9.2 22.6C11.2 22.5 12.3 21.6 13.6 18.6L16.2 12.8C17.3 10.4 19.2 9.5 24.6 9.1" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+              <!-- Vth knee highlight node -->
+              <circle cx="17.8" cy="10.8" r="2.0" fill="#fb923c" stroke="#ffffff" stroke-width="0.9"/>
             </svg>
           </span>
           <span id="appTitle" class="brand-name"><span class="brand-spice">SPICE</span><span class="brand-mate">mate</span></span>

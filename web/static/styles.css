@@ -1007,6 +1007,13 @@ html, body {
   height: 22px;
   flex-shrink: 0;
 }
+.file-more-row {
+  padding: 6px 4px;
+  text-align: center;
+}
+.file-more-btn {
+  width: 100%;
+}
 .btn-skill-extract {
   background: var(--accent-soft);
   border-color: var(--accent-border);

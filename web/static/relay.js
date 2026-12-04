@@ -14,6 +14,7 @@ class HarnessRelay {
     this.hostname = "";
     this.version = "";
     this.workspacePath = "";
+    this.requestedWorkspacePath = "";
     this.workspaceWarning = "";
     this.userConfig = { knox_id: "", default_workspace: "", path: "" };
     this.localSkills = [];
@@ -302,6 +303,7 @@ class HarnessRelay {
           this.hostname = ready.hostname || "";
           this.version = ready.version || "";
           this.workspacePath = ready.workspace_path || workspacePath;
+          this.requestedWorkspacePath = workspacePath || this.workspacePath;
           this.workspaceWarning = ready.workspace_warning || "";
           this.userConfig = ready.user_config || { knox_id: "", default_workspace: "", path: "" };
           this.localSkills = ready.local_skills || [];
@@ -387,6 +389,7 @@ class HarnessRelay {
 
   async setWorkspace(path) {
     const res = await this.call("session.set_workspace", { workspace_path: path });
+    this.requestedWorkspacePath = path;
     this.workspacePath = res.workspace_path || path;
     this.workspaceWarning = "";
     this._notify();

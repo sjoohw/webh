@@ -34,6 +34,8 @@
     fileExplorerEntries: [],
     fileExplorerLoading: false,
     fileExplorerError: "",
+    fileExplorerReqSeq: 0,
+    fileExplorerRenderLimit: 200,
     fileFilterPresets: [],
     fileCustomFilter: "",
     hspiceJobs: [],
@@ -41,6 +43,7 @@
     hspiceLoading: false,
     hspiceAutoPollTimer: null,
     mcpConfiguredPort: null,
+    wasHarnessConnected: false,
     sending: false,
     abortController: null,
     slashIndex: 0,
@@ -546,6 +549,18 @@
     return state.workspaces.find((w) => w.id === state.activeWorkspaceId) || null;
   }
 
+  function normalizePathStr(p) {
+    return String(p || "").trim().replace(/\/+$/, "");
+  }
+
+  function isRelayWorkspaceSynced(targetPath) {
+    const target = normalizePathStr(targetPath);
+    if (!target) return true;
+    return (
+      target === normalizePathStr(relay.workspacePath) ||
+      target === normalizePathStr(relay.requestedWorkspacePath)
+    );
+  }
   function getActiveWorkspacePath() {
     return getActiveWorkspace()?.path || relay.workspacePath || state.userConfig.default_workspace || "";
   }
@@ -795,7 +810,7 @@
     renderSessionChatTranscript(sess);
     switchTab("chat");
 
-    if (syncHarness && relay.connected && ws.path && ws.path !== relay.workspacePath) {
+    if (syncHarness && relay.connected && ws.path && !isRelayWorkspaceSynced(ws.path)) {
       try {
         await relay.setWorkspace(ws.path);
         showToast(`Workspace 전환: ${ws.name}`);
@@ -805,8 +820,9 @@
     }
     if (wsChanged) {
       state.fileExplorerSubPath = "";
+      state.fileExplorerRenderLimit = 200;
     }
-    if (state.rightSidebarOpen) {
+    if (state.rightSidebarOpen && state.rightTab === "files") {
       loadWorkspaceFiles(state.fileExplorerSubPath);
     }
   }
@@ -1291,7 +1307,14 @@
     }
 
     ul.innerHTML = "";
-    dirs.forEach((d) => {
+    const frag = document.createDocumentFragment();
+    const totalVisible = dirs.length + files.length;
+    const limit = state.fileExplorerRenderLimit || 200;
+    let rendered = 0;
+
+    for (const d of dirs) {
+      if (rendered >= limit) break;
+      rendered++;
       const li = document.createElement("li");
       li.className = "file-row file-row-dir";
       li.innerHTML = `
@@ -1300,12 +1323,15 @@
       `;
       li.onclick = () => {
         const nextSub = sub ? `${sub}/${d.name}` : d.name;
+        state.fileExplorerRenderLimit = 200;
         loadWorkspaceFiles(nextSub);
       };
-      ul.appendChild(li);
-    });
+      frag.appendChild(li);
+    }
 
-    files.forEach((f) => {
+    for (const f of files) {
+      if (rendered >= limit) break;
+      rendered++;
       const relPath = sub ? `${sub}/${f.name}` : f.name;
       const li = document.createElement("li");
       li.className = "file-row";
@@ -1332,8 +1358,21 @@
         switchTab("chat");
         inp.focus();
       };
-      ul.appendChild(li);
-    });
+      frag.appendChild(li);
+    }
+
+    if (totalVisible > rendered) {
+      const remain = totalVisible - rendered;
+      const moreLi = document.createElement("li");
+      moreLi.className = "file-more-row";
+      moreLi.innerHTML = `<button type="button" class="btn btn-xs file-more-btn">더 보기 (+${remain}개 남음 · 필터로 바로 검색 가능)</button>`;
+      moreLi.querySelector(".file-more-btn").onclick = () => {
+        state.fileExplorerRenderLimit = limit + 200;
+        renderWorkspaceFileList();
+      };
+      frag.appendChild(moreLi);
+    }
+    ul.appendChild(frag);
   }
 
   async function loadWorkspaceFiles(subPath = "") {
@@ -1344,29 +1383,43 @@
       renderWorkspaceFileList();
       return;
     }
+
+    const reqId = ++state.fileExplorerReqSeq;
+    const hadItems = state.fileExplorerEntries.length > 0;
+    state.fileExplorerLoading = true;
+    state.fileExplorerError = "";
+    if (!hadItems) {
+      renderWorkspaceFileList();
+    }
+
     const targetWsPath = getActiveWorkspace()?.path;
-    if (targetWsPath && targetWsPath !== relay.workspacePath) {
+    if (targetWsPath && !isRelayWorkspaceSynced(targetWsPath)) {
       try {
         await relay.setWorkspace(targetWsPath);
       } catch (e) {
+        if (reqId !== state.fileExplorerReqSeq) return;
+        state.fileExplorerLoading = false;
         state.fileExplorerEntries = [];
         state.fileExplorerError = `Workspace 전환 실패: ${e.message}`;
         renderWorkspaceFileList();
         return;
       }
     }
-    state.fileExplorerLoading = true;
-    state.fileExplorerError = "";
-    renderWorkspaceFileList();
+    if (reqId !== state.fileExplorerReqSeq) return;
+
     try {
       const res = await relay.listDir(state.fileExplorerSubPath || ".");
+      if (reqId !== state.fileExplorerReqSeq) return;
       state.fileExplorerEntries = Array.isArray(res?.items) ? res.items : [];
     } catch (e) {
+      if (reqId !== state.fileExplorerReqSeq) return;
       state.fileExplorerEntries = [];
       state.fileExplorerError = e.message || "파일 목록 조회 실패";
     } finally {
-      state.fileExplorerLoading = false;
-      renderWorkspaceFileList();
+      if (reqId === state.fileExplorerReqSeq) {
+        state.fileExplorerLoading = false;
+        renderWorkspaceFileList();
+      }
     }
   }
 
@@ -1474,6 +1527,8 @@
     const badge = $("harnessBadge");
     const txt = $("harnessStatusText");
     badge.classList.remove("status-offline", "status-online", "status-connecting");
+    const justConnected = !state.wasHarnessConnected && Boolean(info.connected);
+    state.wasHarnessConnected = Boolean(info.connected);
 
     if (info.connected) {
       badge.classList.add("status-online");
@@ -1494,17 +1549,23 @@
       $("settingsConnectStatus").textContent = `연결됨 (${info.userId || "local"})`;
       stopAutoPolling();
       closeModal("installModal");
-      syncPersonalConfigWithHarness(info.userConfig);
-      syncLocalMCPServers();
-      loadHubSkills();
-      loadTop5();
-      if (state.rightSidebarOpen) {
-        if (state.rightTab === "hspice") {
-          pollHspiceJobs(true);
-          syncHspiceAutoPoll();
-        } else {
-          loadWorkspaceFiles(state.fileExplorerSubPath);
+
+      // Only trigger initial syncs on fresh connect transition (avoid reload loops on setWorkspace / MCP / skill updates)
+      if (justConnected) {
+        syncPersonalConfigWithHarness(info.userConfig);
+        syncLocalMCPServers();
+        loadHubSkills();
+        loadTop5();
+        if (state.rightSidebarOpen) {
+          if (state.rightTab === "hspice") {
+            pollHspiceJobs(true);
+            syncHspiceAutoPoll();
+          } else {
+            loadWorkspaceFiles(state.fileExplorerSubPath);
+          }
         }
+      } else if (state.rightSidebarOpen && state.rightTab === "hspice") {
+        renderHspiceStatusBanner();
       }
     } else if (info.connecting) {
       badge.classList.add("status-connecting");
@@ -1951,7 +2012,7 @@
 
     // Auto-sync active workspace path before sending
     const inputWorkspace = getActiveWorkspacePath();
-    if (relay.connected && inputWorkspace && inputWorkspace !== relay.workspacePath) {
+    if (relay.connected && inputWorkspace && !isRelayWorkspaceSynced(inputWorkspace)) {
       try {
         await relay.setWorkspace(inputWorkspace);
       } catch (e) {
@@ -2632,12 +2693,14 @@
         if (idx >= 0) state.fileFilterPresets.splice(idx, 1);
         else state.fileFilterPresets.push(f);
       }
+      state.fileExplorerRenderLimit = 200;
       renderFileFilterChips();
       renderWorkspaceFileList();
     };
   });
   $("fileCustomFilter").addEventListener("input", (e) => {
     state.fileCustomFilter = e.target.value;
+    state.fileExplorerRenderLimit = 200;
     renderWorkspaceFileList();
   });
 

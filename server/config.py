@@ -124,6 +124,14 @@ class Settings:
             os.getenv("DB_PATH", str(Path(__file__).resolve().parent.parent / "data" / "skill_hub.db"))
         )
     )
+    default_skills_dir: Path = field(
+        default_factory=lambda: Path(
+            os.getenv(
+                "DEFAULT_SKILLS_DIR",
+                str(Path(__file__).resolve().parent.parent / "default_skills"),
+            )
+        )
+    )
     server_public_url: str = field(
         default_factory=lambda: os.getenv("SERVER_PUBLIC_URL", "").rstrip("/")
     )

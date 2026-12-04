@@ -24,6 +24,7 @@
 - **우측 메뉴바 — `파일` 탐색기 & `HSPICE` 상태 모니터 (기본 숨김)**:
   - **`파일` 탭**: 선택한 Workspace의 파일·하위 폴더 탐색, 확장자 필터(`.sp`, `.lis`, `.mt?`, `.csv`, `.tr?` + 사용자 직접 필터), 파일 내용 미리보기, **`gedit` 바로 열기**, 채팅창 경로 삽입 지원.
   - **`HSPICE` 탭**: 연결된 `hspice-mcp`의 read-only 툴(`get_managed_hspice_job`)만 안전하게 폴링(자동 재제출 없음)해 MCP/LSF Job 상태를 표시하며, `폴더 보기` 버튼으로 `run_directory`를 즉시 `파일` 탭에서 열어볼 수 있습니다.
+- **서버 기본 제공 스킬 (`DEFAULT_SKILLS_DIR`)**: 서버의 `default_skills/` 폴더에 `.md` 또는 `<스킬폴더>/SKILL.md`를 넣어두면 재시작 없이 모든 사용자에게 기본 활성화(Default ON)되며, 각 사용자는 `Skill` 팝업에서 개별 ON/OFF 토글이 가능합니다.
 - **ZIP 패키지 멀티파일 스킬 & Skill Hub**:
   - 단일 `.md`뿐 아니라 예제 코드·스크립트가 포함된 **`.zip` 스킬 패키지** 업로드/다운로드/미리보기 지원 (기본 제한: ZIP 2MB, 해제 총 5MB, 단일 파일 1MB, 최대 50개).
   - 업로드/등록 시 `SKILL.md`와 모든 UTF-8 텍스트 부속 파일의 개인 경로·내부 IP·시크릿을 자동 마스킹.
@@ -60,6 +61,7 @@ cp .env.example .env
 | 변수명 | 기본값 / 형식 | 설명 |
 |---|---|---|
 | `APP_TITLE` | `SPICEmate for DVC/SRAM2` | 웹 페이지 `<title>` |
+| `DEFAULT_SKILLS_DIR` | `./default_skills` | 서버 일괄 제공 기본 스킬 폴더 (재시작 없이 반영, 기본 ON) |
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 단일 모델 폴백 | `LLM_MODELS` 미설정 시 사용 |
 | `LLM_MODELS` | `'[{"id":...,"name":...,"base_url":...,"model":...}]'` | 다중 모델 레지스트리 (설정 시 웹 UI 모델 선택기 표시) |
 | `LLM_DEFAULT_MODEL` | 첫 번째 모델 `id` | 기본 선택 모델 `id` |
@@ -112,7 +114,7 @@ curl -s http://<중앙서버>:8080/install.sh | bash
 ## 검증 및 테스트
 
 ```bash
-# 중앙 서버 통합 테스트 (8개 통과)
+# 중앙 서버 통합 테스트 (9개 통과)
 python3.11 -m unittest discover -s tests -v
 
 # Go 로컬 에이전트 단위 테스트

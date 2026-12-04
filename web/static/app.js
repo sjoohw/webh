@@ -12,6 +12,7 @@
   const STORAGE_USER_CONFIG = "webh_user_config_v1";
   const STORAGE_MODEL = "webh_model_v1";
   const STORAGE_LEFT_SIDEBAR = "spicemate_left_sidebar_hidden_v1";
+  const STORAGE_DISABLED_DEFAULT_SKILLS = "spicemate_disabled_default_skills_v1";
 
   const state = {
     config: { app_title: "SPICEmate for DVC/SRAM2", agent_scheme: "myagent", server_url: location.origin, llm_model: "" },
@@ -21,6 +22,8 @@
     activeSessionId: null,
     messages: [],
     activeExplicitSkill: null,
+    defaultSkills: [],
+    disabledDefaultSkills: [],
     hubSkills: [],
     top5Skills: [],
     hubTags: [],
@@ -1590,11 +1593,146 @@
 
   relay.onStatusChange = updateHarnessUI;
 
-  // ---- Local Skills (in Skill Popup Modal) ----
+  // ---- Default Server Skills (Default ON, User-Toggleable) & Local Skills ----
+  function loadDisabledDefaultSkills() {
+    try {
+      const raw = localStorage.getItem(STORAGE_DISABLED_DEFAULT_SKILLS);
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) {
+          state.disabledDefaultSkills = arr.map((s) => String(s).trim()).filter(Boolean);
+          return;
+        }
+      }
+    } catch (_) {}
+    state.disabledDefaultSkills = [];
+  }
+
+  function saveDisabledDefaultSkills() {
+    try {
+      localStorage.setItem(STORAGE_DISABLED_DEFAULT_SKILLS, JSON.stringify(state.disabledDefaultSkills));
+    } catch (_) {}
+  }
+
+  function getEnabledDefaultSkills() {
+    const disabledSet = new Set(state.disabledDefaultSkills);
+    return state.defaultSkills.filter((sk) => !disabledSet.has(sk.slug));
+  }
+
+  function updateSkillBtnCount() {
+    const enabledDefaults = getEnabledDefaultSkills().length;
+    const localCount = Array.isArray(relay.localSkills) ? relay.localSkills.length : 0;
+    const el = $("skillBtnCount");
+    if (el) el.textContent = String(enabledDefaults + localCount);
+  }
+
+  async function loadDefaultSkills() {
+    try {
+      const res = await fetch("/api/skills/defaults", { headers: apiHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      state.defaultSkills = Array.isArray(data.items) ? data.items : [];
+      renderDefaultSkills();
+    } catch (_) {}
+  }
+
+  function renderDefaultSkills() {
+    const ul = $("defaultSkillsList");
+    const countEl = $("defaultSkillsCount");
+    const total = state.defaultSkills.length;
+    const disabledSet = new Set(state.disabledDefaultSkills);
+    const enabledCount = state.defaultSkills.filter((sk) => !disabledSet.has(sk.slug)).length;
+
+    if (countEl) countEl.textContent = `${enabledCount}/${total}`;
+    updateSkillBtnCount();
+    if (!ul) return;
+
+    if (!total) {
+      ul.innerHTML = `<li class="empty-hint">서버의 <code>default_skills/</code> 폴더에 <code>.md</code> 또는 <code>&lt;스킬폴더&gt;/SKILL.md</code>를 추가하면 모든 사용자에게 기본 활성화됩니다.</li>`;
+      return;
+    }
+
+    ul.innerHTML = "";
+    state.defaultSkills.forEach((sk) => {
+      const isEnabled = !disabledSet.has(sk.slug);
+      const li = document.createElement("li");
+      li.className = `compact-item default-skill-item ${isEnabled ? "" : "is-disabled"}`;
+      const fCount = sk.file_count || (Array.isArray(sk.files) ? sk.files.length : 0);
+      const fileBadge = fCount > 0 ? `<span class="file-badge">+${fCount} 파일</span>` : "";
+      li.innerHTML = `
+        <div class="compact-item-top">
+          <div class="compact-title-wrap">
+            <label class="toggle-switch" title="${isEnabled ? "기본 스킬 끄기" : "기본 스킬 켜기"}">
+              <input type="checkbox" class="default-skill-toggle" ${isEnabled ? "checked" : ""} />
+              <span class="toggle-slider"></span>
+            </label>
+            <span class="compact-title mono-slug" title="${escapeHtml(sk.description || sk.title)}">/${escapeHtml(sk.slug)}</span>
+            ${fileBadge}
+          </div>
+          <div class="compact-actions">
+            <button class="btn-icon use-btn" title="채팅에 적용">${ICONS.arrowUpRight}</button>
+          </div>
+        </div>
+        <div class="compact-sub"><span class="compact-sub-text">${escapeHtml(sk.description || sk.title || sk.slug)}</span></div>
+      `;
+      li.querySelector(".default-skill-toggle").onchange = (e) => {
+        const checked = e.target.checked;
+        if (checked) {
+          state.disabledDefaultSkills = state.disabledDefaultSkills.filter((s) => s !== sk.slug);
+        } else if (!state.disabledDefaultSkills.includes(sk.slug)) {
+          state.disabledDefaultSkills.push(sk.slug);
+        }
+        saveDisabledDefaultSkills();
+        renderDefaultSkills();
+        showToast(checked ? `기본 스킬 '/${sk.slug}' 활성화됨` : `기본 스킬 '/${sk.slug}' 비활성화됨`);
+      };
+      li.querySelector(".compact-title").onclick = () => previewDefaultSkill(sk.slug);
+      li.querySelector(".use-btn").onclick = async () => {
+        closeModal("skillPopupModal");
+        await activateExplicitDefaultSkill(sk.slug);
+      };
+      ul.appendChild(li);
+    });
+  }
+
+  async function previewDefaultSkill(slug) {
+    try {
+      const res = await fetch(`/api/skills/defaults/${encodeURIComponent(slug)}`, { headers: apiHeaders() });
+      if (!res.ok) throw new Error("기본 스킬을 불러오지 못했습니다.");
+      const data = await res.json();
+      openPreviewModal({
+        slug: data.slug,
+        title: data.title || data.slug,
+        author: "서버 기본 제공",
+        content_md: data.content_md || "",
+        files: Array.isArray(data.files) ? data.files : [],
+        file_count: data.file_count || 0,
+        isDefault: true,
+      });
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  async function activateExplicitDefaultSkill(slug) {
+    try {
+      const res = await fetch(`/api/skills/defaults/${encodeURIComponent(slug)}`, { headers: apiHeaders() });
+      if (!res.ok) throw new Error("기본 스킬을 불러오지 못했습니다.");
+      const data = await res.json();
+      state.activeExplicitSkill = { slug: data.slug, title: data.title || data.slug, content_md: data.content_md || "" };
+      $("activeSkillLabel").textContent = `/${data.slug} (기본)`;
+      $("activeSkillChip").classList.remove("hidden");
+      switchTab("chat");
+      $("chatInput").focus();
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
   function renderLocalSkills(skills) {
     const ul = $("localSkillsList");
     $("localSkillsCount").textContent = String(skills.length);
-    $("skillBtnCount").textContent = String(skills.length);
+    updateSkillBtnCount();
     if (!relay.connected) {
       ul.innerHTML = `<li class="empty-hint">로컬 에이전트를 연결하면 <code>~/.agent-harness/skills</code> 목록이 표시됩니다.</li>`;
       return;
@@ -2023,11 +2161,19 @@
 
     let promptText = rawText;
     const slashMatch = rawText.match(/^\/([\p{L}\p{N}._-]+)\s*([\s\S]*)$/u);
-    if (slashMatch && relay.connected && !state.activeExplicitSkill) {
-      const candidate = relay.localSkills.find((s) => s.slug === slashMatch[1]);
-      if (candidate) {
-        await activateExplicitSkill(candidate.slug);
-        promptText = slashMatch[2].trim() || `/${candidate.slug} 스킬을 적용해 주세요.`;
+    if (slashMatch && !state.activeExplicitSkill) {
+      const localCandidate = relay.connected
+        ? relay.localSkills.find((s) => s.slug === slashMatch[1])
+        : null;
+      if (localCandidate) {
+        await activateExplicitSkill(localCandidate.slug);
+        promptText = slashMatch[2].trim() || `/${localCandidate.slug} 스킬을 적용해 주세요.`;
+      } else {
+        const defaultCandidate = getEnabledDefaultSkills().find((s) => s.slug === slashMatch[1]);
+        if (defaultCandidate) {
+          await activateExplicitDefaultSkill(defaultCandidate.slug);
+          promptText = slashMatch[2].trim() || `/${defaultCandidate.slug} 스킬을 적용해 주세요.`;
+        }
       }
     }
 
@@ -2075,6 +2221,7 @@
             knox_id: state.userConfig.knox_id || "",
             model: $("modelSelect") ? $("modelSelect").value : "",
             local_skills: relay.localSkills,
+            disabled_default_skills: state.disabledDefaultSkills,
             mcp_tools: relay.mcpTools,
             explicit_skill: explicitForThisTurn,
             harness_connected: relay.connected,
@@ -2212,6 +2359,30 @@
   }
 
   // ---- Keyboard-Navigable Slash Autocomplete ----
+  function getSlashCandidateSkills() {
+    const merged = [];
+    const seen = new Set();
+    if (relay.connected) {
+      for (const s of relay.localSkills || []) {
+        seen.add(s.slug);
+        merged.push({ ...s, source: "local" });
+      }
+    }
+    for (const s of getEnabledDefaultSkills()) {
+      if (!seen.has(s.slug)) {
+        seen.add(s.slug);
+        merged.push({ ...s, source: "default" });
+      }
+    }
+    return merged;
+  }
+
+  async function pickSlashSkill(sk) {
+    if (!sk) return;
+    if (sk.source === "default") await activateExplicitDefaultSkill(sk.slug);
+    else await activateExplicitSkill(sk.slug);
+  }
+
   function renderSlashMenu() {
     const menu = $("slashMenu");
     if (!state.slashMatches.length) {
@@ -2223,11 +2394,12 @@
       const div = document.createElement("div");
       div.className = `slash-item ${idx === state.slashIndex ? "active" : ""}`;
       div.setAttribute("role", "option");
-      div.innerHTML = `<div class="slash-item-name">/${escapeHtml(sk.slug)}</div><div class="slash-item-desc">${escapeHtml(sk.description || sk.title)}</div>`;
+      const badge = sk.source === "default" ? `<span class="skill-source-badge">기본</span>` : "";
+      div.innerHTML = `<div class="slash-item-name">/${escapeHtml(sk.slug)} ${badge}</div><div class="slash-item-desc">${escapeHtml(sk.description || sk.title)}</div>`;
       div.onclick = async () => {
         $("chatInput").value = "";
         hideSlashMenu();
-        await activateExplicitSkill(sk.slug);
+        await pickSlashSkill(sk);
       };
       menu.appendChild(div);
     });
@@ -2236,12 +2408,13 @@
 
   function updateSlashMenu() {
     const val = $("chatInput").value;
-    if (!val.startsWith("/") || /\s/.test(val) || !relay.localSkills.length) {
+    const candidates = getSlashCandidateSkills();
+    if (!val.startsWith("/") || /\s/.test(val) || !candidates.length) {
       hideSlashMenu();
       return;
     }
     const query = val.slice(1).toLowerCase();
-    state.slashMatches = relay.localSkills.filter(
+    state.slashMatches = candidates.filter(
       (s) => s.slug.toLowerCase().includes(query) || (s.title || "").toLowerCase().includes(query)
     );
     state.slashIndex = 0;
@@ -2525,14 +2698,16 @@
     const files = Array.isArray(sk.files) ? sk.files : [];
     const hasFiles = files.length > 0;
     $("previewTitle").textContent = sk.title || sk.slug;
-    $("previewMeta").textContent = sk.isLocal
-      ? `로컬 스킬 · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
-      : `등록자 @${sk.author} · 좋아요 ${sk.like_count} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`;
+    $("previewMeta").textContent = sk.isDefault
+      ? `서버 기본 제공 스킬 · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
+      : sk.isLocal
+        ? `로컬 스킬 · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
+        : `등록자 @${sk.author} · 좋아요 ${sk.like_count} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`;
     $("previewContent").textContent = sk.content_md || "";
     $("previewOpenGeditBtn").classList.add("hidden");
-    $("previewInstallLocalBtn").classList.toggle("hidden", Boolean(sk.isLocal));
-    $("previewUseInChatBtn").classList.toggle("hidden", !sk.isLocal);
-    $("previewDownloadMdBtn").textContent = !sk.isLocal && hasFiles ? ".zip 패키지 다운로드" : ".md 파일 다운로드";
+    $("previewInstallLocalBtn").classList.toggle("hidden", Boolean(sk.isLocal || sk.isDefault));
+    $("previewUseInChatBtn").classList.toggle("hidden", !sk.isLocal && !sk.isDefault);
+    $("previewDownloadMdBtn").textContent = !sk.isLocal && !sk.isDefault && hasFiles ? ".zip 패키지 다운로드" : ".md 파일 다운로드";
 
     const bar = $("previewFilesBar");
     if (bar) {
@@ -2565,7 +2740,18 @@
             setActiveChip(btn);
             $("previewContent").textContent = "불러오는 중...";
             try {
-              if (sk.isLocal) {
+              if (sk.isDefault) {
+                const res = await fetch(
+                  `/api/skills/defaults/${encodeURIComponent(sk.slug)}?path=${encodeURIComponent(f.path)}`,
+                  { headers: apiHeaders() }
+                );
+                if (!res.ok) throw new Error("부속 파일을 불러오지 못했습니다.");
+                const data = await res.json();
+                $("previewContent").textContent =
+                  data.is_text === false
+                    ? `[바이너리 파일: ${data.path}, ${formatBytes(data.size)}]`
+                    : data.content || "";
+              } else if (sk.isLocal) {
                 const res = await relay.readLocalSkill(sk.slug, f.path);
                 $("previewContent").textContent =
                   res.is_text === false
@@ -2723,9 +2909,11 @@
   // Skill Popup Button
   $("openSkillPopupBtn").onclick = () => {
     openModal("skillPopupModal");
+    loadDefaultSkills();
     loadTop5();
     if (relay.connected) relay.refreshLocalSkills();
   };
+  $("refreshDefaultSkillsBtn").onclick = loadDefaultSkills;
   $("goToHubFromPopupBtn").onclick = () => {
     closeModal("skillPopupModal");
     switchTab("hub");
@@ -2837,7 +3025,7 @@
         const picked = state.slashMatches[state.slashIndex];
         $("chatInput").value = "";
         hideSlashMenu();
-        if (picked) await activateExplicitSkill(picked.slug);
+        if (picked) await pickSlashSkill(picked);
         return;
       }
       if (e.key === "Escape") {
@@ -2947,7 +3135,11 @@
     if (state.previewSkill) {
       closeModal("previewModal");
       closeModal("skillPopupModal");
-      await activateExplicitSkill(state.previewSkill.slug);
+      if (state.previewSkill.isDefault) {
+        await activateExplicitDefaultSkill(state.previewSkill.slug);
+      } else {
+        await activateExplicitSkill(state.previewSkill.slug);
+      }
     }
   };
 
@@ -2957,6 +3149,7 @@
     initLeftSidebar();
     setRightSidebarOpen(false);
     loadUserConfigLocal();
+    loadDisabledDefaultSkills();
     loadWorkspacesState();
     const activeWs = getActiveWorkspace();
     const activeSess = getActiveSession();
@@ -2967,7 +3160,7 @@
     renderWorkspaceTree();
 
     await loadConfig();
-    await Promise.all([loadTop5(), loadHubSkills(), loadHubTags()]);
+    await Promise.all([loadDefaultSkills(), loadTop5(), loadHubSkills(), loadHubTags()]);
 
     const initialWsPath = activeWs?.path || state.userConfig.default_workspace || "";
     let connected = await relay.tryReconnectStored(initialWsPath);

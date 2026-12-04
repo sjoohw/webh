@@ -402,6 +402,23 @@
         </button>
       </div>
       <div class="modal-body">
+        <section class="default-skills-section">
+          <div class="section-head">
+            <div class="section-title-group">
+              <h3>DEFAULT SKILLS (서버 기본 제공)</h3>
+              <span id="defaultSkillsCount" class="count-pill">0/0</span>
+            </div>
+            <button id="refreshDefaultSkillsBtn" class="btn-icon" title="기본 스킬 새로고침" aria-label="기본 스킬 새로고침">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
+              </svg>
+            </button>
+          </div>
+          <ul id="defaultSkillsList" class="compact-list default-skills-grid">
+            <li class="empty-hint">불러오는 중...</li>
+          </ul>
+        </section>
+
         <div class="skill-popup-grid">
           <section class="popup-col">
             <div class="section-head">

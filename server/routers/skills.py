@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from server.config import Settings
 from server.db import SkillDB, slugify
+from server.default_skills import list_default_skills, read_default_skill
 from server.llm import LLMClient, LLMClientError
 
 router = APIRouter(prefix="/api/skills", tags=["skills"])
@@ -331,6 +332,30 @@ def get_popular_tags(
 ) -> Dict[str, Any]:
     db = _get_db(request)
     return {"items": db.list_popular_tags(limit=limit)}
+
+
+@router.get("/defaults")
+def get_default_skills(request: Request) -> Dict[str, Any]:
+    """List server-managed default skills (enabled by default for all users)."""
+    settings = _get_settings(request)
+    items = list_default_skills(settings.default_skills_dir)
+    return {"items": items, "count": len(items)}
+
+
+@router.get("/defaults/{slug}")
+def get_default_skill_detail(
+    request: Request,
+    slug: str,
+    path: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    """Read a server default skill's SKILL.md or one of its companion files."""
+    settings = _get_settings(request)
+    res = read_default_skill(settings.default_skills_dir, slug, rel_path=path or "")
+    if not res:
+        raise HTTPException(status_code=404, detail="기본 스킬 또는 부속 파일을 찾을 수 없습니다.")
+    if "error" in res:
+        raise HTTPException(status_code=400, detail=res["error"])
+    return res
 
 
 @router.post("", status_code=201)

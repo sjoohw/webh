@@ -9,7 +9,9 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from server.config import Settings
 from server.db import SkillDB
+from server.default_skills import list_default_skills, read_default_skill
 from server.llm import LLMClient, LLMClientError
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -180,15 +182,35 @@ class ChatTurnRequest(BaseModel):
     knox_id: str = ""
     model: str = ""
     local_skills: List[LocalSkillMeta] = Field(default_factory=list)
+    disabled_default_skills: List[str] = Field(default_factory=list)
     mcp_tools: List[MCPToolMeta] = Field(default_factory=list)
     explicit_skill: Optional[ExplicitSkillPayload] = None
     harness_connected: bool = False
 
 
-def _build_active_tools(payload: ChatTurnRequest) -> List[Dict[str, Any]]:
+def _resolve_active_default_skills(
+    settings: Settings, payload: ChatTurnRequest
+) -> List[Dict[str, Any]]:
+    """Return server default skills enabled for this turn (all ON by default minus user-disabled & local overrides)."""
+    disabled = {s.strip() for s in (payload.disabled_default_skills or []) if str(s).strip()}
+    local_slugs = {sk.slug.strip() for sk in (payload.local_skills or []) if sk.slug.strip()}
+    all_defaults = list_default_skills(settings.default_skills_dir)
+    return [
+        sk
+        for sk in all_defaults
+        if sk["slug"] not in disabled and sk["slug"] not in local_slugs
+    ]
+
+
+def _build_active_tools(
+    payload: ChatTurnRequest, active_defaults: Optional[List[Dict[str, Any]]] = None
+) -> List[Dict[str, Any]]:
     """Build OpenAI tool definitions: server tools + built-in local tools + dynamic local MCP tools."""
     if not payload.harness_connected:
-        return [t for t in TOOL_DEFINITIONS if t["function"]["name"] in SERVER_TOOL_NAMES]
+        allowed = set(SERVER_TOOL_NAMES)
+        if active_defaults:
+            allowed.add("load_skill")
+        return [t for t in TOOL_DEFINITIONS if t["function"]["name"] in allowed]
 
     tools: List[Dict[str, Any]] = list(TOOL_DEFINITIONS)
     seen_names = {t["function"]["name"] for t in tools}
@@ -230,7 +252,11 @@ def _user_llm_headers(llm: Any, knox_id: str) -> Optional[Dict[str, str]]:
     return {"X-Knox-Id": knox_id} if knox_id else None
 
 
-def _build_system_prompt(payload: ChatTurnRequest, knox_id: str = "") -> str:
+def _build_system_prompt(
+    payload: ChatTurnRequest,
+    knox_id: str = "",
+    active_defaults: Optional[List[Dict[str, Any]]] = None,
+) -> str:
     lines = [
         "당신은 DVC/SRAM2 HSPICE 및 사내 엔지니어링 워크플로우를 지원하는 LLM 에이전트입니다.",
         f"- 접속 사용자: {payload.user_id or knox_id or '미연결'}",
@@ -239,6 +265,23 @@ def _build_system_prompt(payload: ChatTurnRequest, knox_id: str = "") -> str:
         "- 파일 읽기/쓰기 및 명령 실행은 반드시 로컬 툴(read_file, write_file, list_dir, run_cmd)을 통해 사용자 PC에서 수행합니다.",
         "- 사내 공용 Skill Hub 탐색 요청이 오면 search_skill_hub, get_hub_skill 툴을 사용해 정확한 ID·제목·작성자·좋아요 수를 안내하고, 사용자가 설치를 원하면 install_hub_skill(skill_id) 툴로 즉시 로컬에 설치해 주세요.",
     ]
+
+    if active_defaults:
+        lines.append("\n## 서버 기본 제공 스킬 (Progressive Disclosure · 기본 활성화)")
+        lines.append(
+            "아래 기본 스킬 중 현재 작업과 관련이 있으면 스스로 `load_skill(slug)` 툴을 호출해 본문을 읽고 절차를 따르세요:"
+        )
+        for sk in active_defaults:
+            desc = sk.get("description") or sk.get("title") or sk["slug"]
+            fpaths = [f["path"] for f in (sk.get("files") or []) if isinstance(f, dict) and f.get("path")]
+            if fpaths:
+                preview_files = ", ".join(fpaths[:6])
+                more = f" 외 {len(fpaths) - 6}개" if len(fpaths) > 6 else ""
+                lines.append(
+                    f"- `{sk['slug']}`: {desc} (부속 파일: {preview_files}{more} — `load_skill(slug, path)`로 읽기 가능)"
+                )
+            else:
+                lines.append(f"- `{sk['slug']}`: {desc}")
 
     if payload.local_skills:
         lines.append("\n## 사용자 PC에 설치된 로컬 스킬 목록 (Progressive Disclosure)")
@@ -286,7 +329,17 @@ def _parse_tool_args(raw_args: Any) -> Dict[str, Any]:
         return {}
 
 
-def _execute_server_tool(db: SkillDB, name: str, args: Dict[str, Any]) -> str:
+def _execute_server_tool(
+    db: SkillDB, settings: Settings, name: str, args: Dict[str, Any]
+) -> str:
+    if name == "load_skill":
+        slug = str(args.get("slug", "")).strip()
+        rel_path = str(args.get("path", "") or "").strip()
+        res = read_default_skill(settings.default_skills_dir, slug, rel_path=rel_path)
+        if not res:
+            return json.dumps({"error": f"기본 스킬 '{slug}'을(를) 찾을 수 없습니다."}, ensure_ascii=False)
+        return json.dumps(res, ensure_ascii=False)
+
     if name == "search_skill_hub":
         query = str(args.get("query", "")).strip()
         sort = str(args.get("sort", "popular"))
@@ -319,18 +372,28 @@ def _execute_server_tool(db: SkillDB, name: str, args: Dict[str, Any]) -> str:
 
 
 def _partition_tool_calls(
-    db: SkillDB, tool_calls: List[Dict[str, Any]]
+    db: SkillDB,
+    tool_calls: List[Dict[str, Any]],
+    default_skill_slugs: Optional[set] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Tuple[Dict[str, Any], str]]]:
     """Split LLM tool calls into server tools, local tools (including resolved hub installs), and immediate server errors."""
     server_calls: List[Dict[str, Any]] = []
     local_calls: List[Dict[str, Any]] = []
     immediate_errors: List[Tuple[Dict[str, Any], str]] = []
+    default_slugs = default_skill_slugs or set()
 
     for tc in tool_calls:
         fn = tc.get("function") or {}
         fn_name = fn.get("name", "")
         if fn_name in SERVER_TOOL_NAMES:
             server_calls.append(tc)
+        elif fn_name == "load_skill":
+            parsed_args = _parse_tool_args(fn.get("arguments", "{}"))
+            req_slug = str(parsed_args.get("slug", "")).strip()
+            if req_slug and req_slug in default_slugs:
+                server_calls.append(tc)
+            else:
+                local_calls.append(tc)
         elif fn_name == HYBRID_INSTALL_TOOL:
             parsed_args = _parse_tool_args(fn.get("arguments", "{}"))
             try:
@@ -394,10 +457,16 @@ async def chat_turn(
     knox_id = (payload.knox_id or x_knox_id or "").strip()
     extra_headers = _user_llm_headers(llm, knox_id)
 
-    system_msg = {"role": "system", "content": _build_system_prompt(payload, knox_id)}
+    active_defaults = _resolve_active_default_skills(settings, payload)
+    default_slugs = {sk["slug"] for sk in active_defaults}
+
+    system_msg = {
+        "role": "system",
+        "content": _build_system_prompt(payload, knox_id, active_defaults=active_defaults),
+    }
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
 
-    active_tools = _build_active_tools(payload)
+    active_tools = _build_active_tools(payload, active_defaults=active_defaults)
 
     server_tool_logs: List[Dict[str, Any]] = []
     appended_messages: List[Dict[str, Any]] = []
@@ -422,7 +491,9 @@ async def chat_turn(
                 "server_tool_logs": server_tool_logs,
             }
 
-        server_calls, local_calls, immediate_errors = _partition_tool_calls(db, tool_calls)
+        server_calls, local_calls, immediate_errors = _partition_tool_calls(
+            db, tool_calls, default_skill_slugs=default_slugs
+        )
 
         working_messages.append(assistant_msg)
         appended_messages.append(assistant_msg)
@@ -443,7 +514,7 @@ async def chat_turn(
             fn = tc.get("function") or {}
             fn_name = fn.get("name", "")
             parsed_args = _parse_tool_args(fn.get("arguments", "{}"))
-            result_str = _execute_server_tool(db, fn_name, parsed_args)
+            result_str = _execute_server_tool(db, settings, fn_name, parsed_args)
             tool_msg = {
                 "role": "tool",
                 "tool_call_id": tc.get("id", ""),
@@ -494,10 +565,16 @@ async def chat_stream(
     knox_id = (payload.knox_id or x_knox_id or "").strip()
     extra_headers = _user_llm_headers(llm, knox_id)
 
-    system_msg = {"role": "system", "content": _build_system_prompt(payload, knox_id)}
+    active_defaults = _resolve_active_default_skills(settings, payload)
+    default_slugs = {sk["slug"] for sk in active_defaults}
+
+    system_msg = {
+        "role": "system",
+        "content": _build_system_prompt(payload, knox_id, active_defaults=active_defaults),
+    }
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
 
-    active_tools = _build_active_tools(payload)
+    active_tools = _build_active_tools(payload, active_defaults=active_defaults)
 
     async def event_generator() -> AsyncIterator[str]:
         server_tool_logs: List[Dict[str, Any]] = []
@@ -545,7 +622,9 @@ async def chat_stream(
                 )
                 return
 
-            server_calls, local_calls, immediate_errors = _partition_tool_calls(db, tool_calls)
+            server_calls, local_calls, immediate_errors = _partition_tool_calls(
+            db, tool_calls, default_skill_slugs=default_slugs
+        )
             working_messages.append(assistant_msg)
             appended_messages.append(assistant_msg)
 
@@ -572,10 +651,14 @@ async def chat_stream(
                     {
                         "stage": "server_tool",
                         "tool": fn_name,
-                        "label": f"Skill Hub 조회 중 ({fn_name})...",
+                        "label": (
+                            f"기본 스킬 로드 중 ({parsed_args.get('slug', '')})..."
+                            if fn_name == "load_skill"
+                            else f"Skill Hub 조회 중 ({fn_name})..."
+                        ),
                     },
                 )
-                result_str = _execute_server_tool(db, fn_name, parsed_args)
+                result_str = _execute_server_tool(db, settings, fn_name, parsed_args)
                 tool_msg = {
                     "role": "tool",
                     "tool_call_id": tc.get("id", ""),

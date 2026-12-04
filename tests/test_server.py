@@ -491,6 +491,78 @@ class TestWebHarnessPlatform(unittest.TestCase):
         sys_prompt = last_call["messages"][0]["content"]
         self.assertIn("get_managed_hspice_job", sys_prompt)
 
+    def test_default_skills_listing_preview_inline_load_and_user_disable(self):
+        def_dir = Path(self.tmpdir.name) / "default_skills"
+        def_dir.mkdir(parents=True, exist_ok=True)
+        (def_dir / "README.md").write_text("# Folder guide (ignored)", encoding="utf-8")
+        (def_dir / "hspice-basics.md").write_text(
+            "---\nname: hspice-basics\ntitle: HSPICE 기본 가이드\ndescription: 기본 옵션 안내\n---\n\n.option post=2\n",
+            encoding="utf-8",
+        )
+        bundle = def_dir / "sram-guide"
+        (bundle / "examples").mkdir(parents=True, exist_ok=True)
+        (bundle / "SKILL.md").write_text(
+            "---\nname: sram-guide\ntitle: SRAM 셀 가이드\ndescription: Read/Write 마진 측정 절차\n---\n\n## 절차\nexamples/cell.sp 참고\n",
+            encoding="utf-8",
+        )
+        (bundle / "examples" / "cell.sp").write_text("* 6T SRAM cell\n.tran 10p 5n\n", encoding="utf-8")
+        self.app.state.settings.default_skills_dir = def_dir
+
+        # 1) Listing ignores README.md and finds both flat & bundle skills
+        lst = self.client.get("/api/skills/defaults").json()
+        self.assertEqual(lst["count"], 2)
+        slugs = [it["slug"] for it in lst["items"]]
+        self.assertEqual(slugs, ["hspice-basics", "sram-guide"])
+
+        # 2) Preview SKILL.md and companion file (and block traversal)
+        detail = self.client.get("/api/skills/defaults/sram-guide").json()
+        self.assertEqual(detail["file_count"], 1)
+        self.assertIn("Read/Write", detail["description"])
+
+        comp = self.client.get("/api/skills/defaults/sram-guide", params={"path": "examples/cell.sp"}).json()
+        self.assertTrue(comp["is_text"])
+        self.assertIn("6T SRAM cell", comp["content"])
+
+        bad = self.client.get("/api/skills/defaults/sram-guide", params={"path": "../README.md"})
+        self.assertEqual(bad.status_code, 404)
+
+        # 3) Chat resolves default skill load_skill inline even when harness_connected=False
+        self.fake_llm.scripted_responses = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_def_1",
+                        "type": "function",
+                        "function": {
+                            "name": "load_skill",
+                            "arguments": json.dumps({"slug": "sram-guide", "path": "examples/cell.sp"}),
+                        },
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "cell.sp 예제를 확인했습니다."},
+        ]
+        res = self.client.post(
+            "/api/chat/turn",
+            json={
+                "messages": [{"role": "user", "content": "SRAM 셀 예제 보여줘"}],
+                "harness_connected": False,
+                "disabled_default_skills": ["hspice-basics"],
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["status"], "done")
+        self.assertEqual(body["server_tool_logs"][0]["tool"], "load_skill")
+        self.assertIn("6T SRAM cell", body["server_tool_logs"][0]["result"])
+
+        # Verify disabled skill excluded from system prompt while enabled skill is included
+        first_sys = self.fake_llm.calls[-2]["messages"][0]["content"]
+        self.assertIn("`sram-guide`", first_sys)
+        self.assertNotIn("`hspice-basics`", first_sys)
+
 
 if __name__ == "__main__":
     unittest.main()

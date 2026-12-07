@@ -428,9 +428,9 @@
         continue;
       }
 
-      const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+      const hMatch = line.match(/^(#{1,6})\s+(.*)$/);
       if (hMatch) {
-        const level = hMatch[1].length;
+        const level = Math.min(hMatch[1].length, 6);
         out.push(`<h${level}>${renderInlineMd(hMatch[2])}</h${level}>`);
         i++;
         continue;
@@ -494,11 +494,16 @@
         i < lines.length &&
         lines[i].trim() !== "" &&
         !/^@@CODEBLOCK_\d+@@$/.test(lines[i].trim()) &&
-        !/^(#{1,4})\s+/.test(lines[i]) &&
+        !/^(#{1,6})\s+/.test(lines[i]) &&
         !/^\s*[-*+]\s+/.test(lines[i]) &&
         !/^\s*\d+\.\s+/.test(lines[i]) &&
         !lines[i].trim().startsWith(">")
       ) {
+        para.push(renderInlineMd(lines[i]));
+        i++;
+      }
+      if (para.length === 0 && i < lines.length) {
+        // Hard invariant: guarantee forward progress on every iteration (prevents infinite loop)
         para.push(renderInlineMd(lines[i]));
         i++;
       }
@@ -3746,6 +3751,9 @@
         streamedText = "";
         mdBody.innerHTML = "";
       },
+      getStreamedText() {
+        return streamedText;
+      },
       showContinueButton(label, onContinue) {
         const bar = document.createElement("div");
         bar.className = "turn-continue-wrap";
@@ -3770,26 +3778,34 @@
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
 
+    const dispatchBlock = (rawBlock) => {
+      let eventName = "message";
+      const dataLines = [];
+      for (const line of rawBlock.split("\n")) {
+        if (line.startsWith("event:")) eventName = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+      }
+      if (!dataLines.length) return;
+      let payload = {};
+      try { payload = JSON.parse(dataLines.join("\n")); } catch (_) {}
+      if (handlers[eventName]) handlers[eventName](payload);
+    };
+
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
 
       let sepIdx;
       while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
         const rawBlock = buffer.slice(0, sepIdx);
         buffer = buffer.slice(sepIdx + 2);
-        let eventName = "message";
-        const dataLines = [];
-        for (const line of rawBlock.split(/\r?\n/)) {
-          if (line.startsWith("event:")) eventName = line.slice(6).trim();
-          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
-        }
-        if (!dataLines.length) continue;
-        let payload = {};
-        try { payload = JSON.parse(dataLines.join("\n")); } catch (_) {}
-        if (handlers[eventName]) handlers[eventName](payload);
+        dispatchBlock(rawBlock);
       }
+    }
+    buffer += decoder.decode().replace(/\r\n/g, "\n");
+    if (buffer.trim()) {
+      dispatchBlock(buffer.trim());
     }
   }
 
@@ -4258,18 +4274,23 @@
         state.messages.push({ role: "assistant", content: finalAssistantText });
         turnView.setFinalText(finalAssistantText);
         turnView.showContinueButton("계속 진행", () => {
-          sendChat("방금 멈춘 지점부터 작업을 이어서 계속 진행해 주세요.");
+          sendChatMessage("방금 멈춘 지점부터 작업을 이어서 계속 진행해 주세요.");
         });
       }
     } catch (e) {
+      const partial = (turnView.getStreamedText ? turnView.getStreamedText() : "").trim();
       if (e.name === "AbortError") {
-        finalAssistantText = "사용자가 실행을 중단했습니다.";
+        finalAssistantText = partial
+          ? `${partial}\n\n---\n*(사용자가 실행을 중단했습니다.)*`
+          : "사용자가 실행을 중단했습니다.";
         if (state.messages.length && state.messages[state.messages.length - 1].role === "tool") {
           state.messages.push({ role: "assistant", content: finalAssistantText });
         }
         turnView.setFinalText(finalAssistantText);
       } else {
-        finalAssistantText = `**통신 오류:** ${e.message}`;
+        finalAssistantText = partial
+          ? `${partial}\n\n---\n**통신 오류:** ${e.message}`
+          : `**통신 오류:** ${e.message}`;
         turnView.setFinalText(finalAssistantText);
       }
     } finally {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import httpx
@@ -164,6 +165,7 @@ class LLMClient:
 
                     content_parts: List[str] = []
                     tool_calls_by_idx: Dict[int, Dict[str, Any]] = {}
+                    last_keepalive = time.monotonic()
 
                     async for line in resp.aiter_lines():
                         line = line.strip()
@@ -190,7 +192,13 @@ class LLMClient:
                         text_delta = delta.get("content")
                         if text_delta:
                             content_parts.append(text_delta)
+                            last_keepalive = time.monotonic()
                             yield {"type": "delta", "content": text_delta}
+                        elif delta.get("reasoning_content") or delta.get("reasoning"):
+                            now = time.monotonic()
+                            if now - last_keepalive >= 2.0:
+                                last_keepalive = now
+                                yield {"type": "status", "label": "사내 LLM 심층 추론 중..."}
 
                         for tc_delta in delta.get("tool_calls") or []:
                             idx = int(tc_delta.get("index", 0))
@@ -211,6 +219,11 @@ class LLMClient:
                                 slot["function"]["name"] += fn_delta["name"]
                             if fn_delta.get("arguments"):
                                 slot["function"]["arguments"] += fn_delta["arguments"]
+                            now = time.monotonic()
+                            if now - last_keepalive >= 2.0:
+                                last_keepalive = now
+                                tname = slot["function"].get("name") or "tool"
+                                yield {"type": "status", "label": f"툴 호출 준비 중 ({tname})..."}
 
                     final_msg: Dict[str, Any] = {
                         "role": "assistant",

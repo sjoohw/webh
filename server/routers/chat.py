@@ -958,6 +958,8 @@ async def chat_stream(
                     ):
                         if ev.get("type") == "delta":
                             yield _sse("delta", {"content": ev.get("content", "")})
+                        elif ev.get("type") == "status":
+                            yield _sse("status", {"stage": "thinking", "label": ev.get("label", "사내 LLM 추론 중...")})
                         elif ev.get("type") == "usage":
                             yield _sse("usage", ev.get("usage") or {})
                         elif ev.get("type") == "message":

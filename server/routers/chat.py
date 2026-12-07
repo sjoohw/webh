@@ -25,6 +25,7 @@ LOCAL_TOOL_NAMES = {
     "list_dir",
     "run_cmd",
     "load_skill",
+    "save_local_skill",
     HYBRID_INSTALL_TOOL,
 }
 
@@ -36,6 +37,7 @@ AUTO_COMPACT_TOKENS = 200_000
 PLAN_MODE_BLOCKED_EXACT = {
     "write_file",
     "run_cmd",
+    "save_local_skill",
     HYBRID_INSTALL_TOOL,
     "submit_managed_hspice_job",
     "monitor_managed_hspice_job",
@@ -200,6 +202,35 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "skill_id": {"type": "integer", "description": "Skill Hub의 스킬 ID"}
                 },
                 "required": ["skill_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_local_skill",
+            "description": "대화를 정제해 만든 표준 SKILL.md를 사용자 PC의 로컬 스킬 목록(~/.agent-harness/skills/)에 즉시 저장합니다. 사용자가 대화를 Skill화하거나 새 로컬 스킬 저장을 요청했을 때 호출하세요.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slug": {
+                        "type": "string",
+                        "description": "영문 소문자·숫자·하이픈으로 된 간결한 스킬 슬러그 (예: vth-sweep-guide)",
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "스킬 제목",
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "대상 Tech명 또는 Default",
+                    },
+                    "content_md": {
+                        "type": "string",
+                        "description": "YAML frontmatter(name, title, description, category, tags)와 본문을 포함한 전체 SKILL.md 내용 (개인 경로·IP 마스킹 필수)",
+                    },
+                },
+                "required": ["slug", "content_md"],
             },
         },
     },

@@ -1111,6 +1111,87 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual(same_title_other_tech.status_code, 201)
         self.assertEqual(same_title_other_tech.json()["category"], "TECH_B")
 
+    def test_skill_hub_update_and_save_local_skill_tool(self):
+        self.app.state.settings.skill_hub_admins = ["hub.admin"]
+        # 1) Create two skills in TECH_A
+        s1 = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "alice", "X-Knox-Id": "alice.kim"},
+            json={
+                "title": "Alpha Sim",
+                "description": "Original desc",
+                "category": "TECH_A",
+                "tags": ["vth"],
+                "content_md": "Original body",
+            },
+        ).json()
+        s2 = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "bob", "X-Knox-Id": "bob.lee"},
+            json={
+                "title": "Beta Sim",
+                "description": "Other skill",
+                "category": "TECH_A",
+                "tags": ["idvg"],
+                "content_md": "Beta body",
+            },
+        ).json()
+
+        # 2) Non-author cannot edit (403); KNOX spoof cannot edit (403)
+        self.assertEqual(
+            self.client.put(
+                f"/api/skills/{s1['id']}",
+                headers={"X-Agent-User": "bob", "X-Knox-Id": "alice.kim"},
+                json={"title": "Hacked", "description": "d", "category": "TECH_A", "content_md": "b"},
+            ).status_code,
+            403,
+        )
+
+        # 3) Author cannot rename to an existing title in the same Tech (409)
+        self.assertEqual(
+            self.client.put(
+                f"/api/skills/{s1['id']}",
+                headers={"X-Agent-User": "alice", "X-Knox-Id": "alice.kim"},
+                json={"title": "Beta Sim", "description": "d", "category": "TECH_A", "content_md": "b"},
+            ).status_code,
+            409,
+        )
+
+        # 4) Author edits own skill cleanly (200)
+        upd = self.client.put(
+            f"/api/skills/{s1['id']}",
+            headers={"X-Agent-User": "alice", "X-Knox-Id": "alice.kim"},
+            json={
+                "title": "Alpha Sim v2",
+                "description": "Updated desc",
+                "category": "TECH_A",
+                "tags": ["vth", "updated"],
+                "content_md": "Updated body content",
+            },
+        )
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(upd.json()["title"], "Alpha Sim v2")
+        self.assertIn("Updated body content", upd.json()["content_md"])
+
+        # 5) save_local_skill tool exposed when connected and hidden in Plan Mode
+        self.fake_llm.scripted_responses = [
+            {"role": "assistant", "content": "ok"},
+            {"role": "assistant", "content": "plan ok"},
+        ]
+        self.client.post(
+            "/api/chat/turn",
+            json={"messages": [{"role": "user", "content": "스킬화 해줘"}], "harness_connected": True},
+        )
+        normal_tools = {t["function"]["name"] for t in (self.fake_llm.calls[-1]["tools"] or [])}
+        self.assertIn("save_local_skill", normal_tools)
+
+        self.client.post(
+            "/api/chat/turn",
+            json={"messages": [{"role": "user", "content": "계획만"}], "harness_connected": True, "plan_mode": True},
+        )
+        plan_tools = {t["function"]["name"] for t in (self.fake_llm.calls[-1]["tools"] or [])}
+        self.assertNotIn("save_local_skill", plan_tools)
+
 
 if __name__ == "__main__":
     unittest.main()

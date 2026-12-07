@@ -2821,6 +2821,25 @@ html, body {
   border-color: var(--accent);
   color: var(--accent);
 }
+.local-origin-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: var(--ok-soft);
+  color: var(--ok);
+  white-space: nowrap;
+}
+.like-btn.like-pop {
+  animation: likePop 0.24s ease-out;
+}
+@keyframes likePop {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.22); }
+  100% { transform: scale(1); }
+}
 .file-badge {
   display: inline-flex;
   align-items: center;

@@ -804,6 +804,14 @@ class HarnessRelay {
         return this.call("tool.run_cmd", args, true);
       case "load_skill":
         return this.call("skill.read", args.path ? { slug: args.slug, path: args.path } : { slug: args.slug });
+      case "save_local_skill": {
+        const rawSlug = String(args.slug || args.title || "custom-skill").trim().toLowerCase();
+        const safeSlug = rawSlug.replace(/[^a-z0-9가-힣._-]+/g, "-").replace(/\.{2,}/g, ".").replace(/-{2,}/g, "-").replace(/^[-.]+|[-.]+$/g, "") || "custom-skill";
+        const contentMd = String(args.content_md || "").trim();
+        if (!contentMd) throw new Error("저장할 SKILL.md 본문이 비어 있습니다.");
+        const res = await this.saveLocalSkill(safeSlug, contentMd);
+        return { saved: true, slug: safeSlug, path: res?.path || `~/.agent-harness/skills/${safeSlug}.md` };
+      }
       case "install_hub_skill":
         return this.saveLocalSkill(args.slug, args.content_md, args.files || []);
       default: {

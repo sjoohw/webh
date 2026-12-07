@@ -383,6 +383,79 @@ class SkillDB:
             cur = conn.execute("DELETE FROM skills WHERE id = ?", (skill_id,))
             return cur.rowcount > 0
 
+    def update_skill(
+        self,
+        skill_id: int,
+        *,
+        title: str,
+        description: str,
+        content_md: str,
+        tags: List[str],
+        category: str = "Default",
+        security_warnings: Optional[List[str]] = None,
+        user_id: Optional[str] = None,
+        knox_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        clean_title = title.strip()
+        clean_category = normalize_category(category)
+        clean_tags = []
+        seen = set()
+        for t in tags:
+            ts = str(t).strip()
+            if ts and ts.lower() not in seen:
+                seen.add(ts.lower())
+                clean_tags.append(ts)
+        tags_json = json.dumps(clean_tags, ensure_ascii=False)
+        warn_json = json.dumps(list(security_warnings or []), ensure_ascii=False)
+
+        with self.connect(immediate=True) as conn:
+            existing = conn.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()
+            if not existing:
+                return None
+
+            dup = conn.execute(
+                """
+                SELECT id, title FROM skills
+                WHERE id != ?
+                  AND lower(category) = lower(?)
+                  AND lower(trim(title)) = lower(?)
+                LIMIT 1
+                """,
+                (skill_id, clean_category, clean_title),
+            ).fetchone()
+            if dup:
+                raise DuplicateSkillError(
+                    f"카테고리 '{clean_category}' 내에 동일한 이름의 스킬('{dup['title']}')이 이미 존재합니다. 다른 스킬 이름을 입력해 주세요."
+                )
+
+            conn.execute(
+                """
+                UPDATE skills
+                SET title = ?,
+                    description = ?,
+                    content_md = ?,
+                    category = ?,
+                    tags = ?,
+                    security_warnings = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (
+                    clean_title,
+                    description.strip(),
+                    content_md,
+                    clean_category,
+                    tags_json,
+                    warn_json,
+                    skill_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()
+            liked_ids = self._get_user_liked_ids(conn, user_id, knox_id)
+            item = self._row_to_dict(row, liked_ids=liked_ids)
+            self._attach_files_meta(conn, [item], include_contents=False)
+            return item
+
     def get_skill(
         self,
         skill_id: int,

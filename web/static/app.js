@@ -17,6 +17,7 @@
   const STORAGE_AUTO_COMPACT = "spicemate_auto_compact_v1";
   const STORAGE_APPROVAL_GATE = "spicemate_approval_gate_v1";
   const STORAGE_SCHEDULER_JOBS = "spicemate_scheduler_jobs_v1";
+  const STORAGE_LOCAL_SKILL_CATS = "spicemate_local_skill_cats_v1";
   const MAX_CONTEXT_TOKENS = 256000;
   const AUTO_COMPACT_TOKENS = 200000;
   const MAX_LOCAL_TOOL_HOPS = 40;
@@ -51,6 +52,9 @@
     hubTags: [],
     hubSort: "popular",
     hubTagFilter: "",
+    localSkillCategories: {},
+    editingHubSkillId: null,
+    likingSkillIds: new Set(),
     previewSkill: null,
     editorFiles: [],
     rightSidebarOpen: false,
@@ -1884,6 +1888,7 @@
       }
     }
     renderLocalSkills(info.localSkills || []);
+    renderDefaultSkills();
   }
 
   relay.onStatusChange = updateHarnessUI;
@@ -2051,6 +2056,78 @@
     return hay.includes(q);
   }
 
+  function loadLocalSkillCategories() {
+    try {
+      const raw = localStorage.getItem(STORAGE_LOCAL_SKILL_CATS);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") state.localSkillCategories = parsed;
+      }
+    } catch (_) {}
+  }
+
+  function saveLocalSkillCategories() {
+    try {
+      localStorage.setItem(STORAGE_LOCAL_SKILL_CATS, JSON.stringify(state.localSkillCategories || {}));
+    } catch (_) {}
+  }
+
+  function setLocalSkillCategory(slug, category) {
+    const s = String(slug || "").trim();
+    if (!s) return;
+    const cleanCat = String(category || "").trim() || "Default";
+    const normCat = cleanCat.toLowerCase() === "default" ? "Default" : cleanCat;
+    state.localSkillCategories[s] = normCat;
+    saveLocalSkillCategories();
+  }
+
+  function getLocalSkillCategory(sk) {
+    if (!sk) return "Default";
+    const cached = state.localSkillCategories[sk.slug];
+    if (cached) return cached;
+    if (sk.category && String(sk.category).trim()) return String(sk.category).trim();
+    return "Default";
+  }
+
+  let hydratingLocalCats = false;
+  async function hydrateLocalSkillCategories() {
+    if (!relay.connected || hydratingLocalCats) return;
+    const locals = Array.isArray(relay.localSkills) ? relay.localSkills : [];
+    const missing = locals.filter((sk) => sk && sk.slug && !state.localSkillCategories[sk.slug]);
+    if (!missing.length) return;
+    hydratingLocalCats = true;
+    let changed = false;
+    try {
+      for (const sk of missing) {
+        try {
+          const res = await relay.readLocalSkill(sk.slug);
+          const fm = parseLocalSkillFrontmatter(res?.content_md || "");
+          const cat = fm.category || "Default";
+          setLocalSkillCategory(sk.slug, cat);
+          changed = true;
+        } catch (_) {}
+      }
+    } finally {
+      hydratingLocalCats = false;
+    }
+    if (changed) {
+      renderDefaultSkills();
+      renderLocalSkills(relay.localSkills || []);
+      refreshCategoryDatalist();
+    }
+  }
+
+  function matchesLocalSkillQuery(sk, query) {
+    if (!query) return true;
+    const q = query.toLowerCase();
+    const cat = getLocalSkillCategory(sk);
+    const hay = [sk.slug, sk.title, sk.description, cat, ...(Array.isArray(sk.tags) ? sk.tags : [])]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  }
+
   function renderDefaultSkills() {
     const container = $("defaultSkillsList");
     const catBar = $("defaultSkillCategoryBar");
@@ -2058,19 +2135,44 @@
     const toggleAllBtn = $("toggleAllSkillCatsBtn");
     const total = state.defaultSkills.length;
     const enabledTotal = getEnabledDefaultSkills().length;
+    const localSkills = relay.connected && Array.isArray(relay.localSkills) ? relay.localSkills : [];
     const query = (state.defaultSkillSearch || "").trim().toLowerCase();
 
-    if (countEl) countEl.textContent = `${enabledTotal}/${total}`;
+    if (countEl) {
+      countEl.textContent = localSkills.length
+        ? `서버 ${enabledTotal}/${total} · 로컬 ${localSkills.length}`
+        : `${enabledTotal}/${total}`;
+    }
     updateSkillBtnCount();
     if (!container) return;
 
-    const categories = state.defaultSkillCategories.length
-      ? state.defaultSkillCategories
-      : [...new Set(state.defaultSkills.map((s) => s.category || "Default"))].map((name) => ({
-          name,
-          default_enabled: name.toLowerCase() === "default",
-          count: state.defaultSkills.filter((s) => (s.category || "Default") === name).length,
-        }));
+    // Merge Server skill categories + Local skill categories so new Techs created locally appear in the category tree!
+    const catMap = new Map();
+    const ensureCat = (rawName, defaultEnabled = false) => {
+      const name = String(rawName || "").trim() || "Default";
+      const key = name.toLowerCase();
+      if (!catMap.has(key)) {
+        catMap.set(key, { name: key === "default" ? "Default" : name, default_enabled: defaultEnabled || key === "default" });
+      }
+      return catMap.get(key);
+    };
+    (state.defaultSkillCategories || []).forEach((c) => ensureCat(c.name, Boolean(c.default_enabled)));
+    state.defaultSkills.forEach((s) => ensureCat(s.category || "Default", (s.category || "Default").toLowerCase() === "default"));
+    localSkills.forEach((s) => ensureCat(getLocalSkillCategory(s), false));
+
+    const categories = [...catMap.values()].sort((a, b) => {
+      const aDef = a.name.toLowerCase() === "default" ? 0 : 1;
+      const bDef = b.name.toLowerCase() === "default" ? 0 : 1;
+      if (aDef !== bDef) return aDef - bDef;
+      return a.name.localeCompare(b.name);
+    });
+
+    if (
+      state.defaultSkillCategoryFilter !== "ALL" &&
+      !categories.some((c) => c.name.toLowerCase() === state.defaultSkillCategoryFilter.toLowerCase())
+    ) {
+      state.defaultSkillCategoryFilter = "ALL";
+    }
 
     if (toggleAllBtn) {
       const allCollapsed = categories.length > 0 && categories.every((c) => isCategoryCollapsed(c.name));
@@ -2078,12 +2180,12 @@
       toggleAllBtn.classList.toggle("hidden", categories.length === 0);
     }
 
-    if (!categories.length && !total) {
+    if (!categories.length && !total && !localSkills.length) {
       if (catBar) {
         catBar.classList.add("hidden");
         catBar.innerHTML = "";
       }
-      container.innerHTML = `<div class="empty-hint">서버의 <code>skills/Default/</code> 또는 <code>skills/&lt;Tech명&gt;/</code> 폴더에 스킬을 추가하면 카테고리별로 활성화할 수 있습니다.</div>`;
+      container.innerHTML = `<div class="empty-hint">서버의 <code>skills/Default/</code> 또는 <code>skills/&lt;Tech명&gt;/</code> 폴더에 스킬을 추가하거나 대화를 Skill화해 보세요.</div>`;
       return;
     }
 
@@ -2091,69 +2193,80 @@
     if (catBar) {
       catBar.classList.remove("hidden");
       catBar.innerHTML = "";
-      const makeChip = (key, label, activeCount, totalCount) => {
+      const makeChip = (key, label, countText) => {
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = `skill-cat-chip ${state.defaultSkillCategoryFilter === key ? "active" : ""}`;
-        btn.innerHTML = `${escapeHtml(label)} <span class="skill-cat-chip-cnt">${activeCount}/${totalCount}</span>`;
+        btn.className = `skill-cat-chip ${state.defaultSkillCategoryFilter.toLowerCase() === key.toLowerCase() ? "active" : ""}`;
+        btn.innerHTML = `${escapeHtml(label)} <span class="skill-cat-chip-cnt">${escapeHtml(countText)}</span>`;
         btn.onclick = () => {
           state.defaultSkillCategoryFilter = key;
           renderDefaultSkills();
         };
         return btn;
       };
-      catBar.appendChild(makeChip("ALL", "전체", enabledTotal, total));
+      catBar.appendChild(makeChip("ALL", "전체", String(total + localSkills.length)));
       categories.forEach((cat) => {
-        const catSkills = state.defaultSkills.filter((s) => (s.category || "Default") === cat.name);
-        const catEnabled = catSkills.filter((s) => isServerSkillEnabled(s)).length;
-        catBar.appendChild(makeChip(cat.name, cat.name, catEnabled, catSkills.length));
+        const srvInCat = state.defaultSkills.filter((s) => (s.category || "Default").toLowerCase() === cat.name.toLowerCase());
+        const locInCat = localSkills.filter((s) => getLocalSkillCategory(s).toLowerCase() === cat.name.toLowerCase());
+        const srvEnabled = srvInCat.filter((s) => isServerSkillEnabled(s)).length;
+        const cntLabel = srvInCat.length
+          ? locInCat.length ? `${srvEnabled}/${srvInCat.length}+${locInCat.length}` : `${srvEnabled}/${srvInCat.length}`
+          : `${locInCat.length}`;
+        catBar.appendChild(makeChip(cat.name, cat.name, cntLabel));
       });
     }
 
     const visibleCats =
       state.defaultSkillCategoryFilter === "ALL"
         ? categories
-        : categories.filter((c) => c.name === state.defaultSkillCategoryFilter);
+        : categories.filter((c) => c.name.toLowerCase() === state.defaultSkillCategoryFilter.toLowerCase());
 
     container.innerHTML = "";
     let renderedGroups = 0;
 
     visibleCats.forEach((cat) => {
-      const allCatSkills = state.defaultSkills.filter((s) => (s.category || "Default") === cat.name);
+      const allSrvSkills = state.defaultSkills.filter((s) => (s.category || "Default").toLowerCase() === cat.name.toLowerCase());
+      const allLocSkills = localSkills.filter((s) => getLocalSkillCategory(s).toLowerCase() === cat.name.toLowerCase());
       const catNameMatched = Boolean(query) && cat.name.toLowerCase().includes(query);
-      const catSkills = query
-        ? catNameMatched
-          ? allCatSkills
-          : allCatSkills.filter((s) => matchesServerSkillQuery(s, query))
-        : allCatSkills;
+      const srvSkills = query
+        ? (catNameMatched ? allSrvSkills : allSrvSkills.filter((s) => matchesServerSkillQuery(s, query)))
+        : allSrvSkills;
+      const locSkills = query
+        ? (catNameMatched ? allLocSkills : allLocSkills.filter((s) => matchesLocalSkillQuery(s, query)))
+        : allLocSkills;
 
-      if (query && !catNameMatched && catSkills.length === 0) {
+      if (query && !catNameMatched && srvSkills.length === 0 && locSkills.length === 0) {
         return;
       }
 
       renderedGroups++;
-      const catEnabledCount = allCatSkills.filter((s) => isServerSkillEnabled(s)).length;
-      const allOn = allCatSkills.length > 0 ? catEnabledCount === allCatSkills.length : isCategoryEnabled(cat.name);
-      const someOn = catEnabledCount > 0 && catEnabledCount < allCatSkills.length;
+      const srvEnabledCount = allSrvSkills.filter((s) => isServerSkillEnabled(s)).length;
+      const hasSrv = allSrvSkills.length > 0;
+      const allOn = hasSrv ? srvEnabledCount === allSrvSkills.length : true;
+      const someOn = hasSrv && srvEnabledCount > 0 && srvEnabledCount < allSrvSkills.length;
       const isDefCat = cat.name.toLowerCase() === "default";
-      // Auto-expand matching categories while searching
       const collapsed = query ? false : isCategoryCollapsed(cat.name);
+      const countPillText = hasSrv
+        ? (allLocSkills.length ? `서버 ${srvEnabledCount}/${allSrvSkills.length} · 로컬 ${allLocSkills.length}` : `${srvEnabledCount}/${allSrvSkills.length}`)
+        : `로컬 ${allLocSkills.length}`;
 
       const group = document.createElement("div");
-      group.className = `skill-cat-group ${allOn || someOn ? "" : "is-cat-off"} ${collapsed ? "is-collapsed" : "is-expanded"}`;
+      group.className = `skill-cat-group ${!hasSrv || allOn || someOn ? "" : "is-cat-off"} ${collapsed ? "is-collapsed" : "is-expanded"}`;
       group.innerHTML = `
         <div class="skill-cat-group-head">
           <div class="skill-cat-group-title">
             <button type="button" class="btn-icon skill-cat-chevron" title="${collapsed ? "펼치기" : "접기"}" aria-expanded="${collapsed ? "false" : "true"}">${ICONS.chevron}</button>
-            <label class="toggle-switch" title="${allOn ? `${cat.name} 카테고리 전체 끄기` : `${cat.name} 카테고리 전체 켜기`}">
-              <input type="checkbox" class="cat-master-toggle" ${allOn ? "checked" : ""} />
-              <span class="toggle-slider"></span>
-            </label>
+            ${hasSrv ? `
+              <label class="toggle-switch" title="${allOn ? `${cat.name} 서버 스킬 전체 끄기` : `${cat.name} 서버 스킬 전체 켜기`}">
+                <input type="checkbox" class="cat-master-toggle" ${allOn ? "checked" : ""} />
+                <span class="toggle-slider"></span>
+              </label>
+            ` : ""}
             <span class="skill-cat-name">${escapeHtml(cat.name)}</span>
             <span class="skill-cat-tag ${isDefCat ? "is-default" : "is-tech"}">${isDefCat ? "기본" : "TECH"}</span>
-            <span class="count-pill">${catEnabledCount}/${allCatSkills.length}</span>
+            <span class="count-pill">${escapeHtml(countPillText)}</span>
           </div>
-          <span class="field-hint">${query ? `검색 ${catSkills.length}건` : isDefCat ? "기본 ON" : "카테고리 선택 활성화"}</span>
+          <span class="field-hint">${query ? `검색 ${srvSkills.length + locSkills.length}건` : !hasSrv ? "내 로컬 스킬" : isDefCat ? "기본 ON" : "카테고리 선택 활성화"}</span>
         </div>
         <ul class="compact-list default-skills-grid"></ul>
       `;
@@ -2162,12 +2275,11 @@
       const chevronBtn = group.querySelector(".skill-cat-chevron");
       const toggleLabel = group.querySelector(".toggle-switch");
       const masterInput = group.querySelector(".cat-master-toggle");
-      if (someOn) masterInput.indeterminate = true;
-
-      toggleLabel.onclick = (e) => e.stopPropagation();
-      masterInput.onchange = (e) => {
-        toggleCategoryEnabled(cat.name, e.target.checked);
-      };
+      if (masterInput && someOn) masterInput.indeterminate = true;
+      if (toggleLabel) toggleLabel.onclick = (e) => e.stopPropagation();
+      if (masterInput) {
+        masterInput.onchange = (e) => toggleCategoryEnabled(cat.name, e.target.checked);
+      }
       chevronBtn.onclick = (e) => {
         e.stopPropagation();
         toggleCategoryCollapsed(cat.name);
@@ -2175,10 +2287,10 @@
       headEl.onclick = () => toggleCategoryCollapsed(cat.name);
 
       const ul = group.querySelector("ul");
-      if (!catSkills.length) {
-        ul.innerHTML = `<li class="empty-hint">이 카테고리 폴더에 등록된 스킬이 아직 없습니다.</li>`;
+      if (!srvSkills.length && !locSkills.length) {
+        ul.innerHTML = `<li class="empty-hint">이 카테고리에 등록된 스킬이 아직 없습니다.</li>`;
       } else {
-        catSkills.forEach((sk) => {
+        srvSkills.forEach((sk) => {
           const isEnabled = isServerSkillEnabled(sk);
           const li = document.createElement("li");
           li.className = `compact-item default-skill-item ${isEnabled ? "" : "is-disabled"}`;
@@ -2211,12 +2323,40 @@
           };
           ul.appendChild(li);
         });
+
+        locSkills.forEach((sk) => {
+          const li = document.createElement("li");
+          li.className = "compact-item default-skill-item local-in-cat-item";
+          const fCount = Array.isArray(sk.files) ? sk.files.length : 0;
+          const fileBadge = fCount > 0 ? `<span class="file-badge">+${fCount} 파일</span>` : "";
+          li.innerHTML = `
+            <div class="compact-item-top">
+              <div class="compact-title-wrap">
+                <span class="local-origin-pill">로컬</span>
+                <span class="compact-title mono-slug" title="${escapeHtml(sk.description || sk.title)}">/${escapeHtml(sk.slug)}</span>
+                ${fileBadge}
+              </div>
+              <div class="compact-actions">
+                <button class="btn-icon use-btn" title="채팅에 적용">${ICONS.arrowUpRight}</button>
+                <button class="btn-icon del-btn" title="로컬 삭제">${ICONS.trash}</button>
+              </div>
+            </div>
+            <div class="compact-sub"><span class="compact-sub-text">${escapeHtml(sk.title || sk.description || sk.slug)}</span></div>
+          `;
+          li.querySelector(".compact-title").onclick = () => previewLocalSkill(sk.slug);
+          li.querySelector(".use-btn").onclick = async () => {
+            closeModal("skillPopupModal");
+            await activateExplicitSkill(sk.slug);
+          };
+          li.querySelector(".del-btn").onclick = () => deleteLocalSkillOptimistic(sk);
+          ul.appendChild(li);
+        });
       }
       container.appendChild(group);
     });
 
     if (renderedGroups === 0) {
-      container.innerHTML = `<div class="empty-hint">검색 조건에 맞는 서버 스킬이 없습니다.</div>`;
+      container.innerHTML = `<div class="empty-hint">검색 조건에 맞는 스킬이 없습니다.</div>`;
     }
   }
 
@@ -2274,9 +2414,12 @@
       li.className = "compact-item";
       const fCount = Array.isArray(sk.files) ? sk.files.length : 0;
       const fileBadge = fCount > 0 ? `<span class="file-badge">+${fCount} 파일</span>` : "";
+      const cat = getLocalSkillCategory(sk);
+      const catBadge = `<span class="cat-badge${cat === "Default" ? " is-default" : ""}">${escapeHtml(cat)}</span>`;
       li.innerHTML = `
         <div class="compact-item-top">
           <div class="compact-title-wrap">
+            ${catBadge}
             <span class="compact-title mono-slug" title="${escapeHtml(sk.description || sk.title)}">/${escapeHtml(sk.slug)}</span>
             ${fileBadge}
           </div>
@@ -2292,17 +2435,38 @@
         closeModal("skillPopupModal");
         await activateExplicitSkill(sk.slug);
       };
-      li.querySelector(".del-btn").onclick = async () => {
-        if (!confirm(`로컬 스킬 '/${sk.slug}'을 삭제할까요?`)) return;
-        try {
-          await relay.deleteLocalSkill(sk.slug);
-          showToast("로컬 스킬을 삭제했습니다.");
-        } catch (e) {
-          showToast(e.message);
-        }
-      };
+      li.querySelector(".del-btn").onclick = () => deleteLocalSkillOptimistic(sk);
       ul.appendChild(li);
     });
+    hydrateLocalSkillCategories();
+  }
+
+  async function deleteLocalSkillOptimistic(sk) {
+    if (!sk || !sk.slug) return;
+    if (!confirm(`로컬 스킬 '/${sk.slug}'을 삭제할까요?`)) return;
+
+    const prevSkills = Array.isArray(relay.localSkills) ? [...relay.localSkills] : [];
+    const prevCat = state.localSkillCategories[sk.slug];
+
+    // Optimistic immediate removal (0ms UI feedback)
+    relay.localSkills = prevSkills.filter((item) => item.slug !== sk.slug);
+    delete state.localSkillCategories[sk.slug];
+    saveLocalSkillCategories();
+    renderLocalSkills(relay.localSkills);
+    renderDefaultSkills();
+    showToast(`로컬 스킬 '/${sk.slug}'을 삭제했습니다.`);
+
+    try {
+      await relay.deleteLocalSkill(sk.slug);
+    } catch (e) {
+      // Rollback on failure
+      relay.localSkills = prevSkills;
+      if (prevCat) state.localSkillCategories[sk.slug] = prevCat;
+      saveLocalSkillCategories();
+      renderLocalSkills(relay.localSkills);
+      renderDefaultSkills();
+      showToast(`로컬 스킬 삭제 실패: ${e.message}`, true);
+    }
   }
 
   async function previewLocalSkill(slug) {
@@ -2396,6 +2560,7 @@
     pushCat("Default");
     (state.defaultSkillCategories || []).forEach((c) => pushCat(c.name));
     (state.hubCategories || []).forEach((c) => pushCat(c.category));
+    Object.values(state.localSkillCategories || []).forEach((c) => pushCat(c));
     dl.innerHTML = ordered.map((c) => `<option value="${escapeHtml(c)}"></option>`).join("");
   }
 
@@ -2515,6 +2680,9 @@
       const warnBadge = warns.length
         ? `<span class="sec-warn-badge" title="${escapeHtml(warns.join(" / "))}">⚠ 주의 ${warns.length}</span>`
         : "";
+      const editBtnHtml = sk.can_delete
+        ? `<button class="btn btn-xs btn-ghost edit-hub-btn" title="이 스킬 수정 (작성자/관리자)">수정</button>`
+        : "";
       const delBtnHtml = sk.can_delete
         ? `<button class="btn btn-xs btn-ghost delete-hub-btn" title="이 스킬 삭제 (작성자/관리자)">삭제</button>`
         : "";
@@ -2529,7 +2697,7 @@
               ${warnBadge}
             </div>
           </div>
-          <button class="like-btn ${sk.liked_by_me ? "liked" : ""}" title="좋아요 (OS whoami + KNOX ID 기준 1인 1회)">
+          <button class="like-btn ${sk.liked_by_me ? "liked" : ""}" data-like-id="${sk.id}" title="좋아요">
             ${ICONS.heart}
             <span>${sk.like_count}</span>
           </button>
@@ -2542,15 +2710,19 @@
             <span class="author-name">${escapeHtml(sk.author)}</span>
           </div>
           <div class="card-actions">
+            ${editBtnHtml}
             ${delBtnHtml}
             <button class="btn btn-xs preview-btn">미리보기</button>
             <button class="btn btn-xs btn-primary install-btn">내 PC에 받기</button>
           </div>
         </div>
       `;
-      card.querySelector(".like-btn").onclick = () => toggleLike(sk.id);
+      const likeBtnEl = card.querySelector(".like-btn");
+      likeBtnEl.onclick = () => toggleLike(sk.id, likeBtnEl);
       card.querySelector(".preview-btn").onclick = () => openPreviewModal(sk);
       card.querySelector(".install-btn").onclick = () => installHubSkillToLocal(sk);
+      const editBtn = card.querySelector(".edit-hub-btn");
+      if (editBtn) editBtn.onclick = () => openHubSkillEditor(sk);
       const delBtn = card.querySelector(".delete-hub-btn");
       if (delBtn) delBtn.onclick = () => deleteHubSkill(sk);
       const catBtn = card.querySelector(".cat-badge");
@@ -2572,45 +2744,132 @@
     });
   }
 
-  async function toggleLike(skillId) {
+  async function toggleLike(skillId, btnEl = null) {
     if (!relay.userId && !state.userConfig.knox_id) {
       showToast("좋아요는 로컬 에이전트 연결(whoami) 또는 KNOX ID 설정 후 이용할 수 있습니다.", true);
       openModal("installModal");
       return;
     }
-    const res = await fetch(`/api/skills/${skillId}/like`, {
-      method: "POST",
-      headers: apiHeaders(),
-      body: JSON.stringify({ user_id: relay.userId || state.userConfig.knox_id }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      showToast(err.detail || "좋아요 처리 실패", true);
-      return;
+    if (state.likingSkillIds.has(skillId)) return;
+    state.likingSkillIds.add(skillId);
+
+    // Optimistic immediate UI update (0ms feedback)
+    const hubItem = state.hubSkills.find((s) => s.id === skillId);
+    const topItem = state.top5Skills.find((s) => s.id === skillId);
+    const prevLiked = Boolean(hubItem ? hubItem.liked_by_me : topItem?.liked_by_me);
+    const prevCount = Number(hubItem ? hubItem.like_count : (topItem?.like_count || 0));
+    const nextLiked = !prevLiked;
+    const nextCount = Math.max(0, prevCount + (nextLiked ? 1 : -1));
+
+    const applyLikeVisual = (liked, count, animate = false) => {
+      if (hubItem) { hubItem.liked_by_me = liked; hubItem.like_count = count; }
+      if (topItem) { topItem.liked_by_me = liked; topItem.like_count = count; }
+      const targetBtn = btnEl || document.querySelector(`.like-btn[data-like-id="${skillId}"]`);
+      if (targetBtn) {
+        targetBtn.classList.toggle("liked", liked);
+        const cntSpan = targetBtn.querySelector("span");
+        if (cntSpan) cntSpan.textContent = String(count);
+        if (animate) {
+          targetBtn.classList.remove("like-pop");
+          void targetBtn.offsetWidth;
+          targetBtn.classList.add("like-pop");
+        }
+      }
+    };
+
+    applyLikeVisual(nextLiked, nextCount, true);
+
+    try {
+      const res = await fetch(`/api/skills/${skillId}/like`, {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({ user_id: relay.userId || state.userConfig.knox_id }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        applyLikeVisual(prevLiked, prevCount, false);
+        showToast(err.detail || "좋아요 처리 실패", true);
+        return;
+      }
+      const data = await res.json();
+      applyLikeVisual(Boolean(data.liked), Number(data.like_count ?? nextCount), false);
+      loadTop5().catch(() => {});
+    } catch (e) {
+      applyLikeVisual(prevLiked, prevCount, false);
+      showToast(`좋아요 처리 실패: ${e.message}`, true);
+    } finally {
+      state.likingSkillIds.delete(skillId);
     }
-    await Promise.all([loadHubSkills(), loadTop5()]);
+  }
+
+  function openHubSkillEditor(sk) {
+    if (!sk || !sk.id) return;
+    closeModal("previewModal");
+    openSkillEditor(
+      {
+        id: sk.id,
+        slug: sk.slug,
+        title: sk.title,
+        description: sk.description,
+        category: sk.category || "Default",
+        tags: sk.tags || [],
+        content_md: sk.content_md || "",
+        files: [],
+        isHubEdit: true,
+      },
+      `Skill Hub 스킬 수정 (/${sk.slug})`
+    );
   }
 
   async function deleteHubSkill(sk) {
     if (!sk || !sk.id) return;
     if (!confirm(`Skill Hub에서 '${sk.title}' (/${sk.slug}) 스킬을 영구 삭제할까요?`)) return;
-    const res = await fetch(`/api/skills/${sk.id}`, {
-      method: "DELETE",
-      headers: apiHeaders(),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      showToast(err.detail || "스킬 삭제 실패", true);
-      return;
-    }
+
+    const prevHub = [...state.hubSkills];
+    const prevTop5 = [...state.top5Skills];
+
+    // Optimistic immediate removal (0ms UI feedback)
     closeModal("previewModal");
+    state.hubSkills = prevHub.filter((item) => item.id !== sk.id);
+    state.top5Skills = prevTop5.filter((item) => item.id !== sk.id);
+    $("hubCountBadge").textContent = String(state.hubSkills.length);
+    renderHubCards();
+    renderTop5();
     showToast(`'${sk.title}' 스킬을 삭제했습니다.`);
-    await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
+
+    try {
+      const res = await fetch(`/api/skills/${sk.id}`, {
+        method: "DELETE",
+        headers: apiHeaders(),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "스킬 삭제 실패");
+      }
+      Promise.all([loadTop5(), loadHubCategories(), loadHubTags()]).catch(() => {});
+    } catch (e) {
+      // Rollback on failure
+      state.hubSkills = prevHub;
+      state.top5Skills = prevTop5;
+      $("hubCountBadge").textContent = String(state.hubSkills.length);
+      renderHubCards();
+      renderTop5();
+      showToast(e.message || "스킬 삭제 실패", true);
+    }
   }
 
   async function installHubSkillToLocal(sk) {
     const hasFiles = (sk.file_count || 0) > 0;
     if (relay.connected) {
+      const existing = (relay.localSkills || []).find(
+        (ls) =>
+          (ls.slug && sk.slug && ls.slug.toLowerCase() === sk.slug.toLowerCase()) ||
+          (ls.title && sk.title && ls.title.trim().toLowerCase() === sk.title.trim().toLowerCase())
+      );
+      if (existing) {
+        showToast(`이미 설치되어 있는 스킬입니다: '${existing.title || existing.slug}' (/${existing.slug})`, true);
+        return;
+      }
       try {
         if (hasFiles) {
           const res = await fetch(`/api/skills/${sk.id}?include_files=1`, { headers: apiHeaders() });
@@ -2619,15 +2878,19 @@
           const filesPayload = (full.files || [])
             .filter((f) => typeof f.content_b64 === "string")
             .map((f) => ({ path: f.path, content_b64: f.content_b64 }));
+          setLocalSkillCategory(full.slug, full.category || sk.category || "Default");
           await relay.saveLocalSkill(full.slug, full.content_md, filesPayload);
+          renderDefaultSkills();
           showToast(`'${full.slug}/' 폴더(부속 파일 ${filesPayload.length}개 포함)로 로컬 스킬에 저장했습니다.`);
           return;
         }
+        setLocalSkillCategory(sk.slug, sk.category || "Default");
         await relay.saveLocalSkill(sk.slug, sk.content_md);
+        renderDefaultSkills();
         showToast(`'${sk.slug}.md'를 내 PC 로컬 스킬에 저장했습니다.`);
         return;
       } catch (e) {
-        showToast(`로컬 저장 실패: ${e.message}`);
+        showToast(`로컬 저장 실패: ${e.message}`, true);
       }
     }
     if (hasFiles && sk.id) {
@@ -3114,6 +3377,9 @@
       if (raw === "load_skill") {
         return { key: "load_skill", icon: "📚", label: "load_skill", kind: "skill" };
       }
+      if (raw === "save_local_skill") {
+        return { key: "save_local_skill", icon: "📚", label: "save_local_skill", kind: "skill" };
+      }
       if (raw === "run_cmd") {
         return { key: "run_cmd", icon: "💻", label: "run_cmd", kind: "cmd" };
       }
@@ -3148,6 +3414,8 @@
       let brief = "";
       if (toolName === "load_skill") {
         brief = args?.slug ? (args.path ? `${args.slug}/${args.path}` : String(args.slug)) : "";
+      } else if (toolName === "save_local_skill") {
+        brief = args?.slug ? String(args.slug) : String(args?.title || "");
       } else if (toolName === "run_cmd") {
         brief = String(args?.command || "").replace(/\s+/g, " ").trim();
       } else if (toolName === "write_file" || toolName === "read_file" || toolName === "grep_file" || toolName === "list_dir") {
@@ -3692,6 +3960,16 @@
                 resultContent = JSON.stringify(localRes);
                 if (fnName === "install_hub_skill") {
                   showToast(`Hub 스킬 '${fnArgs.slug}'을 로컬에 설치했습니다.`);
+                } else if (fnName === "save_local_skill") {
+                  const savedSlug = localRes?.slug || fnArgs.slug || "";
+                  const fm = parseLocalSkillFrontmatter(fnArgs.content_md || "");
+                  const savedCat = fnArgs.category || fm.category || "Default";
+                  if (savedSlug) {
+                    setLocalSkillCategory(savedSlug, savedCat);
+                    renderDefaultSkills();
+                    renderLocalSkills(relay.localSkills || []);
+                  }
+                  showToast(`내 스킬 목록에 '${fnArgs.title || savedSlug}' (/${savedSlug}) [${savedCat}] 저장 완료!`);
                 } else if (fnName === "run_cmd") {
                   const submittedIds = window.HarnessRelay.extractSubmittedJobIds(
                     fnArgs.command || "",
@@ -4049,14 +4327,23 @@
   }
 
   function openSkillEditor(data = {}, titleText = "스킬 편집 & 저장") {
+    const isHubEdit = Boolean(data.isHubEdit && data.id);
+    state.editingHubSkillId = isHubEdit ? data.id : null;
     $("skillModalTitle").textContent = titleText;
     $("skTitle").value = data.title || "";
     $("skSlug").value = data.slug || "";
+    $("skSlug").readOnly = isHubEdit;
+    $("skSlug").classList.toggle("readonly-input", isHubEdit);
     $("skDesc").value = data.description || "";
     $("skCategory").value = data.category || state.hubCategoryFilter || "Default";
     $("skTags").value = (data.tags || []).join(", ");
     $("skContent").value = data.content_md || "";
     $("skAuthorLabel").textContent = relay.userId || state.userConfig.knox_id || "미연결";
+    const filesBox = document.querySelector("#skillModal .editor-files-box");
+    const shareOpts = document.querySelector("#skillModal .share-options");
+    if (filesBox) filesBox.classList.toggle("hidden", isHubEdit);
+    if (shareOpts) shareOpts.classList.toggle("hidden", isHubEdit);
+    $("saveSkillBtn").textContent = isHubEdit ? "수정 저장" : "저장하기";
     refreshCategoryDatalist();
     state.editorFiles = Array.isArray(data.files)
       ? data.files.map((f) => ({
@@ -4431,6 +4718,10 @@
       showToast("Skill화할 대화 내용이 없습니다.", true);
       return;
     }
+    if (state.sending) {
+      showToast("응답 생성이 끝난 뒤 Skill화를 진행해 주세요.", true);
+      return;
+    }
     const sess = getActiveSession();
     const detectedTech = detectActiveTechForExtraction();
     $("exSkillTitle").value = (sess?.title && sess.title !== "새 세션") ? sess.title.replace(/…$/, "") : "";
@@ -4442,21 +4733,16 @@
     $("unlockExSkillTechBtn").classList.remove("hidden");
     refreshCategoryDatalist();
     $("exSkillPurpose").value = "";
-    $("exShareHubCheck").checked = false;
-    $("exSkillStatus").classList.add("hidden");
     setExtractSkillError("");
     openModal("extractSkillModal");
     setTimeout(() => $("exSkillTitle").focus(), 40);
   }
 
-  let extractingSkill = false;
   async function runExtractAndRegisterSkill(e) {
     e.preventDefault();
-    if (extractingSkill) return;
     const title = $("exSkillTitle").value.trim();
     const techName = $("exSkillTech").value.trim() || "Default";
     const purpose = $("exSkillPurpose").value.trim();
-    const shareHub = $("exShareHubCheck").checked;
     setExtractSkillError("");
 
     if (!title) {
@@ -4470,87 +4756,26 @@
       return;
     }
 
-    const submitBtn = $("runExtractSkillBtn");
-    const statusBox = $("exSkillStatus");
-    const statusTxt = $("exSkillStatusText");
-    const prevBtnText = submitBtn.textContent;
-    extractingSkill = true;
-    submitBtn.disabled = true;
-    submitBtn.textContent = "생성 중...";
-    statusTxt.textContent = "LLM이 대화를 분석해 SKILL.md를 생성하는 중...";
-    statusBox.classList.remove("hidden");
+    const suggestedSlug = slugifyClient(title);
+    const skillPrompt = [
+      "지금까지의 대화 내용을 재사용 가능한 표준 `SKILL.md`로 Skill화해 주세요.",
+      "",
+      `- **Skill 제목**: ${title}`,
+      `- **Tech명 (category)**: ${techName}`,
+      `- **Skill화 취지**: ${purpose}`,
+      `- **권장 슬러그**: \`${suggestedSlug}\``,
+      "",
+      "**진행 규칙:**",
+      "1. 스킬로 정제하기 전에 추가로 확인이 필요한 조건·예외·옵션이 있다면 먼저 나에게 질문해 주세요.",
+      "2. 추가 질문이 없거나 확인이 끝나면, 개인 경로(`/user/...`)·내부 IP·시크릿을 `<WORKSPACE_PATH>`, `<INTERNAL_HOST>`, `<SECRET>`으로 마스킹하고 YAML frontmatter(`name`, `title`, `description`, `category: " + techName + "`, `tags`)를 포함한 완성된 `SKILL.md`를 작성하세요.",
+      relay.connected
+        ? "3. 작성이 완료되면 반드시 `save_local_skill` 툴을 호출해 내 로컬 스킬 목록(`~/.agent-harness/skills/`)에 바로 저장하고, 저장된 슬러그와 핵심 요약만 간결하게 안내해 주세요."
+        : "3. 현재 로컬 에이전트가 미연결 상태이므로 완성된 `SKILL.md` 전체를 마크다운 코드 블록으로 출력해 주세요.",
+    ].join("\n");
 
-    try {
-      const res = await fetch("/api/skills/extract", {
-        method: "POST",
-        headers: apiHeaders(),
-        body: JSON.stringify({
-          messages: state.messages,
-          user_id: relay.userId || state.userConfig.knox_id || "",
-          title,
-          category: techName,
-          purpose,
-          model: $("modelSelect") ? $("modelSelect").value : "",
-        }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || `Skill 생성 실패 (${res.status})`);
-      }
-      const data = await res.json();
-
-      // If sharing to Hub is requested, check/upload to Hub (enforces per-Tech duplicate name prevention)
-      let hubShared = false;
-      if (shareHub) {
-        if (!relay.userId && !state.userConfig.knox_id) {
-          throw new Error("공용 Skill Hub 공유는 로컬 에이전트 연결 또는 KNOX ID 설정이 필요합니다.");
-        }
-        statusTxt.textContent = "공용 Skill Hub에 등록하는 중...";
-        const hubRes = await fetch("/api/skills", {
-          method: "POST",
-          headers: apiHeaders(),
-          body: JSON.stringify({
-            slug: data.slug,
-            title: data.title || title,
-            description: data.description || purpose.slice(0, 160),
-            category: techName,
-            tags: data.tags || [],
-            content_md: data.content_md,
-            author: relay.userId || state.userConfig.knox_id,
-            files: [],
-          }),
-        });
-        if (!hubRes.ok) {
-          const err = await hubRes.json().catch(() => ({}));
-          throw new Error(err.detail || "공용 Skill Hub 등록 실패");
-        }
-        hubShared = true;
-        await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
-      }
-
-      if (relay.connected) {
-        statusTxt.textContent = "내 로컬 스킬 목록에 등록하는 중...";
-        await relay.saveLocalSkill(data.slug, data.content_md);
-        closeModal("extractSkillModal");
-        showToast(
-          hubShared
-            ? `내 스킬 목록(/${data.slug}) 및 Skill Hub [${techName}]에 등록 완료!`
-            : `내 스킬 목록에 '${data.title}' (/${data.slug}) 등록 완료!`
-        );
-      } else {
-        closeModal("extractSkillModal");
-        openSkillEditor(data, "생성된 Skill 검토 (로컬 에이전트 미연결)");
-        showToast("로컬 에이전트 미연결 상태라 편집창으로 열었습니다. 연결 후 바로 저장하거나 다운로드할 수 있습니다.");
-      }
-    } catch (err) {
-      setExtractSkillError(err.message || "Skill 생성 중 오류가 발생했습니다.");
-      showToast(err.message || "Skill 생성 실패", true);
-    } finally {
-      extractingSkill = false;
-      submitBtn.disabled = false;
-      submitBtn.textContent = prevBtnText;
-      statusBox.classList.add("hidden");
-    }
+    closeModal("extractSkillModal");
+    switchTab("chat");
+    await sendChatMessage(skillPrompt);
   }
 
   async function saveSkillFromModal() {
@@ -4564,9 +4789,36 @@
     const shareHub = $("skShareHub").checked;
 
     if (!title || !description || !content_md) {
-      showToast("제목, 설명, 본문을 모두 입력해 주세요.");
+      showToast("제목, 설명, 본문을 모두 입력해 주세요.", true);
       return;
     }
+
+    // Hub Edit Mode (PUT /api/skills/{id})
+    if (state.editingHubSkillId) {
+      const editId = state.editingHubSkillId;
+      const res = await fetch(`/api/skills/${editId}`, {
+        method: "PUT",
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          title,
+          description,
+          category,
+          tags,
+          content_md,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.detail || "스킬 수정 실패", true);
+        return;
+      }
+      state.editingHubSkillId = null;
+      closeModal("skillModal");
+      showToast(`'${title}' 스킬을 수정했습니다.`);
+      await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
+      return;
+    }
+
     if (!saveLocal && !shareHub) {
       showToast("로컬 저장 또는 공용 Skill Hub 공유 중 하나 이상을 선택해 주세요.");
       return;
@@ -4615,7 +4867,9 @@
                 .map((f) => ({ path: f.path, content_b64: f.content_b64 }));
             }
           }
+          setLocalSkillCategory(created.slug, created.category || category || "Default");
           await relay.saveLocalSkill(created.slug, created.content_md, localFilesPayload);
+          renderDefaultSkills();
         } catch (e) {
           showToast(`Hub 공유 완료 (로컬 저장 실패: ${e.message})`);
         }
@@ -4644,7 +4898,9 @@
         );
       } else {
         try {
+          setLocalSkillCategory(safeSlug, category || "Default");
           await relay.saveLocalSkill(safeSlug, fullLocalMd, filesPayload);
+          renderDefaultSkills();
           showToast(
             filesPayload.length > 0
               ? `'${safeSlug}/' 폴더(부속 파일 ${filesPayload.length}개 포함)로 로컬 스킬에 저장했습니다.`
@@ -4730,6 +4986,12 @@
         warnEl.classList.add("hidden");
       }
     }
+    const editBtn = $("previewEditHubBtn");
+    if (editBtn) {
+      const showEdit = Boolean(!sk.isLocal && !sk.isDefault && sk.id && sk.can_delete);
+      editBtn.classList.toggle("hidden", !showEdit);
+      editBtn.onclick = showEdit ? () => openHubSkillEditor(sk) : null;
+    }
     const delBtn = $("previewDeleteHubBtn");
     if (delBtn) {
       const showDel = Boolean(!sk.isLocal && !sk.isDefault && sk.id && sk.can_delete);
@@ -4814,6 +5076,7 @@
   function closeModal(id) {
     $(id).classList.add("hidden");
     if (id === "installModal") stopAutoPolling();
+    if (id === "skillModal") state.editingHubSkillId = null;
   }
 
   function switchTab(name) {
@@ -4952,7 +5215,9 @@
     openModal("skillPopupModal");
     loadDefaultSkills();
     loadTop5();
-    if (relay.connected) relay.refreshLocalSkills();
+    if (relay.connected) {
+      relay.refreshLocalSkills().then(() => hydrateLocalSkillCategories()).catch(() => {});
+    }
   };
   $("refreshDefaultSkillsBtn").onclick = loadDefaultSkills;
   $("toggleAllSkillCatsBtn").onclick = toggleAllSkillCategories;
@@ -5336,6 +5601,7 @@
     loadPowerPreferences();
     loadWorkspacesState();
     loadTrackedSchedulerJobs();
+    loadLocalSkillCategories();
     const activeWs = getActiveWorkspace();
     const activeSess = getActiveSession();
     if (activeWs && activeSess) {

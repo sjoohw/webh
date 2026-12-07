@@ -183,6 +183,14 @@ class SkillCreateRequest(BaseModel):
     files: List[SkillFileInput] = Field(default_factory=list)
 
 
+class SkillUpdateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    description: str = Field(..., min_length=1, max_length=1000)
+    content_md: str = Field(..., min_length=1)
+    category: Optional[str] = "Default"
+    tags: List[str] = Field(default_factory=list)
+
+
 class LikeRequest(BaseModel):
     user_id: Optional[str] = None
 
@@ -579,6 +587,81 @@ def get_skill(
         raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
     item["can_delete"] = _can_delete_skill(item, settings, x_agent_user, x_knox_id)
     return item
+
+
+@router.put("/{skill_id}")
+def update_skill(
+    request: Request,
+    skill_id: int,
+    payload: SkillUpdateRequest,
+    x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Update an existing Skill Hub item (strictly verified via OS whoami / X-Agent-User)."""
+    os_user = _clean_optional_identity(x_agent_user)
+    if not os_user:
+        raise HTTPException(
+            status_code=401,
+            detail="스킬 수정은 로컬 에이전트 연결(OS whoami 확인) 후 작성자 본인 또는 관리자만 가능합니다.",
+        )
+    db = _get_db(request)
+    settings = _get_settings(request)
+    existing = db.get_skill(skill_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
+    if not _can_delete_skill(existing, settings, os_user):
+        raise HTTPException(
+            status_code=403,
+            detail="작성자 본인 또는 Skill Hub 관리자(whoami)만 이 스킬을 수정할 수 있습니다.",
+        )
+    if len(payload.content_md.encode("utf-8")) > settings.skill_content_max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"SKILL.md 본문 크기가 제한({_format_mb(settings.skill_content_max_bytes)})을 초과했습니다.",
+        )
+
+    meta, body = parse_frontmatter(payload.content_md)
+    raw_tags = payload.tags or meta.get("tags") or []
+    tags = [str(t).strip()[:32] for t in raw_tags if str(t).strip()][: settings.skill_max_tags]
+    category = normalize_category(payload.category or meta.get("category") or existing.get("category") or "Default")
+    masked_body = mask_sensitive_paths(body if meta else payload.content_md)
+    full_md = build_skill_md(
+        slug=existing["slug"],
+        title=payload.title.strip(),
+        description=payload.description.strip(),
+        category=category,
+        tags=tags,
+        author=existing["author"],
+        body=masked_body,
+        version=meta.get("version") or "1.0",
+    )
+
+    existing_files = db.get_skill_files_raw(skill_id)
+    block_reasons, security_warnings = scan_skill_content(full_md, existing_files)
+    if block_reasons:
+        raise HTTPException(
+            status_code=400,
+            detail=f"보안 정책상 수정이 차단되었습니다: {'; '.join(block_reasons[:3])}",
+        )
+
+    try:
+        updated = db.update_skill(
+            skill_id,
+            title=payload.title.strip(),
+            description=payload.description.strip(),
+            content_md=full_md,
+            category=category,
+            tags=tags,
+            security_warnings=security_warnings,
+            user_id=os_user,
+            knox_id=x_knox_id,
+        )
+    except DuplicateSkillError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
+    updated["can_delete"] = True
+    return updated
 
 
 @router.delete("/{skill_id}")

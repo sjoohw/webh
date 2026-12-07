@@ -452,7 +452,7 @@
         <section class="default-skills-section">
           <div class="section-head">
             <div class="section-title-group">
-              <h3>SERVER SKILLS (Default · Tech 카테고리)</h3>
+              <h3>SKILLS BY CATEGORY (Default · Tech)</h3>
               <span id="defaultSkillsCount" class="count-pill">0/0</span>
             </div>
             <div class="default-skills-head-actions">
@@ -674,6 +674,7 @@
         <pre id="previewContent" class="preview-pre"></pre>
       </div>
       <div class="modal-footer">
+        <button id="previewEditHubBtn" class="btn hidden">수정</button>
         <button id="previewDeleteHubBtn" class="btn btn-danger hidden">삭제</button>
         <button id="previewOpenGeditBtn" class="btn hidden">gedit으로 열기</button>
         <button id="previewDownloadMdBtn" class="btn btn-ghost">.md 파일 다운로드</button>
@@ -770,7 +771,7 @@
       <div class="modal-header">
         <div>
           <h2 id="extractSkillModalTitle">현재 대화 Skill화</h2>
-          <p class="modal-sub">제목과 취지를 입력하면 LLM이 대화를 정제해 내 스킬 목록에 바로 등록합니다.</p>
+          <p class="modal-sub">제목·Tech명·취지를 입력하면 현재 대화 세션에서 LLM과 소통하며 Skill을 만들고 내 목록에 저장합니다.</p>
         </div>
         <button class="btn-icon modal-close" data-close="extractSkillModal" aria-label="닫기">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -793,19 +794,11 @@
             <span>Skill화 취지 <span class="req-mark">*</span></span>
             <textarea id="exSkillPurpose" rows="4" placeholder="이 대화를 어떤 목적/상황에서 재사용할지, 꼭 포함해야 할 핵심 절차나 옵션을 적어 주세요." required></textarea>
           </label>
-          <label class="checkbox-label extract-hub-opt">
-            <input id="exShareHubCheck" type="checkbox" />
-            <span>공용 Skill Hub에도 함께 공유 (같은 Tech 내 중복 이름 불가)</span>
-          </label>
-          <div id="exSkillStatus" class="extract-status hidden">
-            <span class="spinner"></span>
-            <span id="exSkillStatusText">LLM이 스킬을 생성하는 중...</span>
-          </div>
           <div id="exSkillError" class="add-ws-error hidden" role="alert"></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close="extractSkillModal">취소</button>
-          <button type="submit" id="runExtractSkillBtn" class="btn btn-primary">Skill 생성 및 내 목록에 등록</button>
+          <button type="submit" id="runExtractSkillBtn" class="btn btn-primary">대화에서 Skill화 시작</button>
         </div>
       </form>
     </div>

@@ -6,13 +6,14 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from server.config import Settings, get_settings
 from server.db import SkillDB
 from server.llm import LLMClient
 from server.routers import chat, skills
+from server.security import SlidingWindowLimiter
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "web" / "static"
@@ -26,6 +27,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.settings = cfg
     app.state.db = SkillDB(cfg.db_path)
     app.state.llm = LLMClient(cfg)
+    app.state.rate_limiter = SlidingWindowLimiter()
 
     @app.middleware("http")
     async def add_csp_headers(request: Request, call_next):
@@ -38,6 +40,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:*; "
             "img-src 'self' data:;"
         )
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
         return response
 
     app.include_router(skills.router)
@@ -119,7 +123,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         index_file = STATIC_DIR / "index.html"
         if not index_file.exists():
             raise HTTPException(status_code=404, detail="Web UI index.html not found")
-        return FileResponse(str(index_file))
+        html = index_file.read_text(encoding="utf-8")
+        for asset in ("styles.css", "relay.js", "app.js"):
+            p = STATIC_DIR / asset
+            if p.exists():
+                ver = int(p.stat().st_mtime)
+                html = html.replace(f"/static/{asset}", f"/static/{asset}?v={ver}")
+        return HTMLResponse(html)
 
     return app
 

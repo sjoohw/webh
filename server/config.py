@@ -72,6 +72,17 @@ def _parse_local_mcp_servers(raw: str) -> List[Dict[str, Any]]:
     return servers
 
 
+def _parse_csv_set(raw: str) -> List[str]:
+    out: List[str] = []
+    seen = set()
+    for part in (raw or "").split(","):
+        s = part.strip()
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            out.append(s)
+    return out
+
+
 @dataclass
 class Settings:
     # Internal OpenAI-compatible LLM endpoint
@@ -152,6 +163,37 @@ class Settings:
     )
     skill_zip_max_files: int = field(
         default_factory=lambda: int(os.getenv("SKILL_ZIP_MAX_FILES", "50"))
+    )
+
+    # Skill Hub abuse-prevention & moderation settings
+    skill_hub_admins: List[str] = field(
+        default_factory=lambda: _parse_csv_set(
+            os.getenv("SKILL_HUB_ADMINS") or os.getenv("ADMIN_USERS") or ""
+        )
+    )
+    skill_content_max_bytes: int = field(
+        default_factory=lambda: int(os.getenv("SKILL_CONTENT_MAX_BYTES", str(200 * 1024)))
+    )
+    skill_max_tags: int = field(
+        default_factory=lambda: int(os.getenv("SKILL_MAX_TAGS", "12"))
+    )
+    skill_hub_max_total: int = field(
+        default_factory=lambda: int(os.getenv("SKILL_HUB_MAX_TOTAL", "2000"))
+    )
+    skill_hub_max_db_mb: int = field(
+        default_factory=lambda: int(os.getenv("SKILL_HUB_MAX_DB_MB", "500"))
+    )
+    skill_upload_rate_limit: int = field(
+        default_factory=lambda: int(os.getenv("SKILL_UPLOAD_RATE_LIMIT", "10"))
+    )
+    skill_upload_rate_window_sec: int = field(
+        default_factory=lambda: int(os.getenv("SKILL_UPLOAD_RATE_WINDOW_SEC", "600"))
+    )
+    skill_upload_ip_rate_limit: int = field(
+        default_factory=lambda: int(os.getenv("SKILL_UPLOAD_IP_RATE_LIMIT", "60"))
+    )
+    skill_like_rate_limit: int = field(
+        default_factory=lambda: int(os.getenv("SKILL_LIKE_RATE_LIMIT", "30"))
     )
 
     def model_endpoint(self, model_id: str = "") -> Tuple[str, str]:

@@ -22,22 +22,27 @@ PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS skills (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    slug        TEXT NOT NULL UNIQUE,
-    title       TEXT NOT NULL,
-    description TEXT NOT NULL,
-    content_md  TEXT NOT NULL,
-    category    TEXT NOT NULL DEFAULT 'Default',
-    tags        TEXT NOT NULL DEFAULT '[]',
-    author      TEXT NOT NULL,
-    like_count  INTEGER NOT NULL DEFAULT 0,
-    created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug              TEXT NOT NULL UNIQUE,
+    title             TEXT NOT NULL,
+    description       TEXT NOT NULL,
+    content_md        TEXT NOT NULL,
+    category          TEXT NOT NULL DEFAULT 'Default',
+    tags              TEXT NOT NULL DEFAULT '[]',
+    author            TEXT NOT NULL,
+    author_os_user    TEXT NOT NULL DEFAULT '',
+    author_knox_id    TEXT NOT NULL DEFAULT '',
+    security_warnings TEXT NOT NULL DEFAULT '[]',
+    like_count        INTEGER NOT NULL DEFAULT 0,
+    created_at        DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at        DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS skill_likes (
     skill_id    INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
     user_id     TEXT NOT NULL,
+    os_user     TEXT NOT NULL DEFAULT '',
+    knox_id     TEXT NOT NULL DEFAULT '',
     created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (skill_id, user_id)
 );
@@ -96,6 +101,10 @@ def normalize_category(raw: Optional[str]) -> str:
     return cleaned
 
 
+class DuplicateSkillError(ValueError):
+    """Raised when a skill with the same title or slug already exists in the same category/Tech."""
+
+
 def _escape_like(val: str) -> str:
     return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -132,10 +141,40 @@ class SkillDB:
     def _init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(CORE_SCHEMA_SQL)
-            # Auto-migrate older SQLite DBs created before category column existed
-            cols = {r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()}
-            if "category" not in cols:
-                conn.execute("ALTER TABLE skills ADD COLUMN category TEXT NOT NULL DEFAULT 'Default'")
+            # Auto-migrate older SQLite DBs cleanly
+            skill_cols = {r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()}
+            for col_name, col_def in (
+                ("category", "TEXT NOT NULL DEFAULT 'Default'"),
+                ("author_os_user", "TEXT NOT NULL DEFAULT ''"),
+                ("author_knox_id", "TEXT NOT NULL DEFAULT ''"),
+                ("security_warnings", "TEXT NOT NULL DEFAULT '[]'"),
+            ):
+                if col_name not in skill_cols:
+                    conn.execute(f"ALTER TABLE skills ADD COLUMN {col_name} {col_def}")
+
+            like_cols = {r["name"] for r in conn.execute("PRAGMA table_info(skill_likes)").fetchall()}
+            for col_name, col_def in (
+                ("os_user", "TEXT NOT NULL DEFAULT ''"),
+                ("knox_id", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in like_cols:
+                    conn.execute(f"ALTER TABLE skill_likes ADD COLUMN {col_name} {col_def}")
+
+            try:
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_skill_likes_os_user "
+                    "ON skill_likes(skill_id, lower(os_user)) WHERE os_user != ''"
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_skill_likes_knox_id "
+                    "ON skill_likes(skill_id, lower(knox_id)) WHERE knox_id != ''"
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_skills_category_title "
+                    "ON skills(lower(category), lower(trim(title)))"
+                )
+            except sqlite3.OperationalError:
+                pass
             try:
                 conn.executescript(FTS5_SCHEMA_SQL)
                 self._has_fts5 = True
@@ -163,6 +202,7 @@ class SkillDB:
         tags = cls._parse_tags(row["tags"])
         keys = row.keys()
         category = normalize_category(row["category"]) if "category" in keys else "Default"
+        warnings = cls._parse_tags(row["security_warnings"]) if "security_warnings" in keys else []
         d = {
             "id": row["id"],
             "slug": row["slug"],
@@ -172,6 +212,9 @@ class SkillDB:
             "category": category,
             "tags": tags,
             "author": row["author"],
+            "author_os_user": row["author_os_user"] if "author_os_user" in keys else "",
+            "author_knox_id": row["author_knox_id"] if "author_knox_id" in keys else "",
+            "security_warnings": warnings,
             "like_count": row["like_count"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -180,11 +223,27 @@ class SkillDB:
             d["liked_by_me"] = row["id"] in liked_ids
         return d
 
-    def _get_user_liked_ids(self, conn: sqlite3.Connection, user_id: Optional[str]) -> set:
-        if not user_id:
+    def _get_user_liked_ids(
+        self,
+        conn: sqlite3.Connection,
+        user_id: Optional[str] = None,
+        knox_id: Optional[str] = None,
+    ) -> set:
+        os_u = (user_id or "").strip().lower()
+        knox_u = (knox_id or "").strip().lower()
+        conds: List[str] = []
+        params: List[Any] = []
+        if os_u:
+            conds.append("lower(os_user) = ? OR lower(user_id) = ?")
+            params.extend([os_u, os_u])
+        if knox_u:
+            conds.append("lower(knox_id) = ? OR lower(user_id) = ?")
+            params.extend([knox_u, knox_u])
+        if not conds:
             return set()
         rows = conn.execute(
-            "SELECT skill_id FROM skill_likes WHERE user_id = ?", (user_id,)
+            f"SELECT DISTINCT skill_id FROM skill_likes WHERE {' OR '.join(conds)}",
+            params,
         ).fetchall()
         return {r["skill_id"] for r in rows}
 
@@ -231,6 +290,9 @@ class SkillDB:
         tags: List[str],
         author: str,
         category: str = "Default",
+        author_os_user: str = "",
+        author_knox_id: str = "",
+        security_warnings: Optional[List[str]] = None,
         files: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         base_slug = slugify(slug or title)
@@ -243,26 +305,51 @@ class SkillDB:
                 seen.add(ts.lower())
                 clean_tags.append(ts)
         tags_json = json.dumps(clean_tags, ensure_ascii=False)
+        warn_json = json.dumps(list(security_warnings or []), ensure_ascii=False)
         with self.connect(immediate=True) as conn:
+            clean_title = title.strip()
+            dup = conn.execute(
+                """
+                SELECT id, title, slug FROM skills
+                WHERE lower(category) = lower(?)
+                  AND (lower(trim(title)) = lower(?) OR lower(slug) = lower(?))
+                LIMIT 1
+                """,
+                (clean_category, clean_title, base_slug),
+            ).fetchone()
+            if dup:
+                raise DuplicateSkillError(
+                    f"카테고리 '{clean_category}' 내에 동일한 이름의 스킬('{dup['title']}')이 이미 존재합니다. 다른 스킬 이름을 입력해 주세요."
+                )
+
             candidate = base_slug
-            suffix = 2
-            while conn.execute("SELECT 1 FROM skills WHERE slug = ?", (candidate,)).fetchone():
-                candidate = f"{base_slug}-{suffix}"
-                suffix += 1
+            if conn.execute("SELECT 1 FROM skills WHERE slug = ?", (candidate,)).fetchone():
+                prefixed = slugify(f"{clean_category}-{base_slug}")
+                candidate = prefixed if not conn.execute("SELECT 1 FROM skills WHERE slug = ?", (prefixed,)).fetchone() else base_slug
+                suffix = 2
+                while conn.execute("SELECT 1 FROM skills WHERE slug = ?", (candidate,)).fetchone():
+                    candidate = f"{prefixed}-{suffix}"
+                    suffix += 1
 
             cur = conn.execute(
                 """
-                INSERT INTO skills (slug, title, description, content_md, category, tags, author)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO skills (
+                    slug, title, description, content_md, category, tags,
+                    author, author_os_user, author_knox_id, security_warnings
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     candidate,
-                    title.strip(),
+                    clean_title,
                     description.strip(),
                     content_md,
                     clean_category,
                     tags_json,
                     author.strip(),
+                    (author_os_user or "").strip(),
+                    (author_knox_id or "").strip(),
+                    warn_json,
                 ),
             )
             skill_id = cur.lastrowid
@@ -286,18 +373,29 @@ class SkillDB:
             self._attach_files_meta(conn, [item], include_contents=False)
             return item
 
+    def count_skills(self) -> int:
+        with self.connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM skills").fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def delete_skill(self, skill_id: int) -> bool:
+        with self.connect(immediate=True) as conn:
+            cur = conn.execute("DELETE FROM skills WHERE id = ?", (skill_id,))
+            return cur.rowcount > 0
+
     def get_skill(
         self,
         skill_id: int,
         user_id: Optional[str] = None,
         *,
+        knox_id: Optional[str] = None,
         include_file_contents: bool = False,
     ) -> Optional[Dict[str, Any]]:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()
             if not row:
                 return None
-            liked_ids = self._get_user_liked_ids(conn, user_id)
+            liked_ids = self._get_user_liked_ids(conn, user_id, knox_id)
             item = self._row_to_dict(row, liked_ids=liked_ids)
             self._attach_files_meta(conn, [item], include_contents=include_file_contents)
             return item
@@ -418,6 +516,7 @@ class SkillDB:
         sort: str = "recent",
         limit: int = 50,
         user_id: Optional[str] = None,
+        knox_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         order_clause = (
             "s.like_count DESC, s.created_at DESC, s.id DESC"
@@ -429,7 +528,7 @@ class SkillDB:
         sql_limit = limit if (not clean_tag or self._has_json1) else max(limit * 3, 200)
 
         with self.connect() as conn:
-            liked_ids = self._get_user_liked_ids(conn, user_id)
+            liked_ids = self._get_user_liked_ids(conn, user_id, knox_id)
             q = (query or "").strip()
             params: List[Any] = []
 
@@ -484,33 +583,80 @@ class SkillDB:
             rows = conn.execute(sql, params).fetchall()
             return self._finalize_rows(conn, rows, liked_ids, clean_tag, limit)
 
-    def get_top5(self, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        return self.list_skills(sort="popular", limit=5, user_id=user_id)
+    def get_top5(
+        self,
+        user_id: Optional[str] = None,
+        knox_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        return self.list_skills(sort="popular", limit=5, user_id=user_id, knox_id=knox_id)
 
-    def toggle_like(self, skill_id: int, user_id: str) -> Optional[Tuple[bool, int]]:
-        """Atomically toggle a user's like on a skill using BEGIN IMMEDIATE."""
-        uid = user_id.strip()
+    def toggle_like(
+        self,
+        skill_id: int,
+        user_id: str = "",
+        *,
+        os_user: str = "",
+        knox_id: str = "",
+    ) -> Optional[Tuple[str, bool, int]]:
+        """Atomically toggle a like with dual-identity deduplication (OS whoami AND KNOX ID).
+
+        Returns (status, liked, like_count) where status is 'liked', 'unliked', or 'conflict'.
+        """
+        os_u = (os_user or "").strip()
+        knox_u = (knox_id or "").strip()
+        fb_u = (user_id or "").strip()
+        if not os_u and not knox_u:
+            os_u = fb_u
+        primary_uid = os_u or knox_u or fb_u
+        if not primary_uid:
+            return None
+
         with self.connect(immediate=True) as conn:
-            exists = conn.execute("SELECT id FROM skills WHERE id = ?", (skill_id,)).fetchone()
+            exists = conn.execute("SELECT id, like_count FROM skills WHERE id = ?", (skill_id,)).fetchone()
             if not exists:
                 return None
 
-            existing_like = conn.execute(
-                "SELECT 1 FROM skill_likes WHERE skill_id = ? AND user_id = ?",
-                (skill_id, uid),
-            ).fetchone()
+            conds: List[str] = []
+            params: List[Any] = [skill_id]
+            if os_u:
+                conds.append("(os_user != '' AND lower(os_user) = lower(?)) OR lower(user_id) = lower(?)")
+                params.extend([os_u, os_u])
+            if knox_u:
+                conds.append("(knox_id != '' AND lower(knox_id) = lower(?)) OR lower(user_id) = lower(?)")
+                params.extend([knox_u, knox_u])
 
-            if existing_like:
-                conn.execute(
-                    "DELETE FROM skill_likes WHERE skill_id = ? AND user_id = ?",
-                    (skill_id, uid),
-                )
+            matched = conn.execute(
+                f"SELECT user_id, os_user, knox_id FROM skill_likes WHERE skill_id = ? AND ({' OR '.join(conds)})",
+                params,
+            ).fetchall()
+
+            if matched:
+                # Detect identity spoofing conflict (e.g. same OS whoami with a different KNOX ID, or vice versa)
+                for r in matched:
+                    row_os = (r["os_user"] or "").strip()
+                    row_knox = (r["knox_id"] or "").strip()
+                    if row_os and os_u and row_os.lower() != os_u.lower():
+                        return "conflict", True, int(exists["like_count"])
+                    if row_knox and knox_u and row_knox.lower() != knox_u.lower():
+                        return "conflict", True, int(exists["like_count"])
+
+                # Same user toggling their own like OFF
+                for r in matched:
+                    conn.execute(
+                        "DELETE FROM skill_likes WHERE skill_id = ? AND user_id = ?",
+                        (skill_id, r["user_id"]),
+                    )
+                status = "unliked"
                 liked = False
             else:
                 conn.execute(
-                    "INSERT OR IGNORE INTO skill_likes (skill_id, user_id) VALUES (?, ?)",
-                    (skill_id, uid),
+                    """
+                    INSERT INTO skill_likes (skill_id, user_id, os_user, knox_id)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (skill_id, primary_uid, os_u, knox_u),
                 )
+                status = "liked"
                 liked = True
 
             count_row = conn.execute(
@@ -521,4 +667,4 @@ class SkillDB:
                 "UPDATE skills SET like_count = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                 (new_count, skill_id),
             )
-            return liked, new_count
+            return status, liked, new_count

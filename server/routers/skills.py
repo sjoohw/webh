@@ -17,9 +17,10 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from server.config import Settings
-from server.db import SkillDB, normalize_category, slugify
+from server.db import DuplicateSkillError, SkillDB, normalize_category, slugify
 from server.default_skills import list_default_skill_catalog, read_default_skill
 from server.llm import LLMClient, LLMClientError
+from server.security import SlidingWindowLimiter, scan_skill_content
 
 router = APIRouter(prefix="/api/skills", tags=["skills"])
 
@@ -189,6 +190,10 @@ class LikeRequest(BaseModel):
 class ExtractRequest(BaseModel):
     messages: List[Dict[str, Any]] = Field(default_factory=list)
     user_id: Optional[str] = None
+    title: Optional[str] = None
+    category: Optional[str] = None
+    purpose: Optional[str] = None
+    model: Optional[str] = None
 
 
 class ParseMdRequest(BaseModel):
@@ -206,6 +211,74 @@ def _get_llm(request: Request) -> LLMClient:
 
 def _get_settings(request: Request) -> Settings:
     return request.app.state.settings
+
+
+_FALLBACK_LIMITER = SlidingWindowLimiter()
+
+
+def _get_limiter(request: Request) -> SlidingWindowLimiter:
+    return getattr(request.app.state, "rate_limiter", _FALLBACK_LIMITER)
+
+
+def _client_ip(request: Request) -> str:
+    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if xff:
+        return xff
+    return request.client.host if request.client and request.client.host else "unknown"
+
+
+def _clean_optional_identity(raw: Optional[str]) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if not _USER_ID_RE.match(val):
+        raise HTTPException(
+            status_code=400,
+            detail="유효하지 않은 계정명/KNOX ID 형식입니다.",
+        )
+    return val
+
+
+def _is_admin(settings: Settings, os_user: Optional[str], knox_id: Optional[str]) -> bool:
+    admins = {a.lower() for a in (settings.skill_hub_admins or []) if a}
+    if not admins:
+        return False
+    for ident in (os_user, knox_id):
+        if ident and ident.strip().lower() in admins:
+            return True
+    return False
+
+
+def _can_delete_skill(
+    skill: Dict[str, Any],
+    settings: Settings,
+    os_user: Optional[str],
+    knox_id: Optional[str],
+) -> bool:
+    if _is_admin(settings, os_user, knox_id):
+        return True
+    viewer_ids = {
+        s.strip().lower() for s in (os_user, knox_id) if s and s.strip()
+    }
+    if not viewer_ids:
+        return False
+    author_ids = {
+        str(skill.get(k) or "").strip().lower()
+        for k in ("author", "author_os_user", "author_knox_id")
+        if str(skill.get(k) or "").strip()
+    }
+    return bool(viewer_ids & author_ids)
+
+
+def _annotate_permissions(
+    items: List[Dict[str, Any]],
+    settings: Settings,
+    os_user: Optional[str],
+    knox_id: Optional[str],
+) -> List[Dict[str, Any]]:
+    for it in items:
+        it["can_delete"] = _can_delete_skill(it, settings, os_user, knox_id)
+    return items
 
 
 def _prepare_validated_files(
@@ -313,12 +386,21 @@ def list_skills(
     sort: str = Query(default="recent"),
     limit: int = Query(default=50, ge=1, le=200),
     x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     sort_mode = "popular" if sort == "popular" else "recent"
     db = _get_db(request)
+    settings = _get_settings(request)
     items = db.list_skills(
-        query=q, tag=tag, category=category, sort=sort_mode, limit=limit, user_id=x_agent_user
+        query=q,
+        tag=tag,
+        category=category,
+        sort=sort_mode,
+        limit=limit,
+        user_id=x_agent_user,
+        knox_id=x_knox_id,
     )
+    _annotate_permissions(items, settings, x_agent_user, x_knox_id)
     return {"items": items, "count": len(items)}
 
 
@@ -326,9 +408,12 @@ def list_skills(
 def get_top5_skills(
     request: Request,
     x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     db = _get_db(request)
-    items = db.get_top5(user_id=x_agent_user)
+    settings = _get_settings(request)
+    items = db.get_top5(user_id=x_agent_user, knox_id=x_knox_id)
+    _annotate_permissions(items, settings, x_agent_user, x_knox_id)
     return {"items": items}
 
 
@@ -382,12 +467,61 @@ def create_skill(
     x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     author = _resolve_user(x_agent_user, payload.author, x_knox_id)
+    os_user = _clean_optional_identity(x_agent_user)
+    knox_user = _clean_optional_identity(x_knox_id)
     db = _get_db(request)
     settings = _get_settings(request)
+    limiter = _get_limiter(request)
+
+    # 1) Content size & storage quota guards
+    if len(payload.content_md.encode("utf-8")) > settings.skill_content_max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"SKILL.md 본문 크기가 제한({_format_mb(settings.skill_content_max_bytes)})을 초과했습니다.",
+        )
+    if settings.skill_hub_max_total > 0 and db.count_skills() >= settings.skill_hub_max_total:
+        raise HTTPException(
+            status_code=507,
+            detail=f"Skill Hub 최대 등록 한도({settings.skill_hub_max_total}개)에 도달했습니다. 관리자에게 문의해 주세요.",
+        )
+    if settings.skill_hub_max_db_mb > 0 and db.db_path.exists():
+        db_size_mb = db.db_path.stat().st_size / (1024 * 1024)
+        if db_size_mb >= settings.skill_hub_max_db_mb:
+            raise HTTPException(
+                status_code=507,
+                detail="Skill Hub 저장소 용량 한도에 도달했습니다. 관리자에게 문의해 주세요.",
+            )
+
+    # 2) Sliding-window upload rate limiting (per actor + per IP)
+    actor_key = f"upload:actor:{(os_user or knox_user or author).lower()}"
+    ok_actor, retry_actor = limiter.check_and_record(
+        actor_key,
+        limit=settings.skill_upload_rate_limit,
+        window_sec=settings.skill_upload_rate_window_sec,
+    )
+    if not ok_actor:
+        raise HTTPException(
+            status_code=429,
+            detail=f"단시간 내 스킬 업로드 횟수 제한을 초과했습니다. {retry_actor}초 후 다시 시도해 주세요.",
+            headers={"Retry-After": str(retry_actor)},
+        )
+    ip_key = f"upload:ip:{_client_ip(request)}"
+    ok_ip, retry_ip = limiter.check_and_record(
+        ip_key,
+        limit=settings.skill_upload_ip_rate_limit,
+        window_sec=settings.skill_upload_rate_window_sec,
+    )
+    if not ok_ip:
+        raise HTTPException(
+            status_code=429,
+            detail=f"요청이 너무 많습니다. {retry_ip}초 후 다시 시도해 주세요.",
+            headers={"Retry-After": str(retry_ip)},
+        )
 
     meta, body = parse_frontmatter(payload.content_md)
     slug = slugify(payload.slug or meta.get("name") or payload.title)
-    tags = payload.tags or meta.get("tags") or []
+    raw_tags = payload.tags or meta.get("tags") or []
+    tags = [str(t).strip()[:32] for t in raw_tags if str(t).strip()][: settings.skill_max_tags]
     category = normalize_category(payload.category or meta.get("category") or "Default")
     masked_body = mask_sensitive_paths(body if meta else payload.content_md)
     full_md = build_skill_md(
@@ -402,16 +536,31 @@ def create_skill(
     )
     validated_files = _prepare_validated_files(payload.files, settings)
 
-    created = db.create_skill(
-        slug=slug,
-        title=payload.title.strip(),
-        description=payload.description.strip(),
-        content_md=full_md,
-        category=category,
-        tags=tags,
-        author=author,
-        files=validated_files,
-    )
+    # 3) Static security scan (blocks destructive/malicious patterns, flags elevated-risk warnings)
+    block_reasons, security_warnings = scan_skill_content(full_md, validated_files)
+    if block_reasons:
+        raise HTTPException(
+            status_code=400,
+            detail=f"보안 정책상 업로드가 차단되었습니다: {'; '.join(block_reasons[:3])}",
+        )
+
+    try:
+        created = db.create_skill(
+            slug=slug,
+            title=payload.title.strip(),
+            description=payload.description.strip(),
+            content_md=full_md,
+            category=category,
+            tags=tags,
+            author=author,
+            author_os_user=os_user,
+            author_knox_id=knox_user,
+            security_warnings=security_warnings,
+            files=validated_files,
+        )
+    except DuplicateSkillError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    created["can_delete"] = True
     return created
 
 
@@ -421,12 +570,49 @@ def get_skill(
     skill_id: int,
     include_files: bool = Query(default=False),
     x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     db = _get_db(request)
-    item = db.get_skill(skill_id, user_id=x_agent_user, include_file_contents=include_files)
+    settings = _get_settings(request)
+    item = db.get_skill(
+        skill_id,
+        user_id=x_agent_user,
+        knox_id=x_knox_id,
+        include_file_contents=include_files,
+    )
     if not item:
         raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
+    item["can_delete"] = _can_delete_skill(item, settings, x_agent_user, x_knox_id)
     return item
+
+
+@router.delete("/{skill_id}")
+def delete_skill(
+    request: Request,
+    skill_id: int,
+    x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Delete a skill from Skill Hub (allowed for the original author or configured admins)."""
+    os_user = _clean_optional_identity(x_agent_user)
+    knox_user = _clean_optional_identity(x_knox_id)
+    if not os_user and not knox_user:
+        raise HTTPException(
+            status_code=401,
+            detail="스킬 삭제는 작성자 본인 또는 관리자 계정 확인 후 가능합니다.",
+        )
+    db = _get_db(request)
+    settings = _get_settings(request)
+    item = db.get_skill(skill_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
+    if not _can_delete_skill(item, settings, os_user, knox_user):
+        raise HTTPException(
+            status_code=403,
+            detail="작성자 본인 또는 Skill Hub 관리자만 이 스킬을 삭제할 수 있습니다.",
+        )
+    db.delete_skill(skill_id)
+    return {"deleted": True, "skill_id": skill_id}
 
 
 @router.get("/{skill_id}/files/{rel_path:path}")
@@ -492,15 +678,48 @@ def toggle_like(
     x_agent_user: Optional[str] = Header(default=None),
     x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    user_id = _resolve_user(x_agent_user, payload.user_id if payload else None, x_knox_id)
+    body_user = payload.user_id if payload else None
+    primary_user = _resolve_user(x_agent_user, body_user, x_knox_id)
+    os_user = _clean_optional_identity(x_agent_user) or (
+        _clean_optional_identity(body_user) if not x_knox_id else ""
+    )
+    knox_user = _clean_optional_identity(x_knox_id)
+
+    settings = _get_settings(request)
+    limiter = _get_limiter(request)
+    like_key = f"like:{(os_user or knox_user or primary_user).lower()}"
+    ok_like, retry_like = limiter.check_and_record(
+        like_key,
+        limit=settings.skill_like_rate_limit,
+        window_sec=60,
+    )
+    if not ok_like:
+        raise HTTPException(
+            status_code=429,
+            detail=f"좋아요 요청이 너무 빠릅니다. {retry_like}초 후 다시 시도해 주세요.",
+            headers={"Retry-After": str(retry_like)},
+        )
+
     db = _get_db(request)
-    result = db.toggle_like(skill_id, user_id)
+    result = db.toggle_like(
+        skill_id,
+        user_id=primary_user,
+        os_user=os_user,
+        knox_id=knox_user,
+    )
     if result is None:
         raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
-    liked, like_count = result
+    status, liked, like_count = result
+    if status == "conflict":
+        raise HTTPException(
+            status_code=409,
+            detail="이미 동일 계정(OS whoami 또는 KNOX ID)으로 좋아요를 눌렀습니다.",
+        )
     return {
         "skill_id": skill_id,
-        "user_id": user_id,
+        "user_id": primary_user,
+        "os_user": os_user,
+        "knox_id": knox_user,
         "liked": liked,
         "like_count": like_count,
     }
@@ -517,16 +736,43 @@ async def extract_skill_from_chat(
         raise HTTPException(status_code=400, detail="추출할 대화 내용이 비어 있습니다.")
 
     author = (x_agent_user or payload.user_id or x_knox_id or "anonymous").strip()
+    user_title = (payload.title or "").strip()
+    locked_category = normalize_category(payload.category or "Default")
+    user_purpose = (payload.purpose or "").strip()
+
+    # Build a bounded transcript (trim verbose tool outputs so long chats never timeout/overflow)
     transcript_lines: List[str] = []
     for msg in payload.messages:
-        role = msg.get("role", "user")
+        role = str(msg.get("role", "user")).strip().lower()
         content = msg.get("content") or ""
-        if isinstance(content, str) and content.strip():
-            transcript_lines.append(f"[{role.upper()}]\n{content.strip()}")
-    transcript = mask_sensitive_paths("\n\n".join(transcript_lines))
+        if not isinstance(content, str) or not content.strip():
+            continue
+        text = content.strip()
+        if role == "tool":
+            tool_name = str(msg.get("name") or "tool")
+            if len(text) > 600:
+                text = text[:600] + "\n... [truncated]"
+            transcript_lines.append(f"[TOOL:{tool_name}]\n{text}")
+        else:
+            if len(text) > 4000:
+                text = text[:4000] + "\n... [truncated]"
+            transcript_lines.append(f"[{role.upper()}]\n{text}")
+
+    joined = "\n\n".join(transcript_lines)
+    if len(joined) > 24000:
+        joined = "... [이전 대화 일부 생략]\n\n" + joined[-24000:]
+    transcript = mask_sensitive_paths(joined)
 
     system_prompt = EXTRACT_PROMPT_PATH.read_text(encoding="utf-8")
     llm = _get_llm(request)
+
+    meta_hints: List[str] = []
+    if user_title:
+        meta_hints.append(f"- 지정된 Skill 제목: {user_title}")
+    meta_hints.append(f"- 대상 Tech / 카테고리: {locked_category}")
+    if user_purpose:
+        meta_hints.append(f"- Skill화 취지 및 핵심 목표: {user_purpose}")
+    hint_block = "\n".join(meta_hints)
 
     try:
         llm_msg = await llm.chat_completion(
@@ -534,10 +780,15 @@ async def extract_skill_from_chat(
                 {"role": "system", "content": system_prompt},
                 {
                     "role": "user",
-                    "content": f"아래 대화를 표준 SKILL.md로 정제해 주세요.\n\n{transcript}",
+                    "content": (
+                        "아래 사용자 지정 정보와 대화 내용을 참고하여 재사용 가능한 표준 SKILL.md로 정제해 주세요.\n\n"
+                        f"## 사용자 지정 정보\n{hint_block}\n\n"
+                        f"## 대화 내용\n{transcript}"
+                    ),
                 },
             ],
             temperature=0.2,
+            model_id=payload.model or None,
             extra_headers=_llm_extra_headers(llm, x_knox_id),
         )
         raw_md = (llm_msg.get("content") or "").strip()
@@ -548,11 +799,13 @@ async def extract_skill_from_chat(
 
     raw_md = mask_sensitive_paths(raw_md)
     meta, body = parse_frontmatter(raw_md)
-    title = meta.get("title") or "추출된 작업 스킬"
+    title = user_title or meta.get("title") or "추출된 작업 스킬"
     slug = slugify(meta.get("name") or title)
-    description = meta.get("description") or "대화에서 추출된 재사용 작업 절차"
-    category = normalize_category(meta.get("category") or "Default")
+    description = meta.get("description") or user_purpose[:160] or "대화에서 추출된 재사용 작업 절차"
+    category = locked_category
     tags = meta.get("tags") or []
+    if category != "Default" and not any(t.lower() == category.lower() for t in tags):
+        tags = [category] + list(tags)
     full_md = build_skill_md(
         slug=slug,
         title=title,
@@ -581,6 +834,12 @@ async def parse_uploaded_markdown(
     x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     """Parse dropped .md file; auto-fill missing frontmatter via LLM or fallback."""
+    settings = _get_settings(request)
+    if len(payload.content_md.encode("utf-8")) > settings.skill_content_max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"마크다운 파일 크기가 제한({_format_mb(settings.skill_content_max_bytes)})을 초과했습니다.",
+        )
     cleaned_md = mask_sensitive_paths(payload.content_md)
     meta, body = parse_frontmatter(cleaned_md)
     stem = Path(payload.filename).stem

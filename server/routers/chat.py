@@ -427,12 +427,10 @@ def _build_system_prompt(
         "",
         "**1단계 — 필수 입력 체크리스트:**",
         "- **Tech — 노드명**: **필수**",
-        "- **Tech — Customer code**: **필수**",
-        "- **Tech — Version**: 선택 — 미명시 시 **`spicex` 기준 최신 Official 버전(`eng`가 붙지 않은 버전)**으로 진행한다고 안내",
+        "- **Tech — Version (Customer code 포함)**: 선택 — 미명시 시 Customer code 없이 **`spicex` 기준 최신 Official 버전(`eng`가 붙지 않은 버전)**으로 진행한다고 안내",
         "- **Tech — Library path**: 선택 — 미명시 시 **`spicex` 경로**를 사용한다고 안내",
         "- **소자명 (Device name)**: **필수**",
         "- **기본 Dimension** (예: W, L, NF, Fin/M 등): **필수**",
-        "- **`pre_layout_sw`**: 선택 (기본값 `1`) — 미언급 시 **`pre_layout_sw = 1`로 적용**한다고 명확히 통보",
         "- **`Vdd`**: **필수**",
         "- **측정 항목 (Measurement)**: 무엇을 측정/확인하고 싶은지 **필수**",
         "",
@@ -440,7 +438,7 @@ def _build_system_prompt(
         "1. 요청된 Tech 정보가 없고 Reference Input도 아직 없다면, **Reference Input 요청을 최우선으로 안내**하면서 아래 필수 체크리스트도 **Markdown Table**(`| 항목 | 구분 | 입력값 / 기본 적용 안내 | 상태 |`)로 함께 보여주세요.",
         "2. 필수 항목 중 하나라도 누락되었으면 바로 시뮬레이션/넷리스트 작업을 시작하지 말고, **반드시 Markdown Table**로 전체 항목을 정리해 보여주며 비어 있는 필수 항목을 채워 달라고 요청하세요.",
         "3. 사용자가 이미 제공했거나 Reference Input에서 확인된 값은 표에 채워 넣고, 비어 있는 필수 항목은 `입력 필요`로 표시하세요.",
-        "4. `Library path`, `Version`, `pre_layout_sw`가 미언급된 경우, 표와 안내 문구에 각각 **`spicex` 경로 사용**, **`spicex` 기준 `eng`가 붙지 않은 최신 Official 버전 사용**, **`pre_layout_sw = 1` 기본 적용**임을 명시적으로 통보하세요. (모든 필수 항목이 갖춰져 바로 작업을 시작할 때도 미언급 기본값 적용 사항은 반드시 통보하세요.)",
+        "4. `Library path`, `Version`이 미언급된 경우, 표와 안내 문구에 각각 **`spicex` 경로 사용**, **Customer code 없이 `spicex` 기준 `eng`가 붙지 않은 최신 Official 버전 사용**임을 명시적으로 통보하세요. (모든 필수 항목이 갖춰져 바로 작업을 시작할 때도 미언급 기본값 적용 사항은 반드시 통보하세요.)",
     ]
 
     if active_defaults:

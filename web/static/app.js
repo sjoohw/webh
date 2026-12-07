@@ -16,6 +16,7 @@
   const STORAGE_SERVER_SKILL_PREFS = "spicemate_server_skill_prefs_v2";
   const STORAGE_AUTO_COMPACT = "spicemate_auto_compact_v1";
   const STORAGE_APPROVAL_GATE = "spicemate_approval_gate_v1";
+  const STORAGE_SCHEDULER_JOBS = "spicemate_scheduler_jobs_v1";
   const MAX_CONTEXT_TOKENS = 256000;
   const AUTO_COMPACT_TOKENS = 200000;
   const MAX_LOCAL_TOOL_HOPS = 40;
@@ -64,6 +65,9 @@
     fileCustomFilter: "",
     hspiceJobs: [],
     hspiceMcpReady: false,
+    hspiceSchedulers: [],
+    trackedSchedulerJobs: {},
+    dismissedSchedulerJobs: [],
     hspiceLoading: false,
     hspiceAutoPollTimer: null,
     mcpConfiguredPort: null,
@@ -111,12 +115,16 @@
     return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   }
 
-  function showToast(msg) {
+  function showToast(msg, isError = false) {
     const el = $("toast");
     el.textContent = msg;
+    el.classList.toggle("toast-error", Boolean(isError));
     el.classList.remove("hidden");
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.add("hidden"), 3200);
+    showToast._t = setTimeout(() => {
+      el.classList.add("hidden");
+      el.classList.remove("toast-error");
+    }, isError ? 4500 : 3200);
   }
 
   function escapeHtml(str) {
@@ -306,10 +314,10 @@
       return;
     }
 
-    if (defaultWs && relay.connected) {
+    if (defaultWs) {
       const check = await verifyWorkspacePath(defaultWs, { apply: !state.sending });
       if (!check.ok) {
-        showToast(check.message);
+        showToast(check.message, true);
         $("cfgWorkspacePath").focus();
         return;
       }
@@ -913,6 +921,9 @@
     if (!path) {
       return { ok: false, message: "Path를 입력해 주세요." };
     }
+    if (!/^(\/|[A-Za-z]:[\\/])/.test(path)) {
+      return { ok: false, message: "Path를 찾지 못했습니다. (절대 경로를 입력해 주세요)" };
+    }
     if (!relay.connected) {
       return { ok: false, message: "로컬 에이전트가 연결되어 있지 않아 Path를 확인할 수 없습니다." };
     }
@@ -1162,6 +1173,66 @@
     }
   }
 
+  function loadTrackedSchedulerJobs() {
+    try {
+      const raw = localStorage.getItem(STORAGE_SCHEDULER_JOBS);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.jobs === "object" && parsed.jobs) {
+          state.trackedSchedulerJobs = parsed.jobs;
+        }
+        if (Array.isArray(parsed?.dismissed)) {
+          state.dismissedSchedulerJobs = parsed.dismissed.slice(-100);
+        }
+      }
+    } catch (_) {}
+  }
+
+  function saveTrackedSchedulerJobs() {
+    try {
+      // Cap stored entries to latest 40 jobs
+      const entries = Object.values(state.trackedSchedulerJobs || {})
+        .sort((a, b) => (b.added_at || 0) - (a.added_at || 0))
+        .slice(0, 40);
+      const compact = {};
+      entries.forEach((it) => { if (it && it.job_id) compact[it.job_id] = it; });
+      state.trackedSchedulerJobs = compact;
+      localStorage.setItem(
+        STORAGE_SCHEDULER_JOBS,
+        JSON.stringify({
+          jobs: compact,
+          dismissed: (state.dismissedSchedulerJobs || []).slice(-100),
+        })
+      );
+    } catch (_) {}
+  }
+
+  function trackSchedulerJobLocal(jobId, meta = {}) {
+    const clean = window.HarnessRelay.sanitizeSchedulerJobId(jobId);
+    if (!clean) return false;
+    state.dismissedSchedulerJobs = (state.dismissedSchedulerJobs || []).filter((id) => id !== clean);
+    const prev = state.trackedSchedulerJobs[clean] || {};
+    state.trackedSchedulerJobs[clean] = {
+      job_id: clean,
+      run_directory: meta.run_directory || prev.run_directory || "",
+      name: meta.name || prev.name || "",
+      command: meta.command || prev.command || "",
+      added_at: prev.added_at || Date.now(),
+    };
+    saveTrackedSchedulerJobs();
+    return true;
+  }
+
+  function untrackSchedulerJobLocal(jobId) {
+    const clean = String(jobId || "").trim();
+    if (!clean) return;
+    delete state.trackedSchedulerJobs[clean];
+    if (!state.dismissedSchedulerJobs.includes(clean)) {
+      state.dismissedSchedulerJobs.push(clean);
+    }
+    saveTrackedSchedulerJobs();
+  }
+
   function renderHspiceStatusBanner() {
     const el = $("hspiceMcpStatus");
     if (!el) return;
@@ -1170,31 +1241,33 @@
       el.textContent = "로컬 에이전트 미연결";
       return;
     }
-    const configured = Array.isArray(state.config.local_mcp_servers) ? state.config.local_mcp_servers : [];
-    if (!configured.length) {
-      el.textContent = "LOCAL_MCP_SERVERS 미설정 (.env 확인)";
-      return;
-    }
+    const schedNames = state.hspiceSchedulers || [];
     const readySrvs = (relay.mcpServers || []).filter((s) => s.ready);
     const failedSrvs = (relay.mcpServers || []).filter((s) => !s.ready && s.error);
+    const parts = [];
+    if (schedNames.length > 0) {
+      parts.push(`스케줄러(${schedNames.join("/")})`);
+    }
     if (readySrvs.length > 0) {
+      parts.push(`MCP(${readySrvs.map((s) => `${s.name}:${s.tool_count}`).join(", ")})`);
+    }
+    if (parts.length > 0) {
       el.classList.add("is-ready");
-      const names = readySrvs.map((s) => `${s.name}(${s.tool_count})`).join(", ");
-      el.textContent = `MCP 연결됨 · ${names}`;
+      el.textContent = `연결됨 · ${parts.join(" · ")}`;
     } else if (failedSrvs.length > 0) {
       el.classList.add("is-error");
       el.textContent = `MCP 오류: ${failedSrvs[0].error}`;
     } else {
-      el.textContent = "MCP 연결 초기화 중...";
+      el.textContent = "스케줄러(bjobs/jjobs) 및 MCP 확인 중...";
     }
   }
 
   function hspiceStatusBadgeClass(raw) {
     const s = String(raw || "").toLowerCase();
     if (/(run|active|exec|start)/.test(s)) return "hspice-pill-run";
-    if (/(pend|queue|wait|subm)/.test(s)) return "hspice-pill-pend";
-    if (/(done|comp|succ|ok|pass)/.test(s)) return "hspice-pill-done";
-    if (/(err|fail|exit|kill|abort|canc)/.test(s)) return "hspice-pill-err";
+    if (/(pend|queue|wait|subm|susp|hold)/.test(s)) return "hspice-pill-pend";
+    if (/(done|comp|succ|ok|pass|finish)/.test(s)) return "hspice-pill-done";
+    if (/(err|fail|exit|kill|abort|canc|not_found)/.test(s)) return "hspice-pill-err";
     return "hspice-pill-neutral";
   }
 
@@ -1206,15 +1279,16 @@
     if (countEl) countEl.textContent = String(state.hspiceJobs.length);
 
     if (!relay.connected) {
-      ul.innerHTML = `<li class="empty-hint">로컬 에이전트를 연결하면 HSPICE Job 상태를 실시간으로 조회할 수 있습니다.</li>`;
+      ul.innerHTML = `<li class="empty-hint">로컬 에이전트를 연결하면 실행 중인 HSPICE Job(bjobs/jjobs/MCP)을 실시간으로 조회할 수 있습니다.</li>`;
       return;
     }
     if (state.hspiceLoading && !state.hspiceJobs.length) {
       ul.innerHTML = `<li class="empty-hint">HSPICE Job 상태를 불러오는 중...</li>`;
       return;
     }
-    if (!state.hspiceMcpReady && !state.hspiceJobs.length) {
-      ul.innerHTML = `<li class="empty-hint">HSPICE MCP(<code>get_managed_hspice_job</code>)가 준비되지 않았습니다. 서버 <code>.env</code>의 <code>LOCAL_MCP_SERVERS</code> 설정을 확인해 주세요.</li>`;
+    const hasAnyBackend = state.hspiceMcpReady || (state.hspiceSchedulers && state.hspiceSchedulers.length > 0);
+    if (!hasAnyBackend && !state.hspiceJobs.length) {
+      ul.innerHTML = `<li class="empty-hint">로컬에서 <code>bjobs</code>/<code>jjobs</code> 또는 HSPICE MCP를 찾지 못했습니다. 로그인 쉘 PATH 또는 서버 <code>.env</code> 설정을 확인해 주세요.</li>`;
       return;
     }
     if (!state.hspiceJobs.length) {
@@ -1226,19 +1300,25 @@
     state.hspiceJobs.forEach((job) => {
       const li = document.createElement("li");
       li.className = "hspice-job-card";
-      const mcpStatus = job.status || "unknown";
-      const lsfStatus = job.scheduler_status || "";
+      const mainStatus = job.status || "unknown";
+      const lsfStatus = job.scheduler_status && job.scheduler_status !== mainStatus ? job.scheduler_status : "";
       const runDir = job.run_directory || "";
-      const attemptsLabel = job.attempt_count ? `#${job.attempt_count}` : "";
+      const schedTag = job.scheduler ? job.scheduler.toUpperCase() : "";
+      const metaParts = [];
+      if (job.queue) metaParts.push(job.queue);
+      if (job.exec_host) metaParts.push(`@${job.exec_host}`);
+      if (job.attempt_count) metaParts.push(`#${job.attempt_count}`);
+      const metaLabel = metaParts.join(" · ");
       li.innerHTML = `
         <div class="hspice-job-head">
           <span class="hspice-job-id" title="${escapeHtml(job.job_id)}">${escapeHtml(job.job_id)}</span>
           <button type="button" class="btn-icon hspice-job-rm" title="추적 목록에서 제거">×</button>
         </div>
         <div class="hspice-job-pills">
-          <span class="hspice-pill ${hspiceStatusBadgeClass(mcpStatus)}">${escapeHtml(mcpStatus)}</span>
+          <span class="hspice-pill ${hspiceStatusBadgeClass(mainStatus)}">${escapeHtml(mainStatus)}</span>
           ${lsfStatus ? `<span class="hspice-pill ${hspiceStatusBadgeClass(lsfStatus)}">LSF: ${escapeHtml(lsfStatus)}</span>` : ""}
-          ${attemptsLabel ? `<span class="hspice-meta-txt">${escapeHtml(attemptsLabel)}</span>` : ""}
+          ${schedTag ? `<span class="hspice-pill hspice-pill-neutral">${escapeHtml(schedTag)}</span>` : ""}
+          ${metaLabel ? `<span class="hspice-meta-txt">${escapeHtml(metaLabel)}</span>` : ""}
         </div>
         ${job.name ? `<div class="hspice-job-sub" title="${escapeHtml(job.name)}">${escapeHtml(job.name)}</div>` : ""}
         ${job.error ? `<div class="hspice-job-err">${escapeHtml(job.error)}</div>` : ""}
@@ -1251,7 +1331,11 @@
       `;
       li.querySelector(".hspice-job-rm").onclick = async () => {
         try {
-          await relay.trackHspiceJob(job.job_id, "remove");
+          untrackSchedulerJobLocal(job.job_id);
+          if (job.scheduler_job_id) untrackSchedulerJobLocal(job.scheduler_job_id);
+          if (job.source !== "scheduler" && state.hspiceMcpReady) {
+            try { await relay.trackHspiceJob(job.job_id, "remove"); } catch (_) {}
+          }
           state.hspiceJobs = state.hspiceJobs.filter((j) => j.job_id !== job.job_id);
           renderHspiceJobsList();
         } catch (e) {
@@ -1293,6 +1377,7 @@
     if (!relay.connected) {
       state.hspiceJobs = [];
       state.hspiceMcpReady = false;
+      state.hspiceSchedulers = [];
       renderHspiceJobsList();
       return;
     }
@@ -1301,9 +1386,99 @@
       renderHspiceJobsList();
     }
     try {
-      const res = await relay.pollHspiceJobs();
-      state.hspiceMcpReady = Boolean(res?.mcp_ready);
-      state.hspiceJobs = Array.isArray(res?.jobs) ? res.jobs : [];
+      const trackedIds = Object.keys(state.trackedSchedulerJobs || {});
+      const [schedSettled, mcpSettled] = await Promise.allSettled([
+        relay.pollSchedulerJobs(trackedIds),
+        relay.pollHspiceJobs(),
+      ]);
+
+      const schedRes = schedSettled.status === "fulfilled" ? schedSettled.value : null;
+      const mcpRes = mcpSettled.status === "fulfilled" ? mcpSettled.value : null;
+
+      state.hspiceSchedulers = Array.isArray(schedRes?.schedulers) ? schedRes.schedulers : [];
+      state.hspiceMcpReady = Boolean(mcpRes?.mcp_ready);
+
+      const schedById = new Map();
+      (schedRes?.jobs || []).forEach((j) => {
+        if (j && j.job_id) schedById.set(String(j.job_id), j);
+      });
+
+      const merged = [];
+      const consumedSchedIds = new Set();
+      const dismissedSet = new Set(state.dismissedSchedulerJobs || []);
+
+      // 1) Merge MCP jobs (skip MCP not_found if scheduler already found this exact job_id!)
+      const mcpJobs = Array.isArray(mcpRes?.jobs) ? mcpRes.jobs : [];
+      for (const mj of mcpJobs) {
+        const jid = String(mj.job_id || "");
+        const isNotFound = /not.?found/i.test(`${mj.status || ""} ${mj.error || ""}`);
+        if (isNotFound && schedById.has(jid)) {
+          continue;
+        }
+        const linkedSchedId = String(mj.scheduler_job_id || jid);
+        const schedMatch = schedById.get(linkedSchedId);
+        if (schedMatch) {
+          consumedSchedIds.add(linkedSchedId);
+          merged.push({
+            ...mj,
+            scheduler: schedMatch.scheduler,
+            scheduler_status: schedMatch.status || mj.scheduler_status || "",
+            queue: schedMatch.queue || mj.queue || "",
+            exec_host: schedMatch.exec_host || mj.exec_host || "",
+            source: "mcp",
+          });
+        } else {
+          merged.push({ ...mj, source: "mcp" });
+        }
+      }
+
+      // 2) Add scheduler jobs (auto-discovered active + tracked via bjobs/jjobs)
+      const isActiveStatus = (st) => /^(RUN|PEND|RUNNING|PENDING|QUEUED|PROV|PSUSP|USUSP|SSUSP|WAIT|HOLD)$/i.test(String(st || ""));
+      for (const [jid, sj] of schedById.entries()) {
+        if (consumedSchedIds.has(jid)) continue;
+        if (dismissedSet.has(jid) && !isActiveStatus(sj.status)) continue;
+        const meta = state.trackedSchedulerJobs[jid] || {};
+        // Auto-remember active jobs so they remain visible when they finish (DONE/EXIT)
+        if (isActiveStatus(sj.status) && !state.trackedSchedulerJobs[jid]) {
+          trackSchedulerJobLocal(jid, { name: sj.name || "" });
+        }
+        merged.push({
+          ...sj,
+          name: sj.name || meta.name || meta.command || "",
+          run_directory: sj.run_directory || meta.run_directory || "",
+          source: "scheduler",
+        });
+      }
+
+      // 3) Show tracked scheduler jobs not returned by either backend so user knows & can dismiss
+      const presentIds = new Set(merged.map((j) => String(j.job_id)));
+      for (const jid of trackedIds) {
+        if (presentIds.has(jid) || dismissedSet.has(jid)) continue;
+        const meta = state.trackedSchedulerJobs[jid] || {};
+        merged.push({
+          job_id: jid,
+          status: "not_found",
+          scheduler: state.hspiceSchedulers[0] || "",
+          name: meta.name || meta.command || "",
+          run_directory: meta.run_directory || "",
+          error: state.hspiceSchedulers.length
+            ? `${state.hspiceSchedulers.join("/")} 조회 결과 없음 (오래전 완료되었거나 없는 Job ID)`
+            : "스케줄러(bjobs/jjobs) 조회 불가",
+          source: "scheduler",
+        });
+      }
+
+      // Active jobs first, then finished/others
+      const rank = (j) => {
+        const s = String(j.status || "");
+        if (/^(RUN|RUNNING)/i.test(s)) return 0;
+        if (/^(PEND|PENDING|QUEUED|WAIT|HOLD|SUSP)/i.test(s)) return 1;
+        if (/^(DONE|COMP|SUCC|FINISH)/i.test(s)) return 2;
+        if (/^(EXIT|FAIL|ERR|KILL|ABORT)/i.test(s)) return 3;
+        return 4;
+      };
+      merged.sort((a, b) => rank(a) - rank(b));
+      state.hspiceJobs = merged;
     } catch (e) {
       if (!silent) showToast(`HSPICE 상태 조회 실패: ${e.message}`);
     } finally {
@@ -2336,6 +2511,13 @@
       const catName = sk.category || "Default";
       const catBadge = `<button type="button" class="cat-badge${catName === "Default" ? " is-default" : ""}" data-cat="${escapeHtml(catName)}" title="카테고리 필터">${escapeHtml(catName)}</button>`;
       const pkgBadge = sk.file_count > 0 ? `<span class="file-badge">ZIP · +${sk.file_count} 파일</span>` : "";
+      const warns = Array.isArray(sk.security_warnings) ? sk.security_warnings : [];
+      const warnBadge = warns.length
+        ? `<span class="sec-warn-badge" title="${escapeHtml(warns.join(" / "))}">⚠ 주의 ${warns.length}</span>`
+        : "";
+      const delBtnHtml = sk.can_delete
+        ? `<button class="btn btn-xs btn-ghost delete-hub-btn" title="이 스킬 삭제 (작성자/관리자)">삭제</button>`
+        : "";
       card.innerHTML = `
         <div class="skill-card-head">
           <div class="skill-card-titles">
@@ -2344,9 +2526,10 @@
               ${catBadge}
               <span class="skill-slug-sub">/${escapeHtml(sk.slug)}</span>
               ${pkgBadge}
+              ${warnBadge}
             </div>
           </div>
-          <button class="like-btn ${sk.liked_by_me ? "liked" : ""}" title="좋아요 (계정당 1회 토글)">
+          <button class="like-btn ${sk.liked_by_me ? "liked" : ""}" title="좋아요 (OS whoami + KNOX ID 기준 1인 1회)">
             ${ICONS.heart}
             <span>${sk.like_count}</span>
           </button>
@@ -2359,6 +2542,7 @@
             <span class="author-name">${escapeHtml(sk.author)}</span>
           </div>
           <div class="card-actions">
+            ${delBtnHtml}
             <button class="btn btn-xs preview-btn">미리보기</button>
             <button class="btn btn-xs btn-primary install-btn">내 PC에 받기</button>
           </div>
@@ -2367,6 +2551,8 @@
       card.querySelector(".like-btn").onclick = () => toggleLike(sk.id);
       card.querySelector(".preview-btn").onclick = () => openPreviewModal(sk);
       card.querySelector(".install-btn").onclick = () => installHubSkillToLocal(sk);
+      const delBtn = card.querySelector(".delete-hub-btn");
+      if (delBtn) delBtn.onclick = () => deleteHubSkill(sk);
       const catBtn = card.querySelector(".cat-badge");
       if (catBtn) {
         catBtn.onclick = () => {
@@ -2387,22 +2573,39 @@
   }
 
   async function toggleLike(skillId) {
-    if (!relay.userId) {
-      showToast("좋아요는 로컬 에이전트 연결(OS 계정 식별) 후 이용할 수 있습니다.");
+    if (!relay.userId && !state.userConfig.knox_id) {
+      showToast("좋아요는 로컬 에이전트 연결(whoami) 또는 KNOX ID 설정 후 이용할 수 있습니다.", true);
       openModal("installModal");
       return;
     }
     const res = await fetch(`/api/skills/${skillId}/like`, {
       method: "POST",
       headers: apiHeaders(),
-      body: JSON.stringify({ user_id: relay.userId }),
+      body: JSON.stringify({ user_id: relay.userId || state.userConfig.knox_id }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      showToast(err.detail || "좋아요 처리 실패");
+      showToast(err.detail || "좋아요 처리 실패", true);
       return;
     }
     await Promise.all([loadHubSkills(), loadTop5()]);
+  }
+
+  async function deleteHubSkill(sk) {
+    if (!sk || !sk.id) return;
+    if (!confirm(`Skill Hub에서 '${sk.title}' (/${sk.slug}) 스킬을 영구 삭제할까요?`)) return;
+    const res = await fetch(`/api/skills/${sk.id}`, {
+      method: "DELETE",
+      headers: apiHeaders(),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showToast(err.detail || "스킬 삭제 실패", true);
+      return;
+    }
+    closeModal("previewModal");
+    showToast(`'${sk.title}' 스킬을 삭제했습니다.`);
+    await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
   }
 
   async function installHubSkillToLocal(sk) {
@@ -3489,7 +3692,33 @@
                 resultContent = JSON.stringify(localRes);
                 if (fnName === "install_hub_skill") {
                   showToast(`Hub 스킬 '${fnArgs.slug}'을 로컬에 설치했습니다.`);
-                } else if (fnName && /hspice_job/i.test(fnName) && state.rightSidebarOpen && state.rightTab === "hspice") {
+                } else if (fnName === "run_cmd") {
+                  const submittedIds = window.HarnessRelay.extractSubmittedJobIds(
+                    fnArgs.command || "",
+                    localRes?.stdout || "",
+                    localRes?.stderr || ""
+                  );
+                  const cmdText = String(fnArgs.command || "").trim();
+                  const wsDir = getActiveWorkspacePath();
+                  if (submittedIds.length > 0) {
+                    submittedIds.forEach((jid) => {
+                      trackSchedulerJobLocal(jid, {
+                        run_directory: wsDir,
+                        command: cmdText.slice(0, 80),
+                      });
+                    });
+                    showToast(`HSPICE Job ${submittedIds.join(", ")} 자동 추적 등록됨`);
+                    pollHspiceJobs(true);
+                  } else if (/\b(?:bsub|jsub|qsub|sbatch|spicex|hspice)\b/i.test(cmdText)) {
+                    pollHspiceJobs(true);
+                  }
+                } else if (fnName && /hspice_job/i.test(fnName)) {
+                  const mcpIds = window.HarnessRelay.extractSubmittedJobIds(
+                    "",
+                    typeof localRes === "string" ? localRes : JSON.stringify(localRes || {}),
+                    ""
+                  );
+                  mcpIds.forEach((jid) => trackSchedulerJobLocal(jid, { run_directory: getActiveWorkspacePath() }));
                   pollHspiceJobs(true);
                 }
               } catch (err) {
@@ -3881,26 +4110,373 @@
     renderEditorFiles();
   }
 
-  async function extractChatToSkill() {
-    if (!state.messages.length) {
-      showToast("Skill화할 대화 내용이 없습니다.");
+  function parseLocalSkillFrontmatter(mdText = "") {
+    const text = String(mdText || "").replace(/^\uFEFF/, "");
+    const m = text.match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n|$)/);
+    if (!m) return {};
+    const meta = {};
+    m[1].split(/\r?\n/).forEach((line) => {
+      const idx = line.indexOf(":");
+      if (idx <= 0) return;
+      const key = line.slice(0, idx).trim().toLowerCase();
+      const val = line.slice(idx + 1).trim();
+      if (!key || !val) return;
+      if (key === "tags") {
+        const inner = val.startsWith("[") && val.endsWith("]") ? val.slice(1, -1) : val;
+        meta.tags = inner.split(",").map((t) => t.trim().replace(/^['"]|['"]$/g, "")).filter(Boolean);
+      } else {
+        meta[key] = val.replace(/^['"]|['"]$/g, "");
+      }
+    });
+    return meta;
+  }
+
+  let selectedUploadLocalSkill = null;
+  let uploadingLocalToHub = false;
+
+  function setHubUploadError(msg = "") {
+    const errEl = $("hubUploadError");
+    if (!errEl) return;
+    if (msg) {
+      errEl.textContent = msg;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+  }
+
+  async function loadSelectedLocalSkillForHubUpload(slug) {
+    selectedUploadLocalSkill = null;
+    const metaBox = $("hubUploadMetaBox");
+    setHubUploadError("");
+    if (!slug || !relay.connected) {
+      metaBox.classList.add("hidden");
+      metaBox.innerHTML = "";
       return;
     }
-    showToast("대화를 표준 SKILL.md로 정제하는 중...");
+    try {
+      const res = await relay.readLocalSkill(slug);
+      const contentMd = res.content_md || "";
+      const fm = parseLocalSkillFrontmatter(contentMd);
+      const localMeta = (relay.localSkills || []).find((s) => s.slug === slug) || {};
+      const title = fm.title || res.title || localMeta.title || slug;
+      const description = fm.description || localMeta.description || `${title} 작업 가이드`;
+      const category = fm.category || detectActiveTechForExtraction() || "Default";
+      const tags = Array.isArray(fm.tags) ? fm.tags : [];
+      const files = Array.isArray(res.files) ? res.files : [];
+
+      selectedUploadLocalSkill = {
+        slug,
+        title,
+        description,
+        category,
+        tags,
+        content_md: contentMd,
+        files,
+      };
+
+      $("hubUploadTitle").value = title;
+      $("hubUploadTags").value = tags.join(", ");
+      const authorLabel = relay.userId || state.userConfig.knox_id || "미확인";
+      metaBox.innerHTML = `
+        <div class="hub-upload-meta-row">
+          <span class="cat-badge">${escapeHtml(category)}</span>
+          <span class="hub-upload-meta-txt">등록자: <strong>${escapeHtml(authorLabel)}</strong>${files.length ? ` · 부속 파일 ${files.length}개 포함` : ""}</span>
+        </div>
+        <div class="hub-upload-meta-desc">${escapeHtml(description)}</div>
+      `;
+      metaBox.classList.remove("hidden");
+    } catch (e) {
+      metaBox.classList.add("hidden");
+      setHubUploadError(`선택한 로컬 스킬을 읽지 못했습니다: ${e.message}`);
+    }
+  }
+
+  async function openUploadHubSkillModal() {
+    setHubUploadError("");
+    const sel = $("hubUploadSkillSelect");
+    const submitBtn = $("submitHubUploadBtn");
+    const metaBox = $("hubUploadMetaBox");
+    sel.innerHTML = "";
+    $("hubUploadTitle").value = "";
+    $("hubUploadTags").value = "";
+    metaBox.classList.add("hidden");
+    metaBox.innerHTML = "";
+    selectedUploadLocalSkill = null;
+
+    if (!relay.connected) {
+      sel.innerHTML = `<option value="">로컬 에이전트 미연결</option>`;
+      sel.disabled = true;
+      submitBtn.disabled = true;
+      setHubUploadError("로컬 에이전트를 연결해야 내 로컬 스킬 목록을 불러올 수 있습니다. (오프라인에서는 .md/.zip 드래그 업로드를 이용해 주세요)");
+      openModal("uploadHubSkillModal");
+      return;
+    }
+
+    try {
+      await relay.refreshLocalSkills();
+    } catch (_) {}
+
+    const locals = Array.isArray(relay.localSkills) ? relay.localSkills : [];
+    if (!locals.length) {
+      sel.innerHTML = `<option value="">등록된 로컬 스킬 없음</option>`;
+      sel.disabled = true;
+      submitBtn.disabled = true;
+      setHubUploadError("사용 중인 로컬 스킬이 없습니다. 먼저 채팅에서 'Skill화' 버튼으로 내 스킬을 만들어 주세요.");
+      openModal("uploadHubSkillModal");
+      return;
+    }
+
+    sel.disabled = false;
+    submitBtn.disabled = false;
+    locals.forEach((sk) => {
+      const opt = document.createElement("option");
+      opt.value = sk.slug;
+      const fCount = Array.isArray(sk.files) && sk.files.length ? ` (+${sk.files.length} 파일)` : "";
+      opt.textContent = `${sk.title || sk.slug} (/${sk.slug})${fCount}`;
+      sel.appendChild(opt);
+    });
+
+    openModal("uploadHubSkillModal");
+    await loadSelectedLocalSkillForHubUpload(locals[0].slug);
+    $("hubUploadTitle").focus();
+  }
+
+  async function submitLocalSkillToHub(e) {
+    e.preventDefault();
+    if (uploadingLocalToHub) return;
+    setHubUploadError("");
+
+    const slug = $("hubUploadSkillSelect").value;
+    const title = $("hubUploadTitle").value.trim();
+    const tags = $("hubUploadTags").value.split(",").map((s) => s.trim()).filter(Boolean);
+
+    if (!slug || !selectedUploadLocalSkill) {
+      setHubUploadError("업로드할 로컬 스킬을 선택해 주세요.");
+      return;
+    }
+    if (!title) {
+      setHubUploadError("스킬 제목을 입력해 주세요.");
+      $("hubUploadTitle").focus();
+      return;
+    }
+    if (!relay.userId && !state.userConfig.knox_id) {
+      setHubUploadError("공용 Skill Hub 업로드는 로컬 에이전트 연결 또는 KNOX ID 설정이 필요합니다.");
+      return;
+    }
+
+    const submitBtn = $("submitHubUploadBtn");
+    const prevText = submitBtn.textContent;
+    uploadingLocalToHub = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = "업로드 중...";
+
+    try {
+      const filesPayload = [];
+      for (const relPath of selectedUploadLocalSkill.files || []) {
+        const fRes = await relay.readLocalSkill(slug, relPath);
+        if (fRes.is_text === false && typeof fRes.content_b64 === "string") {
+          filesPayload.push({ path: relPath, content_b64: fRes.content_b64 });
+        } else {
+          filesPayload.push({ path: relPath, content_text: fRes.content || "" });
+        }
+      }
+
+      const res = await fetch("/api/skills", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          slug: slugifyClient(title) || slug,
+          title,
+          description: selectedUploadLocalSkill.description || `${title} 작업 가이드`,
+          category: selectedUploadLocalSkill.category || "Default",
+          tags,
+          content_md: selectedUploadLocalSkill.content_md,
+          author: relay.userId || state.userConfig.knox_id,
+          files: filesPayload,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "Skill Hub 업로드 실패");
+      }
+      const created = await res.json();
+      closeModal("uploadHubSkillModal");
+      showToast(`Skill Hub [${created.category || "Default"}]에 '${created.title}' 업로드 완료!`);
+      await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
+    } catch (err) {
+      setHubUploadError(err.message || "Skill Hub 업로드 중 오류가 발생했습니다.");
+      showToast(err.message || "Skill Hub 업로드 실패", true);
+    } finally {
+      uploadingLocalToHub = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = prevText;
+    }
+  }
+
+  function detectActiveTechForExtraction() {
+    // 1) Active enabled non-Default Tech category from server skills
+    const enabledTechs = [];
+    (state.defaultSkillCategories || []).forEach((cat) => {
+      if (!cat || !cat.name || cat.name === "Default") return;
+      const catSkills = (state.defaultSkills || []).filter((s) => (s.category || "Default") === cat.name);
+      if (catSkills.some((s) => isDefaultSkillEnabled(s))) {
+        enabledTechs.push(cat.name);
+      }
+    });
+    if (enabledTechs.length > 0) return enabledTechs[0];
+
+    // 2) Match any known Tech category name appearing in current conversation or workspace path
+    const knownTechs = new Set();
+    (state.defaultSkillCategories || []).forEach((c) => {
+      if (c?.name && c.name !== "Default") knownTechs.add(c.name);
+    });
+    (state.hubCategories || []).forEach((c) => {
+      if (c?.category && c.category !== "Default") knownTechs.add(c.category);
+    });
+    if (knownTechs.size > 0) {
+      const hay = [
+        getActiveWorkspacePath(),
+        ...(state.messages || []).map((m) => (typeof m.content === "string" ? m.content : "")),
+      ].join("\n").toLowerCase();
+      for (const tech of knownTechs) {
+        if (hay.includes(tech.toLowerCase())) return tech;
+      }
+    }
+    return "Default";
+  }
+
+  function setExtractSkillError(msg = "") {
+    const errEl = $("exSkillError");
+    if (!errEl) return;
+    if (msg) {
+      errEl.textContent = msg;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+  }
+
+  function extractChatToSkill() {
+    if (!state.messages.length) {
+      showToast("Skill화할 대화 내용이 없습니다.", true);
+      return;
+    }
+    const sess = getActiveSession();
+    const detectedTech = detectActiveTechForExtraction();
+    $("exSkillTitle").value = (sess?.title && sess.title !== "새 세션") ? sess.title.replace(/…$/, "") : "";
+    $("exSkillTech").value = detectedTech;
+    $("exSkillPurpose").value = "";
+    $("exShareHubCheck").checked = false;
+    $("exSkillStatus").classList.add("hidden");
+    setExtractSkillError("");
+    openModal("extractSkillModal");
+    setTimeout(() => $("exSkillTitle").focus(), 40);
+  }
+
+  let extractingSkill = false;
+  async function runExtractAndRegisterSkill(e) {
+    e.preventDefault();
+    if (extractingSkill) return;
+    const title = $("exSkillTitle").value.trim();
+    const techName = $("exSkillTech").value.trim() || "Default";
+    const purpose = $("exSkillPurpose").value.trim();
+    const shareHub = $("exShareHubCheck").checked;
+    setExtractSkillError("");
+
+    if (!title) {
+      setExtractSkillError("Skill 제목을 입력해 주세요.");
+      $("exSkillTitle").focus();
+      return;
+    }
+    if (!purpose) {
+      setExtractSkillError("Skill화 취지를 입력해 주세요.");
+      $("exSkillPurpose").focus();
+      return;
+    }
+
+    const submitBtn = $("runExtractSkillBtn");
+    const statusBox = $("exSkillStatus");
+    const statusTxt = $("exSkillStatusText");
+    const prevBtnText = submitBtn.textContent;
+    extractingSkill = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = "생성 중...";
+    statusTxt.textContent = "LLM이 대화를 분석해 SKILL.md를 생성하는 중...";
+    statusBox.classList.remove("hidden");
+
     try {
       const res = await fetch("/api/skills/extract", {
         method: "POST",
         headers: apiHeaders(),
-        body: JSON.stringify({ messages: state.messages, user_id: relay.userId }),
+        body: JSON.stringify({
+          messages: state.messages,
+          user_id: relay.userId || state.userConfig.knox_id || "",
+          title,
+          category: techName,
+          purpose,
+          model: $("modelSelect") ? $("modelSelect").value : "",
+        }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || "Skill 추출 실패");
+        throw new Error(err.detail || `Skill 생성 실패 (${res.status})`);
       }
       const data = await res.json();
-      openSkillEditor(data, "현재 대화 Skill화 (검토 및 저장)");
-    } catch (e) {
-      showToast(e.message);
+
+      // If sharing to Hub is requested, check/upload to Hub (enforces per-Tech duplicate name prevention)
+      let hubShared = false;
+      if (shareHub) {
+        if (!relay.userId && !state.userConfig.knox_id) {
+          throw new Error("공용 Skill Hub 공유는 로컬 에이전트 연결 또는 KNOX ID 설정이 필요합니다.");
+        }
+        statusTxt.textContent = "공용 Skill Hub에 등록하는 중...";
+        const hubRes = await fetch("/api/skills", {
+          method: "POST",
+          headers: apiHeaders(),
+          body: JSON.stringify({
+            slug: data.slug,
+            title: data.title || title,
+            description: data.description || purpose.slice(0, 160),
+            category: techName,
+            tags: data.tags || [],
+            content_md: data.content_md,
+            author: relay.userId || state.userConfig.knox_id,
+            files: [],
+          }),
+        });
+        if (!hubRes.ok) {
+          const err = await hubRes.json().catch(() => ({}));
+          throw new Error(err.detail || "공용 Skill Hub 등록 실패");
+        }
+        hubShared = true;
+        await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
+      }
+
+      if (relay.connected) {
+        statusTxt.textContent = "내 로컬 스킬 목록에 등록하는 중...";
+        await relay.saveLocalSkill(data.slug, data.content_md);
+        closeModal("extractSkillModal");
+        showToast(
+          hubShared
+            ? `내 스킬 목록(/${data.slug}) 및 Skill Hub [${techName}]에 등록 완료!`
+            : `내 스킬 목록에 '${data.title}' (/${data.slug}) 등록 완료!`
+        );
+      } else {
+        closeModal("extractSkillModal");
+        openSkillEditor(data, "생성된 Skill 검토 (로컬 에이전트 미연결)");
+        showToast("로컬 에이전트 미연결 상태라 편집창으로 열었습니다. 연결 후 바로 저장하거나 다운로드할 수 있습니다.");
+      }
+    } catch (err) {
+      setExtractSkillError(err.message || "Skill 생성 중 오류가 발생했습니다.");
+      showToast(err.message || "Skill 생성 실패", true);
+    } finally {
+      extractingSkill = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = prevBtnText;
+      statusBox.classList.add("hidden");
     }
   }
 
@@ -3950,7 +4526,7 @@
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        showToast(err.detail || "Hub 업로드 실패");
+        showToast(err.detail || "Hub 업로드 실패", true);
         return;
       }
       const created = await res.json();
@@ -4070,6 +4646,23 @@
         ? `로컬 스킬 · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
         : `[${sk.category || "Default"}] · 등록자 @${sk.author} · 좋아요 ${sk.like_count} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`;
     $("previewContent").textContent = sk.content_md || "";
+    const warnEl = $("previewSecurityWarn");
+    const warns = Array.isArray(sk.security_warnings) ? sk.security_warnings : [];
+    if (warnEl) {
+      if (warns.length) {
+        warnEl.textContent = `⚠ 보안 검토 안내: ${warns.join(" · ")} — 설치 전 내용을 확인하세요.`;
+        warnEl.classList.remove("hidden");
+      } else {
+        warnEl.textContent = "";
+        warnEl.classList.add("hidden");
+      }
+    }
+    const delBtn = $("previewDeleteHubBtn");
+    if (delBtn) {
+      const showDel = Boolean(!sk.isLocal && !sk.isDefault && sk.id && sk.can_delete);
+      delBtn.classList.toggle("hidden", !showDel);
+      delBtn.onclick = showDel ? () => deleteHubSkill(sk) : null;
+    }
     $("previewOpenGeditBtn").classList.add("hidden");
     $("previewInstallLocalBtn").classList.toggle("hidden", Boolean(sk.isLocal || sk.isDefault));
     $("previewUseInChatBtn").classList.toggle("hidden", !sk.isLocal && !sk.isDefault);
@@ -4218,15 +4811,19 @@
     const jid = $("addHspiceJobInput").value.trim();
     if (!jid) return;
     if (!relay.connected) {
-      showToast("로컬 에이전트를 먼저 연결해 주세요.");
+      showToast("로컬 에이전트를 먼저 연결해 주세요.", true);
       return;
     }
     try {
-      await relay.trackHspiceJob(jid, "add");
+      const isSchedId = /^[0-9]+(?:\[[0-9,-]+\])?$/.test(jid);
+      trackSchedulerJobLocal(jid, { run_directory: getActiveWorkspacePath() });
+      if (!isSchedId && state.hspiceMcpReady) {
+        try { await relay.trackHspiceJob(jid, "add"); } catch (_) {}
+      }
       $("addHspiceJobInput").value = "";
       await pollHspiceJobs();
     } catch (err) {
-      showToast(`Job 추가 실패: ${err.message}`);
+      showToast(`Job 추가 실패: ${err.message}`, true);
     }
   });
   $("fileNavUpBtn").onclick = () => {
@@ -4354,7 +4951,7 @@
       const check = await verifyWorkspacePath(path, { apply: true });
       if (!check.ok) {
         setAddWsError(check.message);
-        showToast(check.message);
+        showToast(check.message, true);
         $("newWsPathInput").focus();
         return;
       }
@@ -4373,8 +4970,11 @@
 
   $("harnessBadge").onclick = () => openModal("installModal");
   $("extractSkillBtn").onclick = extractChatToSkill;
+  $("extractSkillForm").addEventListener("submit", runExtractAndRegisterSkill);
   $("saveSkillBtn").onclick = saveSkillFromModal;
-  $("newSkillBtn").onclick = () => openSkillEditor({}, "새 스킬 직접 등록");
+  $("newSkillBtn").onclick = openUploadHubSkillModal;
+  $("hubUploadSkillSelect").onchange = (e) => loadSelectedLocalSkillForHubUpload(e.target.value);
+  $("uploadHubSkillForm").addEventListener("submit", submitLocalSkillToHub);
   $("skLoadZipBtn").onclick = () => $("skZipLoadInput").click();
   $("skZipLoadInput").onchange = (e) => {
     handleDroppedMdFile(e.target.files[0]);
@@ -4652,6 +5252,7 @@
     loadDisabledDefaultSkills();
     loadPowerPreferences();
     loadWorkspacesState();
+    loadTrackedSchedulerJobs();
     const activeWs = getActiveWorkspace();
     const activeSess = getActiveSession();
     if (activeWs && activeSess) {

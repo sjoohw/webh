@@ -522,10 +522,14 @@ html, body {
   background: var(--signal-soft);
 }
 .add-ws-error {
-  font-size: 11px;
-  line-height: 1.4;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.45;
   color: var(--signal);
-  padding: 2px 2px 0;
+  background: var(--signal-soft);
+  border: 1px solid var(--signal-border);
+  border-radius: 6px;
+  padding: 5px 8px;
 }
 .add-ws-actions {
   display: flex;
@@ -2180,6 +2184,72 @@ html, body {
   color: var(--ink);
 }
 
+/* Quick Chat-to-Skill Extraction Modal */
+.req-mark {
+  color: var(--signal);
+  font-weight: 700;
+}
+.locked-pill {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink-muted);
+}
+.readonly-input {
+  background: var(--surface-subtle) !important;
+  color: var(--ink-secondary) !important;
+  cursor: not-allowed;
+  user-select: all;
+}
+.extract-hub-opt {
+  margin-top: 10px;
+  font-size: 12px;
+}
+.extract-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+}
+.hub-upload-meta {
+  padding: 9px 11px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.hub-upload-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.hub-upload-meta-txt {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+.hub-upload-meta-desc {
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+
 /* Tool Trace Drawer (Hermes-style Compact Strip) */
 .tool-trace-wrap {
   display: flex;
@@ -2755,6 +2825,39 @@ html, body {
   color: var(--accent);
   white-space: nowrap;
 }
+.sec-warn-badge {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(217, 119, 6, 0.14);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  color: #b45309;
+  white-space: nowrap;
+}
+[data-theme="dark"] .sec-warn-badge {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.14);
+  border-color: rgba(251, 191, 36, 0.35);
+}
+.preview-security-warn {
+  margin-bottom: 10px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: rgba(217, 119, 6, 0.12);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  color: #b45309;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+[data-theme="dark"] .preview-security-warn {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+}
 .skill-card p {
   margin: 0;
   color: var(--ink-secondary);
@@ -3183,6 +3286,10 @@ html, body {
   font-weight: 500;
   z-index: 100;
   max-width: 380px;
+}
+.toast.toast-error {
+  background: var(--signal);
+  color: #ffffff;
 }
 
 @media (max-width: 900px) {

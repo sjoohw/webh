@@ -401,10 +401,19 @@ class HarnessRelay {
     if (!target) {
       throw new Error("Path를 입력해 주세요.");
     }
+    if (!/^(\/|[A-Za-z]:[\\/])/.test(target)) {
+      throw new Error("절대 경로가 아닙니다.");
+    }
     const prevRequested = this.requestedWorkspacePath || this.workspacePath || "";
     const res = await this.call("session.set_workspace", { workspace_path: target });
+    if (!res || typeof res.workspace_path !== "string" || !res.workspace_path.trim()) {
+      throw new Error("Path를 찾지 못했습니다.");
+    }
     try {
-      await this.call("tool.list_dir", { path: "" });
+      const dirRes = await this.call("tool.list_dir", { path: "" });
+      if (!dirRes || !Array.isArray(dirRes.items)) {
+        throw new Error("Path를 찾지 못했습니다.");
+      }
     } catch (dirErr) {
       if (prevRequested) {
         try {
@@ -581,6 +590,202 @@ class HarnessRelay {
 
   async trackHspiceJob(jobId, action = "add") {
     return this.call("hspice.jobs_track", { job_id: jobId, action });
+  }
+
+  static sanitizeSchedulerJobId(raw) {
+    const s = String(raw || "").trim();
+    if (!s || !/^[A-Za-z0-9._\[\]-]{1,40}$/.test(s)) return "";
+    return s;
+  }
+
+  static extractSubmittedJobIds(command = "", stdout = "", stderr = "") {
+    const combined = `${stdout || ""}\n${stderr || ""}`;
+    const found = [];
+    const seen = new Set();
+    const push = (id) => {
+      const clean = HarnessRelay.sanitizeSchedulerJobId(id);
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      found.push(clean);
+    };
+
+    const patterns = [
+      /Job\s*<([0-9]{3,}(?:\[[0-9,-]+\])?)>/gi,
+      /Submitted\s+(?:batch\s+)?job\s+([0-9]{3,})/gi,
+      /\bjob[_ ]?id\s*[:=]\s*<?([0-9]{3,}(?:\[[0-9,-]+\])?)>?/gi,
+      /\bjob\s+#?([0-9]{4,})\s+(?:is\s+)?submitted\b/gi,
+    ];
+    for (const rx of patterns) {
+      let m;
+      while ((m = rx.exec(combined)) !== null) {
+        push(m[1]);
+      }
+    }
+
+    // Also inspect JSON payloads (e.g. MCP submit_managed_hspice_job results)
+    try {
+      const parsed = JSON.parse(stdout || "");
+      if (parsed && typeof parsed === "object") {
+        if (parsed.scheduler_job_id) push(parsed.scheduler_job_id);
+        if (parsed.lsf_job_id) push(parsed.lsf_job_id);
+      }
+    } catch (_) {}
+
+    return found;
+  }
+
+  static parseSchedulerOutput(stdout = "") {
+    const lines = String(stdout || "").split(/\r?\n/);
+    let hasBjobs = false;
+    let hasJjobs = false;
+    let section = "";
+    const byId = new Map();
+
+    const STATUS_RE = /^(RUN|PEND|DONE|EXIT|PSUSP|USUSP|SSUSP|WAIT|ZOMBI|UNKWN|PROV|RUNNING|PENDING|COMPLETED|FAILED|QUEUED|CANCELLED|FINISHED|HOLD)$/i;
+    const JOBID_RE = /^[0-9]{2,}(?:\[[0-9,-]+\])?$/;
+    const MONTH_RE = /^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)$/i;
+
+    let colMap = null;
+
+    const resetCols = (scheduler) => {
+      colMap = {
+        scheduler,
+        jobId: 0,
+        user: 1,
+        stat: 2,
+        queue: 3,
+        execHost: 5,
+        name: 6,
+      };
+    };
+
+    const parseHeader = (tokens, scheduler) => {
+      const upper = tokens.map((t) => t.toUpperCase());
+      const idIdx = upper.findIndex((t) => t === "JOBID" || t === "JOB_ID" || t === "ID");
+      const stIdx = upper.findIndex((t) => t === "STAT" || t === "STATUS" || t === "STATE");
+      if (idIdx < 0 || stIdx < 0) return false;
+      colMap = {
+        scheduler,
+        jobId: idIdx,
+        user: upper.findIndex((t) => t === "USER" || t === "OWNER"),
+        stat: stIdx,
+        queue: upper.findIndex((t) => t === "QUEUE" || t === "Q" || t === "PARTITION"),
+        execHost: upper.findIndex((t) => t === "EXEC_HOST" || t === "HOST" || t === "NODE"),
+        name: upper.findIndex((t) => t === "JOB_NAME" || t === "NAME" || t === "CMD" || t === "COMMAND"),
+      };
+      return true;
+    };
+
+    const upsertJob = (entry) => {
+      const prev = byId.get(entry.job_id);
+      if (!prev) {
+        byId.set(entry.job_id, entry);
+        return;
+      }
+      byId.set(entry.job_id, {
+        ...prev,
+        ...entry,
+        queue: entry.queue || prev.queue || "",
+        exec_host: (entry.exec_host && entry.exec_host !== "-" ? entry.exec_host : prev.exec_host) || "",
+        name: entry.name || prev.name || "",
+      });
+    };
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line.startsWith("__META__")) {
+        hasBjobs = /\bbjobs=1\b/.test(line);
+        hasJjobs = /\bjjobs=1\b/.test(line);
+        continue;
+      }
+      if (line === "__BJOBS_ACTIVE__" || line === "__BJOBS_TRACKED__") {
+        section = "bjobs";
+        resetCols("bjobs");
+        continue;
+      }
+      if (line === "__JJOBS_ACTIVE__" || line === "__JJOBS_TRACKED__") {
+        section = "jjobs";
+        resetCols("jjobs");
+        continue;
+      }
+      if (!section) continue;
+      if (/^(no unfinished job|no job found|job <.*> is not found|---+)/i.test(line)) continue;
+
+      const tokens = line.split(/\s+/);
+      if (tokens.length < 2) continue;
+      if (parseHeader(tokens, section)) continue;
+
+      const idCol = colMap && colMap.jobId >= 0 ? colMap.jobId : 0;
+      const rawId = tokens[idCol];
+      if (!rawId || !JOBID_RE.test(rawId)) continue;
+
+      let status = colMap && colMap.stat >= 0 && tokens[colMap.stat] ? tokens[colMap.stat] : "";
+      if (!STATUS_RE.test(status)) {
+        const foundSt = tokens.find((t) => STATUS_RE.test(t));
+        status = foundSt || status || "UNKNOWN";
+      }
+      const queue = colMap && colMap.queue >= 0 && tokens[colMap.queue] ? tokens[colMap.queue] : "";
+      const execHost = colMap && colMap.execHost >= 0 && tokens[colMap.execHost] ? tokens[colMap.execHost] : "";
+
+      let name = "";
+      if (colMap && colMap.name >= 0 && colMap.name < tokens.length) {
+        let endIdx = tokens.length;
+        // Strip trailing LSF SUBMIT_TIME (e.g., "Dec 7 13:50" or "2026-12-07 13:50:00")
+        if (endIdx >= colMap.name + 3 && MONTH_RE.test(tokens[endIdx - 3]) && /^\d{1,2}$/.test(tokens[endIdx - 2]) && /^\d{1,2}:\d{2}/.test(tokens[endIdx - 1])) {
+          endIdx -= 3;
+        } else if (endIdx >= colMap.name + 2 && /^\d{4}-\d{2}-\d{2}$/.test(tokens[endIdx - 2]) && /^\d{1,2}:\d{2}/.test(tokens[endIdx - 1])) {
+          endIdx -= 2;
+        }
+        name = tokens.slice(colMap.name, endIdx).join(" ").trim();
+      }
+
+      upsertJob({
+        job_id: rawId,
+        status: status.toUpperCase(),
+        scheduler: section,
+        scheduler_status: status.toUpperCase(),
+        queue: queue === "-" ? "" : queue,
+        exec_host: execHost === "-" ? "" : execHost,
+        name,
+        source: "scheduler",
+      });
+    }
+
+    const schedulers = [];
+    if (hasBjobs) schedulers.push("bjobs");
+    if (hasJjobs) schedulers.push("jjobs");
+    return {
+      available: schedulers.length > 0,
+      schedulers,
+      jobs: Array.from(byId.values()),
+    };
+  }
+
+  async pollSchedulerJobs(jobIds = []) {
+    const safeIds = [];
+    const seen = new Set();
+    for (const raw of jobIds || []) {
+      const clean = HarnessRelay.sanitizeSchedulerJobId(raw);
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        safeIds.push(clean);
+      }
+    }
+    const quotedArgs = safeIds.map((id) => `'${id}'`).join(" ");
+    const bjobsTracked = quotedArgs ? `echo "__BJOBS_TRACKED__"; bjobs -a -w ${quotedArgs} 2>/dev/null || true;` : "";
+    const jjobsTracked = quotedArgs
+      ? `echo "__JJOBS_TRACKED__"; for jid in ${quotedArgs}; do jjobs "$jid" 2>/dev/null || true; done;`
+      : "";
+    const cmd = [
+      'HAS_B=$(command -v bjobs 2>/dev/null || true);',
+      'HAS_J=$(command -v jjobs 2>/dev/null || true);',
+      'echo "__META__ bjobs=${HAS_B:+1} jjobs=${HAS_J:+1}";',
+      `if [ -n "$HAS_B" ]; then echo "__BJOBS_ACTIVE__"; bjobs -w 2>/dev/null || true; ${bjobsTracked} fi;`,
+      `if [ -n "$HAS_J" ]; then echo "__JJOBS_ACTIVE__"; jjobs 2>/dev/null || true; ${jjobsTracked} fi`,
+    ].join(" ");
+    const res = await this.call("tool.run_cmd", { command: cmd, timeout_sec: 12 }, false);
+    return HarnessRelay.parseSchedulerOutput(res?.stdout || "");
   }
 
   async executeLocalTool(name, args) {

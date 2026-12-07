@@ -2176,6 +2176,37 @@ html, body {
   font-weight: 600;
   color: var(--ink);
 }
+.help-version-card {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.help-version-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.help-version-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.help-version-val {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
 .help-guide-section {
   margin-top: 14px;
 }
@@ -2277,6 +2308,25 @@ html, body {
   font-size: 12px;
   color: var(--ink-muted);
   line-height: 1.45;
+}
+.hub-upload-update-banner {
+  padding: 9px 11px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.45;
+  font-weight: 500;
+}
+.hub-upload-update-banner code {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
 }
 
 /* Tool Trace Drawer (Hermes-style Compact Strip) */
@@ -2840,6 +2890,36 @@ html, body {
 .cat-badge:hover {
   border-color: var(--accent);
   color: var(--accent);
+}
+.ver-badge {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  white-space: nowrap;
+}
+.btn-update-skill {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.btn-update-skill:hover {
+  filter: brightness(1.08);
+}
+.btn-installed-skill {
+  background: var(--surface-subtle);
+  border-color: var(--border);
+  color: var(--ink-muted);
+}
+.btn-installed-skill:hover {
+  border-color: var(--border-strong);
+  color: var(--ink-secondary);
 }
 .local-origin-pill {
   display: inline-flex;

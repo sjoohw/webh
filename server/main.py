@@ -56,7 +56,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "version": cfg.agent_version, "scheme": cfg.agent_scheme}
+        return {
+            "status": "ok",
+            "version": cfg.agent_version,
+            "web_ui_version": cfg.web_ui_version,
+            "git_commit": cfg.git_commit,
+            "scheme": cfg.agent_scheme,
+        }
 
     @app.get("/api/config")
     def client_config(request: Request):
@@ -64,6 +70,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "app_title": cfg.app_title,
             "agent_scheme": cfg.agent_scheme,
             "agent_version": cfg.agent_version,
+            "web_ui_version": cfg.web_ui_version,
+            "git_commit": cfg.git_commit,
             "server_url": _public_url(request),
             "llm_model": cfg.llm_model,
             "llm_models": cfg.llm_models,

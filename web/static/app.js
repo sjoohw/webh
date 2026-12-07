@@ -18,6 +18,7 @@
   const STORAGE_APPROVAL_GATE = "spicemate_approval_gate_v1";
   const STORAGE_SCHEDULER_JOBS = "spicemate_scheduler_jobs_v1";
   const STORAGE_LOCAL_SKILL_CATS = "spicemate_local_skill_cats_v1";
+  const STORAGE_LOCAL_SKILL_VERS = "spicemate_local_skill_vers_v1";
   const STORAGE_ACTIVE_RUN = "spicemate_active_run_v1";
   const MAX_CONTEXT_TOKENS = 256000;
   const AUTO_COMPACT_TOKENS = 200000;
@@ -54,6 +55,7 @@
     hubSort: "popular",
     hubTagFilter: "",
     localSkillCategories: {},
+    localSkillVersions: {},
     editingHubSkillId: null,
     likingSkillIds: new Set(),
     previewSkill: null,
@@ -233,17 +235,20 @@
     return m ? m[1] : text;
   }
 
-  function buildSkillMdClient({ slug, title, description, tags, author, content_md }) {
+  function buildSkillMdClient({ slug, title, description, category, tags, author, version, content_md }) {
     const body = stripFrontmatter(content_md).trim();
     const tagsStr = (tags || []).map((t) => yamlScalar(t)).filter(Boolean).join(", ");
+    const catLine = category && String(category).trim() ? `category: ${yamlScalar(String(category).trim())}\n` : "";
+    const verStr = normalizeVersionClient(version || "1.0");
     return (
       `---\n` +
       `name: ${yamlScalar(slug)}\n` +
       `title: ${yamlScalar(title)}\n` +
       `description: ${yamlScalar(description)}\n` +
+      catLine +
       `tags: [${tagsStr}]\n` +
       `author: ${yamlScalar(author || "local")}\n` +
-      `version: 1.0\n` +
+      `version: ${yamlScalar(verStr)}\n` +
       `---\n\n` +
       `${body}\n`
     );
@@ -1833,6 +1838,25 @@
   }
 
   // ---- Config & Local Agent Status ----
+  function renderHelpVersionInfo() {
+    const webEl = $("helpWebUiVersion");
+    if (webEl) {
+      const wv = state.config.web_ui_version || "1.6.0";
+      const sha = state.config.git_commit ? ` (${state.config.git_commit})` : "";
+      webEl.textContent = `v${wv}${sha}`;
+    }
+    const agentEl = $("helpAgentVersion");
+    if (agentEl) {
+      if (relay.connected) {
+        const av = relay.version || state.config.agent_version || "1.5.0";
+        agentEl.textContent = `v${av} (연결됨)`;
+      } else {
+        const expected = state.config.agent_version || "1.5.0";
+        agentEl.textContent = `v${expected} (미연결)`;
+      }
+    }
+  }
+
   async function loadConfig() {
     const res = await fetch("/api/config");
     state.config = await res.json();
@@ -1845,6 +1869,7 @@
     $("settingsInstallCmd").textContent = installCmd;
     $("modelMetaPill").textContent = state.config.llm_model ? `model: ${state.config.llm_model}` : "";
     populateModelSelect();
+    renderHelpVersionInfo();
   }
 
   function populateModelSelect() {
@@ -1947,6 +1972,9 @@
     }
     renderLocalSkills(info.localSkills || []);
     renderDefaultSkills();
+    renderHelpVersionInfo();
+    renderHubCards();
+    renderTop5();
   }
 
   relay.onStatusChange = updateHarnessUI;
@@ -2114,6 +2142,34 @@
     return hay.includes(q);
   }
 
+  function normalizeVersionClient(raw) {
+    let s = String(raw || "").trim().replace(/^[vV]/, "");
+    if (!s) return "1.0";
+    const m = s.match(/\d+(?:\.\d+)*/);
+    return m ? m[0].slice(0, 32) : "1.0";
+  }
+
+  function bumpVersionClient(current) {
+    const clean = normalizeVersionClient(current);
+    const parts = clean.split(".").map((n) => parseInt(n, 10));
+    if (!parts.length || parts.some((n) => Number.isNaN(n))) return "1.1";
+    if (parts.length === 1) return `${parts[0]}.1`;
+    parts[parts.length - 1] += 1;
+    return parts.join(".");
+  }
+
+  function compareVersions(a, b) {
+    const pa = normalizeVersionClient(a).split(".").map((n) => parseInt(n, 10) || 0);
+    const pb = normalizeVersionClient(b).split(".").map((n) => parseInt(n, 10) || 0);
+    const len = Math.max(pa.length, pb.length);
+    for (let i = 0; i < len; i++) {
+      const va = pa[i] || 0;
+      const vb = pb[i] || 0;
+      if (va !== vb) return va > vb ? 1 : -1;
+    }
+    return 0;
+  }
+
   function loadLocalSkillCategories() {
     try {
       const raw = localStorage.getItem(STORAGE_LOCAL_SKILL_CATS);
@@ -2147,11 +2203,56 @@
     return "Default";
   }
 
+  function loadLocalSkillVersions() {
+    try {
+      const raw = localStorage.getItem(STORAGE_LOCAL_SKILL_VERS);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") state.localSkillVersions = parsed;
+      }
+    } catch (_) {}
+  }
+
+  function saveLocalSkillVersions() {
+    try {
+      localStorage.setItem(STORAGE_LOCAL_SKILL_VERS, JSON.stringify(state.localSkillVersions || {}));
+    } catch (_) {}
+  }
+
+  function setLocalSkillVersion(slug, version) {
+    const s = String(slug || "").trim();
+    if (!s) return;
+    state.localSkillVersions[s] = normalizeVersionClient(version || "1.0");
+    saveLocalSkillVersions();
+  }
+
+  function getLocalSkillVersion(sk) {
+    if (!sk) return "1.0";
+    const cached = state.localSkillVersions[sk.slug];
+    if (cached) return normalizeVersionClient(cached);
+    if (sk.version && String(sk.version).trim()) return normalizeVersionClient(sk.version);
+    return "1.0";
+  }
+
+  function findLocalSkillMatch(sk) {
+    if (!sk || !relay.connected) return null;
+    const locals = Array.isArray(relay.localSkills) ? relay.localSkills : [];
+    const skSlug = String(sk.slug || "").trim().toLowerCase();
+    const skTitle = String(sk.title || "").trim().toLowerCase();
+    return (
+      locals.find((ls) => ls.slug && skSlug && ls.slug.toLowerCase() === skSlug) ||
+      locals.find((ls) => ls.title && skTitle && ls.title.trim().toLowerCase() === skTitle) ||
+      null
+    );
+  }
+
   let hydratingLocalCats = false;
   async function hydrateLocalSkillCategories() {
     if (!relay.connected || hydratingLocalCats) return;
     const locals = Array.isArray(relay.localSkills) ? relay.localSkills : [];
-    const missing = locals.filter((sk) => sk && sk.slug && !state.localSkillCategories[sk.slug]);
+    const missing = locals.filter(
+      (sk) => sk && sk.slug && (!state.localSkillCategories[sk.slug] || !state.localSkillVersions[sk.slug])
+    );
     if (!missing.length) return;
     hydratingLocalCats = true;
     let changed = false;
@@ -2160,8 +2261,8 @@
         try {
           const res = await relay.readLocalSkill(sk.slug);
           const fm = parseLocalSkillFrontmatter(res?.content_md || "");
-          const cat = fm.category || "Default";
-          setLocalSkillCategory(sk.slug, cat);
+          setLocalSkillCategory(sk.slug, fm.category || "Default");
+          setLocalSkillVersion(sk.slug, fm.version || "1.0");
           changed = true;
         } catch (_) {}
       }
@@ -2171,6 +2272,8 @@
     if (changed) {
       renderDefaultSkills();
       renderLocalSkills(relay.localSkills || []);
+      renderHubCards();
+      renderTop5();
       refreshCategoryDatalist();
     }
   }
@@ -2387,11 +2490,14 @@
           li.className = "compact-item default-skill-item local-in-cat-item";
           const fCount = Array.isArray(sk.files) ? sk.files.length : 0;
           const fileBadge = fCount > 0 ? `<span class="file-badge">+${fCount} 파일</span>` : "";
+          const localVer = getLocalSkillVersion(sk);
+          const verBadge = `<span class="ver-badge">v${escapeHtml(localVer)}</span>`;
           li.innerHTML = `
             <div class="compact-item-top">
               <div class="compact-title-wrap">
                 <span class="local-origin-pill">로컬</span>
                 <span class="compact-title mono-slug" title="${escapeHtml(sk.description || sk.title)}">/${escapeHtml(sk.slug)}</span>
+                ${verBadge}
                 ${fileBadge}
               </div>
               <div class="compact-actions">
@@ -2474,11 +2580,14 @@
       const fileBadge = fCount > 0 ? `<span class="file-badge">+${fCount} 파일</span>` : "";
       const cat = getLocalSkillCategory(sk);
       const catBadge = `<span class="cat-badge${cat === "Default" ? " is-default" : ""}">${escapeHtml(cat)}</span>`;
+      const localVer = getLocalSkillVersion(sk);
+      const verBadge = `<span class="ver-badge">v${escapeHtml(localVer)}</span>`;
       li.innerHTML = `
         <div class="compact-item-top">
           <div class="compact-title-wrap">
             ${catBadge}
             <span class="compact-title mono-slug" title="${escapeHtml(sk.description || sk.title)}">/${escapeHtml(sk.slug)}</span>
+            ${verBadge}
             ${fileBadge}
           </div>
           <div class="compact-actions">
@@ -2505,13 +2614,18 @@
 
     const prevSkills = Array.isArray(relay.localSkills) ? [...relay.localSkills] : [];
     const prevCat = state.localSkillCategories[sk.slug];
+    const prevVer = state.localSkillVersions[sk.slug];
 
     // Optimistic immediate removal (0ms UI feedback)
     relay.localSkills = prevSkills.filter((item) => item.slug !== sk.slug);
     delete state.localSkillCategories[sk.slug];
+    delete state.localSkillVersions[sk.slug];
     saveLocalSkillCategories();
+    saveLocalSkillVersions();
     renderLocalSkills(relay.localSkills);
     renderDefaultSkills();
+    renderHubCards();
+    renderTop5();
     showToast(`로컬 스킬 '/${sk.slug}'을 삭제했습니다.`);
 
     try {
@@ -2520,9 +2634,13 @@
       // Rollback on failure
       relay.localSkills = prevSkills;
       if (prevCat) state.localSkillCategories[sk.slug] = prevCat;
+      if (prevVer) state.localSkillVersions[sk.slug] = prevVer;
       saveLocalSkillCategories();
+      saveLocalSkillVersions();
       renderLocalSkills(relay.localSkills);
       renderDefaultSkills();
+      renderHubCards();
+      renderTop5();
       showToast(`로컬 스킬 삭제 실패: ${e.message}`, true);
     }
   }
@@ -2531,9 +2649,14 @@
     try {
       const res = await relay.readLocalSkill(slug);
       const localFiles = Array.isArray(res.files) ? res.files.map((p) => ({ path: p })) : [];
+      const fm = parseLocalSkillFrontmatter(res.content_md || "");
+      const localVer = normalizeVersionClient(fm.version || getLocalSkillVersion({ slug }));
+      setLocalSkillVersion(slug, localVer);
       openPreviewModal({
         slug,
         title: res.title || slug,
+        category: fm.category || getLocalSkillCategory({ slug }),
+        version: localVer,
         author: "로컬 설치됨",
         content_md: res.content_md || "",
         files: localFiles,
@@ -2559,11 +2682,9 @@
   }
 
   // ---- Top 5, Tags & Skill Hub ----
-  async function loadTop5() {
-    const res = await fetch("/api/skills/top5", { headers: apiHeaders() });
-    const data = await res.json();
-    state.top5Skills = data.items || [];
+  function renderTop5() {
     const ul = $("top5List");
+    if (!ul) return;
     if (!state.top5Skills.length) {
       ul.innerHTML = `<li class="empty-hint">등록된 공용 스킬이 아직 없습니다.</li>`;
       return;
@@ -2573,16 +2694,22 @@
       const li = document.createElement("li");
       li.className = "compact-item";
       const rank = String(idx + 1).padStart(2, "0");
+      const hubVer = normalizeVersionClient(sk.version || "1.0");
+      const existingLocal = findLocalSkillMatch(sk);
+      const localVer = existingLocal ? getLocalSkillVersion(existingLocal) : "";
+      const hasUpdate = Boolean(existingLocal && compareVersions(hubVer, localVer) > 0);
+      const btnCls = hasUpdate ? "btn btn-xs btn-update-skill get-btn" : existingLocal ? "btn btn-xs btn-installed-skill get-btn" : "btn btn-xs get-btn";
+      const btnText = hasUpdate ? "업데이트" : existingLocal ? "설치됨" : "받기";
       li.innerHTML = `
         <div class="compact-item-top">
           <div class="compact-title-wrap">
             <span class="rank-num">${rank}</span>
             <span class="compact-title" title="${escapeHtml(sk.title)}">${escapeHtml(sk.title)}</span>
           </div>
-          <button class="btn btn-xs get-btn">받기</button>
+          <button class="${btnCls}">${btnText}</button>
         </div>
         <div class="compact-sub">
-          <span class="compact-sub-text">@${escapeHtml(sk.author)}</span>
+          <span class="compact-sub-text">@${escapeHtml(sk.author)} · v${escapeHtml(hubVer)}</span>
           <span class="like-meta">${ICONS.heartSm} ${sk.like_count}</span>
         </div>
       `;
@@ -2590,6 +2717,13 @@
       li.querySelector(".get-btn").onclick = () => installHubSkillToLocal(sk);
       ul.appendChild(li);
     });
+  }
+
+  async function loadTop5() {
+    const res = await fetch("/api/skills/top5", { headers: apiHeaders() });
+    const data = await res.json();
+    state.top5Skills = data.items || [];
+    renderTop5();
   }
 
   async function loadHubCategories() {
@@ -2733,6 +2867,8 @@
         .join("");
       const catName = sk.category || "Default";
       const catBadge = `<button type="button" class="cat-badge${catName === "Default" ? " is-default" : ""}" data-cat="${escapeHtml(catName)}" title="카테고리 필터">${escapeHtml(catName)}</button>`;
+      const hubVer = normalizeVersionClient(sk.version || "1.0");
+      const verBadge = `<span class="ver-badge">v${escapeHtml(hubVer)}</span>`;
       const pkgBadge = sk.file_count > 0 ? `<span class="file-badge">ZIP · +${sk.file_count} 파일</span>` : "";
       const warns = Array.isArray(sk.security_warnings) ? sk.security_warnings : [];
       const warnBadge = warns.length
@@ -2744,6 +2880,14 @@
       const delBtnHtml = sk.can_delete
         ? `<button class="btn btn-xs btn-ghost delete-hub-btn" title="이 스킬 삭제 (작성자/관리자)">삭제</button>`
         : "";
+      const existingLocal = findLocalSkillMatch(sk);
+      const localVer = existingLocal ? getLocalSkillVersion(existingLocal) : "";
+      const hasUpdate = Boolean(existingLocal && compareVersions(hubVer, localVer) > 0);
+      const installBtnHtml = hasUpdate
+        ? `<button class="btn btn-xs btn-update-skill install-btn" title="로컬 v${escapeHtml(localVer)} → Hub v${escapeHtml(hubVer)} 업데이트">업데이트 (v${escapeHtml(localVer)} → v${escapeHtml(hubVer)})</button>`
+        : existingLocal
+          ? `<button class="btn btn-xs btn-installed-skill install-btn" title="최신 버전(v${escapeHtml(localVer)})이 설치되어 있습니다">설치됨 (v${escapeHtml(localVer)})</button>`
+          : `<button class="btn btn-xs btn-primary install-btn">내 PC에 받기</button>`;
       card.innerHTML = `
         <div class="skill-card-head">
           <div class="skill-card-titles">
@@ -2751,6 +2895,7 @@
             <div class="skill-slug-row">
               ${catBadge}
               <span class="skill-slug-sub">/${escapeHtml(sk.slug)}</span>
+              ${verBadge}
               ${pkgBadge}
               ${warnBadge}
             </div>
@@ -2771,7 +2916,7 @@
             ${editBtnHtml}
             ${delBtnHtml}
             <button class="btn btn-xs preview-btn">미리보기</button>
-            <button class="btn btn-xs btn-primary install-btn">내 PC에 받기</button>
+            ${installBtnHtml}
           </div>
         </div>
       `;
@@ -2870,12 +3015,13 @@
         title: sk.title,
         description: sk.description,
         category: sk.category || "Default",
+        version: sk.version || "1.0",
         tags: sk.tags || [],
         content_md: sk.content_md || "",
         files: [],
         isHubEdit: true,
       },
-      `Skill Hub 스킬 수정 (/${sk.slug})`
+      `Skill Hub 스킬 수정 (/${sk.slug} · 현재 v${normalizeVersionClient(sk.version || "1.0")})`
     );
   }
 
@@ -2918,34 +3064,58 @@
 
   async function installHubSkillToLocal(sk) {
     const hasFiles = (sk.file_count || 0) > 0;
+    const hubVer = normalizeVersionClient(sk.version || "1.0");
     if (relay.connected) {
-      const existing = (relay.localSkills || []).find(
-        (ls) =>
-          (ls.slug && sk.slug && ls.slug.toLowerCase() === sk.slug.toLowerCase()) ||
-          (ls.title && sk.title && ls.title.trim().toLowerCase() === sk.title.trim().toLowerCase())
-      );
+      const existing = findLocalSkillMatch(sk);
+      const isUpdate = Boolean(existing);
+      let prevLocalVer = "";
       if (existing) {
-        showToast(`이미 설치되어 있는 스킬입니다: '${existing.title || existing.slug}' (/${existing.slug})`, true);
-        return;
+        prevLocalVer = getLocalSkillVersion(existing);
+        if (compareVersions(hubVer, prevLocalVer) <= 0) {
+          showToast(`이미 최신 버전(v${prevLocalVer})이 설치되어 있습니다: '${existing.title || existing.slug}' (/${existing.slug})`, true);
+          return;
+        }
       }
+      const targetSlug = (existing && existing.slug) || sk.slug;
       try {
         if (hasFiles) {
           const res = await fetch(`/api/skills/${sk.id}?include_files=1`, { headers: apiHeaders() });
           if (!res.ok) throw new Error("스킬 패키지 파일을 불러오지 못했습니다.");
           const full = await res.json();
+          const finalVer = normalizeVersionClient(full.version || hubVer);
           const filesPayload = (full.files || [])
             .filter((f) => typeof f.content_b64 === "string")
             .map((f) => ({ path: f.path, content_b64: f.content_b64 }));
-          setLocalSkillCategory(full.slug, full.category || sk.category || "Default");
-          await relay.saveLocalSkill(full.slug, full.content_md, filesPayload);
+          setLocalSkillCategory(targetSlug, full.category || sk.category || "Default");
+          setLocalSkillVersion(targetSlug, finalVer);
+          await relay.saveLocalSkill(targetSlug, full.content_md, filesPayload);
           renderDefaultSkills();
-          showToast(`'${full.slug}/' 폴더(부속 파일 ${filesPayload.length}개 포함)로 로컬 스킬에 저장했습니다.`);
+          renderHubCards();
+          renderTop5();
+          if (state.previewSkill && state.previewSkill.id === sk.id) {
+            updatePreviewInstallButton(sk);
+          }
+          showToast(
+            isUpdate
+              ? `'${full.title || targetSlug}'을 v${prevLocalVer} → v${finalVer}로 업데이트했습니다! (부속 파일 ${filesPayload.length}개 포함)`
+              : `'${targetSlug}/' 폴더(v${finalVer}, 부속 파일 ${filesPayload.length}개 포함)로 로컬 스킬에 저장했습니다.`
+          );
           return;
         }
-        setLocalSkillCategory(sk.slug, sk.category || "Default");
-        await relay.saveLocalSkill(sk.slug, sk.content_md);
+        setLocalSkillCategory(targetSlug, sk.category || "Default");
+        setLocalSkillVersion(targetSlug, hubVer);
+        await relay.saveLocalSkill(targetSlug, sk.content_md);
         renderDefaultSkills();
-        showToast(`'${sk.slug}.md'를 내 PC 로컬 스킬에 저장했습니다.`);
+        renderHubCards();
+        renderTop5();
+        if (state.previewSkill && state.previewSkill.id === sk.id) {
+          updatePreviewInstallButton(sk);
+        }
+        showToast(
+          isUpdate
+            ? `'${sk.title || targetSlug}'을 v${prevLocalVer} → v${hubVer}로 업데이트했습니다!`
+            : `'${targetSlug}.md' (v${hubVer})를 내 PC 로컬 스킬에 저장했습니다.`
+        );
         return;
       } catch (e) {
         showToast(`로컬 저장 실패: ${e.message}`, true);
@@ -4287,12 +4457,16 @@
                     const savedSlug = localRes?.slug || fnArgs.slug || "";
                     const fm = parseLocalSkillFrontmatter(fnArgs.content_md || "");
                     const savedCat = fnArgs.category || fm.category || "Default";
+                    const savedVer = normalizeVersionClient(fm.version || "1.0");
                     if (savedSlug) {
                       setLocalSkillCategory(savedSlug, savedCat);
+                      setLocalSkillVersion(savedSlug, savedVer);
                       renderDefaultSkills();
                       renderLocalSkills(relay.localSkills || []);
+                      renderHubCards();
+                      renderTop5();
                     }
-                    showToast(`내 스킬 목록에 '${fnArgs.title || savedSlug}' (/${savedSlug}) [${savedCat}] 저장 완료!`);
+                    showToast(`내 스킬 목록에 '${fnArgs.title || savedSlug}' (/${savedSlug}) [${savedCat}] v${savedVer} 저장 완료!`);
                   } else if (fnName === "run_cmd") {
                     const submittedIds = window.HarnessRelay.extractSubmittedJobIds(
                       fnArgs.command || "",
@@ -4720,6 +4894,9 @@
     $("skSlug").classList.toggle("readonly-input", isHubEdit);
     $("skDesc").value = data.description || "";
     $("skCategory").value = data.category || state.hubCategoryFilter || "Default";
+    $("skVersion").value = isHubEdit
+      ? bumpVersionClient(data.version || "1.0")
+      : normalizeVersionClient(data.version || "1.0");
     $("skTags").value = (data.tags || []).join(", ");
     $("skContent").value = data.content_md || "";
     $("skAuthorLabel").textContent = relay.userId || state.userConfig.knox_id || "미연결";
@@ -4803,6 +4980,7 @@
   }
 
   let selectedUploadLocalSkill = null;
+  let matchedHubSkillForUpload = null;
   let uploadingLocalToHub = false;
 
   function setHubUploadError(msg = "") {
@@ -4817,10 +4995,29 @@
     }
   }
 
+  function findEditableHubMatchForLocal(slug, title) {
+    const s = String(slug || "").trim().toLowerCase();
+    const t = String(title || "").trim().toLowerCase();
+    const hub = Array.isArray(state.hubSkills) ? state.hubSkills : [];
+    return (
+      hub.find((h) => h.can_delete && h.slug && s && h.slug.toLowerCase() === s) ||
+      hub.find((h) => h.can_delete && h.title && t && h.title.trim().toLowerCase() === t) ||
+      null
+    );
+  }
+
   async function loadSelectedLocalSkillForHubUpload(slug) {
     selectedUploadLocalSkill = null;
+    matchedHubSkillForUpload = null;
     const metaBox = $("hubUploadMetaBox");
+    const updateBanner = $("hubUploadUpdateBanner");
+    const submitBtn = $("submitHubUploadBtn");
     setHubUploadError("");
+    if (updateBanner) {
+      updateBanner.classList.add("hidden");
+      updateBanner.innerHTML = "";
+    }
+    if (submitBtn) submitBtn.textContent = "Skill Hub에 올리기";
     if (!slug || !relay.connected) {
       metaBox.classList.add("hidden");
       metaBox.innerHTML = "";
@@ -4833,7 +5030,8 @@
       const localMeta = (relay.localSkills || []).find((s) => s.slug === slug) || {};
       const title = fm.title || res.title || localMeta.title || slug;
       const description = fm.description || localMeta.description || `${title} 작업 가이드`;
-      const category = fm.category || detectActiveTechForExtraction() || "Default";
+      const category = fm.category || getLocalSkillCategory({ slug }) || detectActiveTechForExtraction() || "Default";
+      const version = normalizeVersionClient(fm.version || getLocalSkillVersion({ slug }));
       const tags = Array.isArray(fm.tags) ? fm.tags : [];
       const files = Array.isArray(res.files) ? res.files : [];
 
@@ -4842,22 +5040,37 @@
         title,
         description,
         category,
+        version,
         tags,
         content_md: contentMd,
         files,
       };
 
-      $("hubUploadTitle").value = title;
-      $("hubUploadTags").value = tags.join(", ");
+      const matched = findEditableHubMatchForLocal(slug, title);
+      matchedHubSkillForUpload = matched;
+
+      $("hubUploadTitle").value = matched ? matched.title || title : title;
+      $("hubUploadTags").value = (tags.length ? tags : (matched?.tags || [])).join(", ");
       const authorLabel = relay.userId || state.userConfig.knox_id || "미확인";
       metaBox.innerHTML = `
         <div class="hub-upload-meta-row">
           <span class="cat-badge">${escapeHtml(category)}</span>
+          <span class="ver-badge">로컬 v${escapeHtml(version)}</span>
           <span class="hub-upload-meta-txt">등록자: <strong>${escapeHtml(authorLabel)}</strong>${files.length ? ` · 부속 파일 ${files.length}개 포함` : ""}</span>
         </div>
         <div class="hub-upload-meta-desc">${escapeHtml(description)}</div>
       `;
       metaBox.classList.remove("hidden");
+
+      if (matched && updateBanner) {
+        const curHubVer = normalizeVersionClient(matched.version || "1.0");
+        const nextHubVer = bumpVersionClient(curHubVer);
+        updateBanner.innerHTML =
+          `🔄 이미 Skill Hub에 등록된 내 스킬입니다 (<code>/${escapeHtml(matched.slug)}</code> · ` +
+          `현재 <strong>v${escapeHtml(curHubVer)}</strong> → 업데이트 시 <strong>v${escapeHtml(nextHubVer)}</strong> 자동 반영 · 부속 파일 포함)`;
+        updateBanner.classList.remove("hidden");
+        if (submitBtn) submitBtn.textContent = `Skill Hub 업데이트 (v${nextHubVer})`;
+      }
     } catch (e) {
       metaBox.classList.add("hidden");
       setHubUploadError(`선택한 로컬 스킬을 읽지 못했습니다: ${e.message}`);
@@ -4869,12 +5082,19 @@
     const sel = $("hubUploadSkillSelect");
     const submitBtn = $("submitHubUploadBtn");
     const metaBox = $("hubUploadMetaBox");
+    const updateBanner = $("hubUploadUpdateBanner");
     sel.innerHTML = "";
     $("hubUploadTitle").value = "";
     $("hubUploadTags").value = "";
     metaBox.classList.add("hidden");
     metaBox.innerHTML = "";
+    if (updateBanner) {
+      updateBanner.classList.add("hidden");
+      updateBanner.innerHTML = "";
+    }
+    submitBtn.textContent = "Skill Hub에 올리기";
     selectedUploadLocalSkill = null;
+    matchedHubSkillForUpload = null;
 
     if (!relay.connected) {
       sel.innerHTML = `<option value="">로컬 에이전트 미연결</option>`;
@@ -4886,7 +5106,10 @@
     }
 
     try {
-      await relay.refreshLocalSkills();
+      await Promise.all([
+        relay.refreshLocalSkills(),
+        !state.hubSkills.length ? loadHubSkills() : Promise.resolve(),
+      ]);
     } catch (_) {}
 
     const locals = Array.isArray(relay.localSkills) ? relay.localSkills : [];
@@ -4905,7 +5128,9 @@
       const opt = document.createElement("option");
       opt.value = sk.slug;
       const fCount = Array.isArray(sk.files) && sk.files.length ? ` (+${sk.files.length} 파일)` : "";
-      opt.textContent = `${sk.title || sk.slug} (/${sk.slug})${fCount}`;
+      const matched = findEditableHubMatchForLocal(sk.slug, sk.title);
+      const matchHint = matched ? ` [Hub v${normalizeVersionClient(matched.version || "1.0")} 업데이트]` : "";
+      opt.textContent = `${sk.title || sk.slug} (/${sk.slug})${fCount}${matchHint}`;
       sel.appendChild(opt);
     });
 
@@ -4939,9 +5164,10 @@
 
     const submitBtn = $("submitHubUploadBtn");
     const prevText = submitBtn.textContent;
+    const isUpdate = Boolean(matchedHubSkillForUpload && matchedHubSkillForUpload.id);
     uploadingLocalToHub = true;
     submitBtn.disabled = true;
-    submitBtn.textContent = "업로드 중...";
+    submitBtn.textContent = isUpdate ? "업데이트 중..." : "업로드 중...";
 
     try {
       const filesPayload = [];
@@ -4954,14 +5180,43 @@
         }
       }
 
+      if (isUpdate) {
+        const res = await fetch(`/api/skills/${matchedHubSkillForUpload.id}`, {
+          method: "PUT",
+          headers: apiHeaders(),
+          body: JSON.stringify({
+            title,
+            description: selectedUploadLocalSkill.description || `${title} 작업 가이드`,
+            category: selectedUploadLocalSkill.category || matchedHubSkillForUpload.category || "Default",
+            tags,
+            content_md: selectedUploadLocalSkill.content_md,
+            files: filesPayload,
+          }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || "Skill Hub 업데이트 실패");
+        }
+        const updated = await res.json();
+        setLocalSkillVersion(slug, updated.version || bumpVersionClient(matchedHubSkillForUpload.version || "1.0"));
+        setLocalSkillCategory(slug, updated.category || selectedUploadLocalSkill.category || "Default");
+        closeModal("uploadHubSkillModal");
+        showToast(`Skill Hub '${updated.title}'을 v${updated.version}로 업데이트했습니다!`);
+        await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
+        renderDefaultSkills();
+        renderLocalSkills(relay.localSkills || []);
+        return;
+      }
+
       const res = await fetch("/api/skills", {
         method: "POST",
         headers: apiHeaders(),
         body: JSON.stringify({
-          slug: slugifyClient(title) || slug,
+          slug: slugifyClient(slug) || slugifyClient(title),
           title,
           description: selectedUploadLocalSkill.description || `${title} 작업 가이드`,
           category: selectedUploadLocalSkill.category || "Default",
+          version: selectedUploadLocalSkill.version || "1.0",
           tags,
           content_md: selectedUploadLocalSkill.content_md,
           author: relay.userId || state.userConfig.knox_id,
@@ -4973,8 +5228,9 @@
         throw new Error(err.detail || "Skill Hub 업로드 실패");
       }
       const created = await res.json();
+      setLocalSkillVersion(slug, created.version || "1.0");
       closeModal("uploadHubSkillModal");
-      showToast(`Skill Hub [${created.category || "Default"}]에 '${created.title}' 업로드 완료!`);
+      showToast(`Skill Hub [${created.category || "Default"}]에 '${created.title}' (v${created.version || "1.0"}) 업로드 완료!`);
       await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
     } catch (err) {
       setHubUploadError(err.message || "Skill Hub 업로드 중 오류가 발생했습니다.");
@@ -5167,6 +5423,7 @@
     const rawSlug = $("skSlug").value.trim();
     const description = $("skDesc").value.trim();
     const category = $("skCategory").value.trim() || "Default";
+    const version = $("skVersion").value.trim();
     const tags = $("skTags").value.split(",").map((s) => s.trim()).filter(Boolean);
     const content_md = $("skContent").value.trim();
     const saveLocal = $("skSaveLocal").checked;
@@ -5187,6 +5444,7 @@
           title,
           description,
           category,
+          version: version || undefined,
           tags,
           content_md,
         }),
@@ -5196,9 +5454,10 @@
         showToast(err.detail || "스킬 수정 실패", true);
         return;
       }
+      const updated = await res.json();
       state.editingHubSkillId = null;
       closeModal("skillModal");
-      showToast(`'${title}' 스킬을 수정했습니다.`);
+      showToast(`'${updated.title || title}' 스킬을 v${updated.version || version || "1.1"}로 수정했습니다.`);
       await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
       return;
     }
@@ -5227,6 +5486,7 @@
           title,
           description,
           category,
+          version: normalizeVersionClient(version || "1.0"),
           tags,
           content_md,
           author: relay.userId || state.userConfig.knox_id,
@@ -5239,6 +5499,7 @@
         return;
       }
       const created = await res.json();
+      const createdVer = normalizeVersionClient(created.version || version || "1.0");
       if (saveLocal && relay.connected) {
         try {
           let localFilesPayload = filesPayload;
@@ -5252,6 +5513,7 @@
             }
           }
           setLocalSkillCategory(created.slug, created.category || category || "Default");
+          setLocalSkillVersion(created.slug, createdVer);
           await relay.saveLocalSkill(created.slug, created.content_md, localFilesPayload);
           renderDefaultSkills();
         } catch (e) {
@@ -5261,14 +5523,17 @@
       await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
       showToast(
         filesPayload.length > 0
-          ? `공용 Skill Hub에 패키지(부속 파일 ${filesPayload.length}개 포함)를 공유했습니다.`
-          : "공용 Skill Hub에 공유했습니다."
+          ? `공용 Skill Hub에 패키지(v${createdVer}, 부속 파일 ${filesPayload.length}개 포함)를 공유했습니다.`
+          : `공용 Skill Hub에 공유했습니다 (v${createdVer}).`
       );
     } else if (saveLocal) {
+      const localVer = normalizeVersionClient(version || "1.0");
       const fullLocalMd = buildSkillMdClient({
         slug: safeSlug,
         title,
         description,
+        category,
+        version: localVer,
         tags,
         author: relay.userId || state.userConfig.knox_id || "local",
         content_md,
@@ -5283,12 +5548,14 @@
       } else {
         try {
           setLocalSkillCategory(safeSlug, category || "Default");
+          setLocalSkillVersion(safeSlug, localVer);
           await relay.saveLocalSkill(safeSlug, fullLocalMd, filesPayload);
           renderDefaultSkills();
+          renderHubCards();
           showToast(
             filesPayload.length > 0
-              ? `'${safeSlug}/' 폴더(부속 파일 ${filesPayload.length}개 포함)로 로컬 스킬에 저장했습니다.`
-              : `'${safeSlug}.md'를 내 PC 로컬 스킬에 저장했습니다.`
+              ? `'${safeSlug}/' 폴더(v${localVer}, 부속 파일 ${filesPayload.length}개 포함)로 로컬 스킬에 저장했습니다.`
+              : `'${safeSlug}.md' (v${localVer})를 내 PC 로컬 스킬에 저장했습니다.`
           );
         } catch (e) {
           showToast(`로컬 저장 실패: ${e.message}`);
@@ -5348,16 +5615,40 @@
   }
 
   // ---- Preview & Modal Helpers ----
+  function updatePreviewInstallButton(sk) {
+    const btn = $("previewInstallLocalBtn");
+    if (!btn) return;
+    const hide = Boolean(sk.isLocal || sk.isDefault);
+    btn.classList.toggle("hidden", hide);
+    if (hide) return;
+    const hubVer = normalizeVersionClient(sk.version || "1.0");
+    const existingLocal = findLocalSkillMatch(sk);
+    const localVer = existingLocal ? getLocalSkillVersion(existingLocal) : "";
+    const hasUpdate = Boolean(existingLocal && compareVersions(hubVer, localVer) > 0);
+    btn.classList.remove("btn-primary", "btn-update-skill", "btn-installed-skill");
+    if (hasUpdate) {
+      btn.classList.add("btn-update-skill");
+      btn.textContent = `업데이트 (v${localVer} → v${hubVer})`;
+    } else if (existingLocal) {
+      btn.classList.add("btn-installed-skill");
+      btn.textContent = `설치됨 (v${localVer})`;
+    } else {
+      btn.classList.add("btn-primary");
+      btn.textContent = "내 PC에 받기";
+    }
+  }
+
   function openPreviewModal(sk) {
     state.previewSkill = sk;
     const files = Array.isArray(sk.files) ? sk.files : [];
     const hasFiles = files.length > 0;
+    const verText = `v${normalizeVersionClient(sk.version || "1.0")}`;
     $("previewTitle").textContent = sk.title || sk.slug;
     $("previewMeta").textContent = sk.isDefault
       ? `서버 제공 스킬 [${sk.category || "Default"}] · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
       : sk.isLocal
-        ? `로컬 스킬 · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
-        : `[${sk.category || "Default"}] · 등록자 @${sk.author} · 좋아요 ${sk.like_count} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`;
+        ? `로컬 스킬 [${sk.category || "Default"}] · ${verText} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
+        : `[${sk.category || "Default"}] · ${verText} · 등록자 @${sk.author} · 좋아요 ${sk.like_count} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`;
     $("previewContent").textContent = sk.content_md || "";
     const warnEl = $("previewSecurityWarn");
     const warns = Array.isArray(sk.security_warnings) ? sk.security_warnings : [];
@@ -5383,7 +5674,7 @@
       delBtn.onclick = showDel ? () => deleteHubSkill(sk) : null;
     }
     $("previewOpenGeditBtn").classList.add("hidden");
-    $("previewInstallLocalBtn").classList.toggle("hidden", Boolean(sk.isLocal || sk.isDefault));
+    updatePreviewInstallButton(sk);
     $("previewUseInChatBtn").classList.toggle("hidden", !sk.isLocal && !sk.isDefault);
     $("previewDownloadMdBtn").textContent = !sk.isLocal && !sk.isDefault && hasFiles ? ".zip 패키지 다운로드" : ".md 파일 다운로드";
 
@@ -5574,7 +5865,10 @@
 
   // Settings / First-Use Notice Modal
   $("openSettingsBtn").onclick = () => openSettingsModal(!state.userConfig.knox_id);
-  $("openHelpBtn").onclick = () => openModal("helpModal");
+  $("openHelpBtn").onclick = () => {
+    renderHelpVersionInfo();
+    openModal("helpModal");
+  };
   $("copyContactKnoxBtn").onclick = async () => {
     const knoxId = ($("contactKnoxId")?.textContent || "sjoo.hwang").trim();
     const ok = await copyToClipboard(knoxId);
@@ -5986,6 +6280,7 @@
     loadWorkspacesState();
     loadTrackedSchedulerJobs();
     loadLocalSkillCategories();
+    loadLocalSkillVersions();
     const activeWs = getActiveWorkspace();
     const activeSess = getActiveSession();
     if (activeWs && activeSess) {

@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS skills (
     description       TEXT NOT NULL,
     content_md        TEXT NOT NULL,
     category          TEXT NOT NULL DEFAULT 'Default',
+    version           TEXT NOT NULL DEFAULT '1.0',
     tags              TEXT NOT NULL DEFAULT '[]',
     author            TEXT NOT NULL,
     author_os_user    TEXT NOT NULL DEFAULT '',
@@ -105,6 +106,20 @@ class DuplicateSkillError(ValueError):
     """Raised when a skill with the same title or slug already exists in the same category/Tech."""
 
 
+def normalize_version(raw: Optional[str]) -> str:
+    s = re.sub(r"[^0-9A-Za-z._-]+", "", str(raw or "").strip().lstrip("vV"))[:24]
+    return s or "1.0"
+
+
+def bump_version(current: Optional[str]) -> str:
+    ver = normalize_version(current)
+    m = re.match(r"^(.*?)(\d+)$", ver)
+    if m:
+        prefix, num = m.group(1), int(m.group(2))
+        return f"{prefix}{num + 1}"
+    return f"{ver}.1"
+
+
 def _escape_like(val: str) -> str:
     return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -145,6 +160,7 @@ class SkillDB:
             skill_cols = {r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()}
             for col_name, col_def in (
                 ("category", "TEXT NOT NULL DEFAULT 'Default'"),
+                ("version", "TEXT NOT NULL DEFAULT '1.0'"),
                 ("author_os_user", "TEXT NOT NULL DEFAULT ''"),
                 ("author_knox_id", "TEXT NOT NULL DEFAULT ''"),
                 ("security_warnings", "TEXT NOT NULL DEFAULT '[]'"),
@@ -202,6 +218,7 @@ class SkillDB:
         tags = cls._parse_tags(row["tags"])
         keys = row.keys()
         category = normalize_category(row["category"]) if "category" in keys else "Default"
+        version = normalize_version(row["version"]) if "version" in keys else "1.0"
         warnings = cls._parse_tags(row["security_warnings"]) if "security_warnings" in keys else []
         d = {
             "id": row["id"],
@@ -210,6 +227,7 @@ class SkillDB:
             "description": row["description"],
             "content_md": row["content_md"],
             "category": category,
+            "version": version,
             "tags": tags,
             "author": row["author"],
             "author_os_user": row["author_os_user"] if "author_os_user" in keys else "",
@@ -290,6 +308,7 @@ class SkillDB:
         tags: List[str],
         author: str,
         category: str = "Default",
+        version: str = "1.0",
         author_os_user: str = "",
         author_knox_id: str = "",
         security_warnings: Optional[List[str]] = None,
@@ -297,6 +316,7 @@ class SkillDB:
     ) -> Dict[str, Any]:
         base_slug = slugify(slug or title)
         clean_category = normalize_category(category)
+        clean_version = normalize_version(version)
         clean_tags = []
         seen = set()
         for t in tags:
@@ -334,10 +354,10 @@ class SkillDB:
             cur = conn.execute(
                 """
                 INSERT INTO skills (
-                    slug, title, description, content_md, category, tags,
+                    slug, title, description, content_md, category, version, tags,
                     author, author_os_user, author_knox_id, security_warnings
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     candidate,
@@ -345,6 +365,7 @@ class SkillDB:
                     description.strip(),
                     content_md,
                     clean_category,
+                    clean_version,
                     tags_json,
                     author.strip(),
                     (author_os_user or "").strip(),
@@ -392,7 +413,9 @@ class SkillDB:
         content_md: str,
         tags: List[str],
         category: str = "Default",
+        version: Optional[str] = None,
         security_warnings: Optional[List[str]] = None,
+        files: Optional[List[Dict[str, Any]]] = None,
         user_id: Optional[str] = None,
         knox_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
@@ -428,6 +451,12 @@ class SkillDB:
                     f"카테고리 '{clean_category}' 내에 동일한 이름의 스킬('{dup['title']}')이 이미 존재합니다. 다른 스킬 이름을 입력해 주세요."
                 )
 
+            existing_ver = normalize_version(existing["version"]) if "version" in existing.keys() else "1.0"
+            if version and normalize_version(version) != existing_ver:
+                next_ver = normalize_version(version)
+            else:
+                next_ver = bump_version(existing_ver)
+
             conn.execute(
                 """
                 UPDATE skills
@@ -435,6 +464,7 @@ class SkillDB:
                     description = ?,
                     content_md = ?,
                     category = ?,
+                    version = ?,
                     tags = ?,
                     security_warnings = ?,
                     updated_at = CURRENT_TIMESTAMP
@@ -445,11 +475,29 @@ class SkillDB:
                     description.strip(),
                     content_md,
                     clean_category,
+                    next_ver,
                     tags_json,
                     warn_json,
                     skill_id,
                 ),
             )
+            if files is not None:
+                conn.execute("DELETE FROM skill_files WHERE skill_id = ?", (skill_id,))
+                for f in files:
+                    raw_bytes = bytes(f["content"])
+                    conn.execute(
+                        """
+                        INSERT INTO skill_files (skill_id, rel_path, content, size_bytes, is_text)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            skill_id,
+                            f["path"],
+                            sqlite3.Binary(raw_bytes),
+                            len(raw_bytes),
+                            1 if f.get("is_text", True) else 0,
+                        ),
+                    )
             row = conn.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()
             liked_ids = self._get_user_liked_ids(conn, user_id, knox_id)
             item = self._row_to_dict(row, liked_ids=liked_ids)

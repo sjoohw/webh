@@ -9,6 +9,33 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+WEB_UI_VERSION = "1.6.0"
+
+
+def _detect_git_short_sha() -> str:
+    """Read current short git commit SHA directly from .git without spawning subprocesses."""
+    try:
+        git_dir = Path(__file__).resolve().parent.parent / ".git"
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return ""
+        head = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if head.startswith("ref:"):
+            ref_rel = head.split(":", 1)[1].strip()
+            ref_path = git_dir / ref_rel
+            if ref_path.is_file():
+                sha = ref_path.read_text(encoding="utf-8", errors="ignore").strip()
+                return sha[:7]
+            packed = git_dir / "packed-refs"
+            if packed.is_file():
+                for line in packed.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.endswith(f" {ref_rel}"):
+                        return line.split(" ", 1)[0][:7]
+            return ""
+        return head[:7] if len(head) >= 7 else ""
+    except OSError:
+        return ""
+
 
 def _parse_json_headers(raw: str) -> Dict[str, str]:
     raw = (raw or "").strip()
@@ -127,6 +154,8 @@ class Settings:
     # Local harness custom URL scheme (configurable by target system)
     agent_scheme: str = field(default_factory=lambda: os.getenv("AGENT_SCHEME", "myagent").strip())
     agent_version: str = field(default_factory=lambda: os.getenv("AGENT_VERSION", "1.5.0").strip())
+    web_ui_version: str = field(default_factory=lambda: os.getenv("WEB_UI_VERSION", WEB_UI_VERSION).strip() or WEB_UI_VERSION)
+    git_commit: str = field(default_factory=_detect_git_short_sha)
     # Local stdio MCP servers launched by the Go agent under the user's OS account
     # JSON array of {"name":"hspice","command":"/path/to/run_hspice_mcp.sh","args":[]}
     local_mcp_servers: List[Dict[str, Any]] = field(

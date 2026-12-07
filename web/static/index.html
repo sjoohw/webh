@@ -554,10 +554,14 @@
             <datalist id="skCategoryList"></datalist>
           </label>
           <label>
-            태그 (쉼표로 구분)
-            <input id="skTags" type="text" placeholder="hspice, convergence, transient" />
+            버전 (Version)
+            <input id="skVersion" type="text" placeholder="1.0 (수정 시 자동 증가)" class="mono-input" />
           </label>
         </div>
+        <label class="form-row">
+          태그 (쉼표로 구분)
+          <input id="skTags" type="text" placeholder="hspice, convergence, transient" />
+        </label>
         <label class="form-row">
           SKILL.md 본문
           <textarea id="skContent" rows="12" class="mono"></textarea>
@@ -749,6 +753,23 @@
           </div>
         </div>
 
+        <div class="help-version-card">
+          <div class="help-contact-head">
+            <span class="help-contact-badge">VERSION</span>
+            <strong>버전 정보</strong>
+          </div>
+          <div class="help-version-grid">
+            <div class="help-version-row">
+              <span class="help-contact-label">Web UI</span>
+              <code id="helpWebUiVersion" class="help-version-val">v1.6.0</code>
+            </div>
+            <div class="help-version-row">
+              <span class="help-contact-label">Local Agent</span>
+              <code id="helpAgentVersion" class="help-version-val">미연결</code>
+            </div>
+          </div>
+        </div>
+
         <div class="help-guide-section">
           <h4>빠른 사용 팁</h4>
           <ul class="help-guide-list">
@@ -823,6 +844,7 @@
             <select id="hubUploadSkillSelect" required></select>
           </label>
           <div id="hubUploadMetaBox" class="hub-upload-meta hidden"></div>
+          <div id="hubUploadUpdateBanner" class="hub-upload-update-banner hidden"></div>
           <label class="form-row">
             <span>제목 (Title) <span class="req-mark">*</span></span>
             <input id="hubUploadTitle" type="text" placeholder="Skill Hub에 표시될 스킬 제목" maxlength="160" required />

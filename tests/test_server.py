@@ -1252,6 +1252,113 @@ class TestWebHarnessPlatform(unittest.TestCase):
             404,
         )
 
+    def test_skill_versioning_update_files_and_web_ui_version(self):
+        # 1) /api/health and /api/config expose web_ui_version and git_commit
+        health = self.client.get("/api/health").json()
+        cfg = self.client.get("/api/config").json()
+        self.assertEqual(health["web_ui_version"], "1.6.0")
+        self.assertEqual(cfg["web_ui_version"], "1.6.0")
+        self.assertIn("git_commit", health)
+        self.assertIn("git_commit", cfg)
+
+        # 2) Create skill with default version 1.0 and 1 companion file
+        created_res = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "slug": "ver-skill",
+                "title": "Versioned Skill",
+                "description": "v1 description",
+                "category": "TECH_V",
+                "tags": ["spice"],
+                "content_md": "Initial body",
+                "files": [{"path": "scripts/run.sh", "content_text": "echo v1\n"}],
+            },
+        )
+        self.assertEqual(created_res.status_code, 201)
+        created = created_res.json()
+        self.assertEqual(created["version"], "1.0")
+        self.assertIn("version: 1.0", created["content_md"])
+        self.assertEqual(created["file_count"], 1)
+
+        # 3) PUT without version auto-bumps 1.0 -> 1.1 and replaces companion files when provided
+        upd1_res = self.client.put(
+            f"/api/skills/{created['id']}",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "title": "Versioned Skill",
+                "description": "v1.1 description",
+                "category": "TECH_V",
+                "tags": ["spice", "v11"],
+                "content_md": "Updated body v1.1",
+                "files": [
+                    {"path": "scripts/run.sh", "content_text": "echo v1.1\n"},
+                    {"path": "examples/test.sp", "content_text": "* test netlist\n"},
+                ],
+            },
+        )
+        self.assertEqual(upd1_res.status_code, 200)
+        upd1 = upd1_res.json()
+        self.assertEqual(upd1["version"], "1.1")
+        self.assertIn("version: 1.1", upd1["content_md"])
+        self.assertEqual(upd1["file_count"], 2)
+
+        # Verify updated companion file content
+        f_res = self.client.get(f"/api/skills/{created['id']}/files/scripts/run.sh")
+        self.assertEqual(f_res.status_code, 200)
+        self.assertIn("echo v1.1", f_res.json()["content_text"])
+
+        # 4) PUT with explicit version 2.0 and files=None keeps existing companion files intact
+        upd2_res = self.client.put(
+            f"/api/skills/{created['id']}",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "title": "Versioned Skill",
+                "description": "v2.0 major update",
+                "category": "TECH_V",
+                "version": "2.0",
+                "tags": ["spice"],
+                "content_md": "Major body v2.0",
+            },
+        )
+        self.assertEqual(upd2_res.status_code, 200)
+        upd2 = upd2_res.json()
+        self.assertEqual(upd2["version"], "2.0")
+        self.assertIn("version: 2.0", upd2["content_md"])
+        self.assertEqual(upd2["file_count"], 2)
+
+        # 5) Legacy SQLite DB without version column auto-migrates cleanly to '1.0'
+        import sqlite3
+        from server.db import SkillDB
+
+        legacy_db_path = Path(self.tmpdir.name) / "legacy_no_ver.db"
+        conn = sqlite3.connect(str(legacy_db_path))
+        conn.executescript(
+            """
+            CREATE TABLE skills (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'Default',
+                content_md TEXT NOT NULL,
+                tags TEXT NOT NULL DEFAULT '[]',
+                author TEXT NOT NULL,
+                like_count INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO skills (slug, title, description, category, content_md, tags, author)
+            VALUES ('legacy-v', 'Legacy V', 'Old row', 'Default', 'body', '[]', 'legacy');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        migrated = SkillDB(legacy_db_path).list_skills()
+        self.assertEqual(len(migrated), 1)
+        self.assertEqual(migrated[0]["version"], "1.0")
+
 
 if __name__ == "__main__":
     unittest.main()

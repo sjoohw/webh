@@ -17,7 +17,14 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from server.config import Settings
-from server.db import DuplicateSkillError, SkillDB, normalize_category, slugify
+from server.db import (
+    DuplicateSkillError,
+    SkillDB,
+    bump_version,
+    normalize_category,
+    normalize_version,
+    slugify,
+)
 from server.default_skills import list_default_skill_catalog, read_default_skill
 from server.llm import LLMClient, LLMClientError
 from server.security import SlidingWindowLimiter, scan_skill_content
@@ -178,6 +185,7 @@ class SkillCreateRequest(BaseModel):
     description: str = Field(..., min_length=1, max_length=1000)
     content_md: str = Field(..., min_length=1)
     category: Optional[str] = "Default"
+    version: Optional[str] = None
     tags: List[str] = Field(default_factory=list)
     author: Optional[str] = None
     files: List[SkillFileInput] = Field(default_factory=list)
@@ -188,7 +196,9 @@ class SkillUpdateRequest(BaseModel):
     description: str = Field(..., min_length=1, max_length=1000)
     content_md: str = Field(..., min_length=1)
     category: Optional[str] = "Default"
+    version: Optional[str] = None
     tags: List[str] = Field(default_factory=list)
+    files: Optional[List[SkillFileInput]] = None
 
 
 class LikeRequest(BaseModel):
@@ -526,6 +536,7 @@ def create_skill(
     raw_tags = payload.tags or meta.get("tags") or []
     tags = [str(t).strip()[:32] for t in raw_tags if str(t).strip()][: settings.skill_max_tags]
     category = normalize_category(payload.category or meta.get("category") or "Default")
+    version = normalize_version(payload.version or meta.get("version") or "1.0")
     masked_body = mask_sensitive_paths(body if meta else payload.content_md)
     full_md = build_skill_md(
         slug=slug,
@@ -535,7 +546,7 @@ def create_skill(
         tags=tags,
         author=author,
         body=masked_body,
-        version=meta.get("version") or "1.0",
+        version=version,
     )
     validated_files = _prepare_validated_files(payload.files, settings)
 
@@ -554,6 +565,7 @@ def create_skill(
             description=payload.description.strip(),
             content_md=full_md,
             category=category,
+            version=version,
             tags=tags,
             author=author,
             author_os_user=os_user,
@@ -624,6 +636,10 @@ def update_skill(
     raw_tags = payload.tags or meta.get("tags") or []
     tags = [str(t).strip()[:32] for t in raw_tags if str(t).strip()][: settings.skill_max_tags]
     category = normalize_category(payload.category or meta.get("category") or existing.get("category") or "Default")
+    existing_ver = normalize_version(existing.get("version") or "1.0")
+    req_ver = normalize_version(payload.version) if payload.version and payload.version.strip() else ""
+    next_version = req_ver if (req_ver and req_ver != existing_ver) else bump_version(existing_ver)
+
     masked_body = mask_sensitive_paths(body if meta else payload.content_md)
     full_md = build_skill_md(
         slug=existing["slug"],
@@ -633,11 +649,17 @@ def update_skill(
         tags=tags,
         author=existing["author"],
         body=masked_body,
-        version=meta.get("version") or "1.0",
+        version=next_version,
     )
 
-    existing_files = db.get_skill_files_raw(skill_id)
-    block_reasons, security_warnings = scan_skill_content(full_md, existing_files)
+    if payload.files is not None:
+        validated_files = _prepare_validated_files(payload.files, settings)
+        scan_files = validated_files
+    else:
+        validated_files = None
+        scan_files = db.get_skill_files_raw(skill_id)
+
+    block_reasons, security_warnings = scan_skill_content(full_md, scan_files)
     if block_reasons:
         raise HTTPException(
             status_code=400,
@@ -651,8 +673,10 @@ def update_skill(
             description=payload.description.strip(),
             content_md=full_md,
             category=category,
+            version=next_version,
             tags=tags,
             security_warnings=security_warnings,
+            files=validated_files,
             user_id=os_user,
             knox_id=x_knox_id,
         )

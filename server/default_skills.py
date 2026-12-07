@@ -1,4 +1,22 @@
-"""Server-managed default skills directory loader (flat .md or <slug>/SKILL.md bundles)."""
+"""Server-managed categorized skills loader (`Default/` + dynamic Tech category folders).
+
+Directory structure under DEFAULT_SKILLS_DIR:
+  default_skills/
+    Default/                    # Default category (default_enabled=True)
+      large-log-triage.md       # Flat markdown skill
+      common-bundle/            # Multi-file skill bundle (contains SKILL.md)
+        SKILL.md
+        examples/run.sp
+    <TechCategory>/             # Any other subfolder becomes a Tech category (default_enabled=False)
+      corner-guide.md
+      sram-margin/
+        SKILL.md
+        scripts/parse.py
+
+Backward compatibility:
+  Root-level .md files (except README.md) and root-level <slug>/SKILL.md folders
+  are also recognized and grouped under the "Default" category.
+"""
 
 from __future__ import annotations
 
@@ -8,10 +26,11 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+DEFAULT_CATEGORY = "Default"
 _IGNORED_ROOT_FILES = {"readme.md"}
 _IGNORED_DIRS = {".git", "__pycache__", "__MACOSX"}
 _MAX_COMPANION_BYTES = 1 * 1024 * 1024  # 1 MB
-_SAFE_SLUG_RE = re.compile(r"^[\w.\-]+$", re.UNICODE)
+_SAFE_SEGMENT_RE = re.compile(r"^[\w.\-]+$", re.UNICODE)
 
 
 def _parse_frontmatter_lite(md_text: str) -> Tuple[Dict[str, Any], str]:
@@ -97,87 +116,15 @@ def _normalize_rel_path(raw: str) -> Optional[str]:
     return cleaned
 
 
-def _valid_slug(raw: str) -> Optional[str]:
+def _valid_segment(raw: str, strip_md: bool = False) -> Optional[str]:
     s = (raw or "").strip()
-    if s.lower().endswith(".md"):
+    if strip_md and s.lower().endswith(".md"):
         s = s[:-3]
     if not s or s in (".", "..") or ".." in s or "/" in s or "\\" in s:
         return None
-    if not _SAFE_SLUG_RE.match(s):
+    if not _SAFE_SEGMENT_RE.match(s):
         return None
     return s
-
-
-def list_default_skills(base_dir: Path) -> List[Dict[str, Any]]:
-    """Scan server default skills directory dynamically (supports flat .md and <slug>/SKILL.md)."""
-    root = Path(base_dir)
-    if not root.exists() or not root.is_dir():
-        return []
-
-    by_slug: Dict[str, Dict[str, Any]] = {}
-    is_dir_skill: Dict[str, bool] = {}
-
-    try:
-        entries = list(root.iterdir())
-    except OSError:
-        return []
-
-    for entry in entries:
-        name = entry.name
-        if name.startswith(".") or name in _IGNORED_DIRS or entry.is_symlink():
-            continue
-
-        if entry.is_dir():
-            slug = _valid_slug(name)
-            if not slug:
-                continue
-            md_path = _find_dir_skill_md(entry)
-            if not md_path:
-                continue
-            try:
-                content_md = md_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            meta, body = _parse_frontmatter_lite(content_md)
-            comp_files = _collect_companion_files(entry, md_path.name)
-            title = meta.get("title") or slug
-            desc = meta.get("description") or _fallback_desc(body, title)
-            by_slug[slug] = {
-                "slug": slug,
-                "title": title,
-                "description": desc,
-                "tags": meta.get("tags") or [],
-                "files": comp_files,
-                "file_count": len(comp_files),
-                "is_default": True,
-            }
-            is_dir_skill[slug] = True
-            continue
-
-        if entry.is_file() and name.lower().endswith(".md"):
-            if name.lower() in _IGNORED_ROOT_FILES:
-                continue
-            slug = _valid_slug(name[:-3])
-            if not slug or is_dir_skill.get(slug):
-                continue
-            try:
-                content_md = entry.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            meta, body = _parse_frontmatter_lite(content_md)
-            title = meta.get("title") or slug
-            desc = meta.get("description") or _fallback_desc(body, title)
-            by_slug[slug] = {
-                "slug": slug,
-                "title": title,
-                "description": desc,
-                "tags": meta.get("tags") or [],
-                "files": [],
-                "file_count": 0,
-                "is_default": True,
-            }
-
-    return sorted(by_slug.values(), key=lambda x: x["slug"])
 
 
 def _fallback_desc(body: str, title: str) -> str:
@@ -188,26 +135,289 @@ def _fallback_desc(body: str, title: str) -> str:
     return f"{title} 기본 스킬"
 
 
-def read_default_skill(base_dir: Path, slug: str, rel_path: str = "") -> Optional[Dict[str, Any]]:
-    """Read a server default skill's SKILL.md or one of its companion files safely."""
-    clean_slug = _valid_slug(slug)
-    if not clean_slug:
+def _is_default_category(category: str) -> bool:
+    return category.strip().lower() == DEFAULT_CATEGORY.lower()
+
+
+def _make_skill_key(category: str, name: str) -> str:
+    """Canonical skill slug: '<name>' for Default category, '<Category>/<name>' for Tech categories."""
+    if _is_default_category(category):
+        return name
+    return f"{category}/{name}"
+
+
+def _build_skill_entry(
+    *,
+    category: str,
+    name: str,
+    content_md: str,
+    comp_files: List[Dict[str, Any]],
+    include_content: bool = False,
+) -> Dict[str, Any]:
+    meta, body = _parse_frontmatter_lite(content_md)
+    title = meta.get("title") or name
+    desc = meta.get("description") or _fallback_desc(body, title)
+    default_on = _is_default_category(category)
+    entry: Dict[str, Any] = {
+        "slug": _make_skill_key(category, name),
+        "name": name,
+        "category": DEFAULT_CATEGORY if default_on else category,
+        "default_enabled": default_on,
+        "title": title,
+        "description": desc,
+        "tags": meta.get("tags") or [],
+        "files": comp_files,
+        "file_count": len(comp_files),
+        "is_default": True,
+    }
+    if include_content:
+        entry["content_md"] = content_md
+    return entry
+
+
+def _scan_skills_in_dir(
+    folder: Path, category: str, by_key: Dict[str, Dict[str, Any]], dir_keys: Dict[str, bool]
+) -> None:
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return
+
+    for entry in entries:
+        ename = entry.name
+        if ename.startswith(".") or ename in _IGNORED_DIRS or entry.is_symlink():
+            continue
+
+        if entry.is_dir():
+            name = _valid_segment(ename)
+            if not name:
+                continue
+            md_path = _find_dir_skill_md(entry)
+            if not md_path:
+                continue
+            try:
+                content_md = md_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            key = _make_skill_key(category, name)
+            comp_files = _collect_companion_files(entry, md_path.name)
+            by_key[key] = _build_skill_entry(
+                category=category, name=name, content_md=content_md, comp_files=comp_files
+            )
+            dir_keys[key] = True
+            continue
+
+        if entry.is_file() and ename.lower().endswith(".md"):
+            if ename.lower() in _IGNORED_ROOT_FILES:
+                continue
+            name = _valid_segment(ename, strip_md=True)
+            if not name:
+                continue
+            key = _make_skill_key(category, name)
+            if dir_keys.get(key):
+                continue
+            try:
+                content_md = entry.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            by_key[key] = _build_skill_entry(
+                category=category, name=name, content_md=content_md, comp_files=[]
+            )
+
+
+def list_default_skill_catalog(base_dir: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Return (skills, categories) dynamically scanned from DEFAULT_SKILLS_DIR.
+
+    - Root-level .md or <slug>/SKILL.md -> category "Default" (backward compatible)
+    - Subdirectory named Default/ -> category "Default" (default_enabled=True)
+    - Any other subdirectory without direct SKILL.md -> Tech category (default_enabled=False)
+    """
+    root = Path(base_dir)
+    if not root.exists() or not root.is_dir():
+        return [], []
+
+    by_key: Dict[str, Dict[str, Any]] = {}
+    dir_keys: Dict[str, bool] = {}
+    discovered_categories: Dict[str, bool] = {}  # category_name -> default_enabled
+
+    try:
+        top_entries = list(root.iterdir())
+    except OSError:
+        return [], []
+
+    # 1) Scan category folders first so Default/<slug> takes precedence over legacy root/<slug>
+    for entry in top_entries:
+        ename = entry.name
+        if ename.startswith(".") or ename in _IGNORED_DIRS or entry.is_symlink():
+            continue
+        if not entry.is_dir():
+            continue
+
+        # Direct SKILL.md inside top-level dir -> legacy root multi-file skill under Default
+        if _find_dir_skill_md(entry) is not None:
+            continue
+
+        cat_name = _valid_segment(ename)
+        if not cat_name:
+            continue
+        canonical_cat = DEFAULT_CATEGORY if _is_default_category(cat_name) else cat_name
+        discovered_categories[canonical_cat] = _is_default_category(canonical_cat)
+        _scan_skills_in_dir(entry, canonical_cat, by_key, dir_keys)
+
+    # 2) Backward-compatible scan for legacy root-level .md and <slug>/SKILL.md -> Default
+    for entry in top_entries:
+        ename = entry.name
+        if ename.startswith(".") or ename in _IGNORED_DIRS or entry.is_symlink():
+            continue
+
+        if entry.is_dir():
+            md_path = _find_dir_skill_md(entry)
+            if md_path is None:
+                continue
+            name = _valid_segment(ename)
+            if not name:
+                continue
+            key = _make_skill_key(DEFAULT_CATEGORY, name)
+            if key in by_key:
+                continue
+            try:
+                content_md = md_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            comp_files = _collect_companion_files(entry, md_path.name)
+            by_key[key] = _build_skill_entry(
+                category=DEFAULT_CATEGORY, name=name, content_md=content_md, comp_files=comp_files
+            )
+            dir_keys[key] = True
+            discovered_categories[DEFAULT_CATEGORY] = True
+            continue
+
+        if entry.is_file() and ename.lower().endswith(".md"):
+            if ename.lower() in _IGNORED_ROOT_FILES:
+                continue
+            name = _valid_segment(ename, strip_md=True)
+            if not name:
+                continue
+            key = _make_skill_key(DEFAULT_CATEGORY, name)
+            if key in by_key:
+                continue
+            try:
+                content_md = entry.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            by_key[key] = _build_skill_entry(
+                category=DEFAULT_CATEGORY, name=name, content_md=content_md, comp_files=[]
+            )
+            discovered_categories[DEFAULT_CATEGORY] = True
+
+    skills = sorted(
+        by_key.values(),
+        key=lambda x: (0 if x["default_enabled"] else 1, x["category"].lower(), x["name"].lower()),
+    )
+
+    counts: Dict[str, int] = {cat: 0 for cat in discovered_categories}
+    for sk in skills:
+        counts[sk["category"]] = counts.get(sk["category"], 0) + 1
+
+    categories = [
+        {
+            "name": cat,
+            "default_enabled": discovered_categories[cat],
+            "count": counts.get(cat, 0),
+        }
+        for cat in sorted(
+            discovered_categories.keys(),
+            key=lambda c: (0 if _is_default_category(c) else 1, c.lower()),
+        )
+    ]
+    return skills, categories
+
+
+def list_default_skills(base_dir: Path) -> List[Dict[str, Any]]:
+    skills, _ = list_default_skill_catalog(base_dir)
+    return skills
+
+
+def _find_category_dir(root: Path, category: str) -> Optional[Path]:
+    direct = root / category
+    if direct.is_dir() and not direct.is_symlink() and _find_dir_skill_md(direct) is None:
+        return direct
+    if _is_default_category(category):
+        try:
+            for entry in root.iterdir():
+                if (
+                    entry.is_dir()
+                    and not entry.is_symlink()
+                    and _is_default_category(entry.name)
+                    and _find_dir_skill_md(entry) is None
+                ):
+                    return entry
+        except OSError:
+            pass
+    return None
+
+
+def _resolve_skill_location(base_dir: Path, slug: str) -> Optional[Tuple[str, str, Optional[Path], Optional[Path]]]:
+    """Resolve slug into (category, name, skill_dir_or_none, flat_md_or_none)."""
+    raw = (slug or "").strip().replace("\\", "/").strip("/")
+    if not raw or "\x00" in raw:
         return None
+    parts = [p for p in raw.split("/") if p]
+    if len(parts) == 1:
+        name = _valid_segment(parts[0], strip_md=True)
+        if not name:
+            return None
+        # Check Default/ subfolder first, then root (backward compat)
+        def_dir = _find_category_dir(base_dir, DEFAULT_CATEGORY)
+        search_roots = [d for d in (def_dir, base_dir) if d is not None]
+        for sr in search_roots:
+            cand_dir = sr / name
+            if cand_dir.is_dir() and not cand_dir.is_symlink() and _find_dir_skill_md(cand_dir) is not None:
+                return DEFAULT_CATEGORY, name, cand_dir, None
+            cand_md = sr / f"{name}.md"
+            if cand_md.is_file() and not cand_md.is_symlink() and cand_md.name.lower() not in _IGNORED_ROOT_FILES:
+                return DEFAULT_CATEGORY, name, None, cand_md
+        return None
+
+    if len(parts) == 2:
+        cat = _valid_segment(parts[0])
+        name = _valid_segment(parts[1], strip_md=True)
+        if not cat or not name:
+            return None
+        cat_dir = _find_category_dir(base_dir, cat)
+        if cat_dir is None:
+            return None
+        canonical_cat = DEFAULT_CATEGORY if _is_default_category(cat_dir.name) else cat_dir.name
+        cand_dir = cat_dir / name
+        if cand_dir.is_dir() and not cand_dir.is_symlink() and _find_dir_skill_md(cand_dir) is not None:
+            return canonical_cat, name, cand_dir, None
+        cand_md = cat_dir / f"{name}.md"
+        if cand_md.is_file() and not cand_md.is_symlink() and cand_md.name.lower() not in _IGNORED_ROOT_FILES:
+            return canonical_cat, name, None, cand_md
+        return None
+
+    return None
+
+
+def read_default_skill(base_dir: Path, slug: str, rel_path: str = "") -> Optional[Dict[str, Any]]:
+    """Read a server default/tech skill's SKILL.md or one of its companion files safely."""
     root = Path(base_dir)
     if not root.exists() or not root.is_dir():
         return None
+
+    loc = _resolve_skill_location(root, slug)
+    if loc is None:
+        return None
+    category, name, skill_dir, flat_md = loc
 
     try:
         real_root = root.resolve()
     except OSError:
         return None
 
-    skill_dir = root / clean_slug
-    is_dir = skill_dir.is_dir() and not skill_dir.is_symlink()
-
     if rel_path:
         clean_rel = _normalize_rel_path(rel_path)
-        if not clean_rel or not is_dir:
+        if not clean_rel or skill_dir is None:
             return None
         target = (skill_dir / clean_rel).resolve()
         try:
@@ -232,7 +442,9 @@ def read_default_skill(base_dir: Path, slug: str, rel_path: str = "") -> Optiona
             except UnicodeDecodeError:
                 is_text = False
         res: Dict[str, Any] = {
-            "slug": clean_slug,
+            "slug": _make_skill_key(category, name),
+            "name": name,
+            "category": category,
             "path": clean_rel,
             "size": len(raw),
             "is_text": is_text,
@@ -244,44 +456,34 @@ def read_default_skill(base_dir: Path, slug: str, rel_path: str = "") -> Optiona
             res["content_b64"] = base64.b64encode(raw).decode("ascii")
         return res
 
-    if is_dir:
+    if skill_dir is not None:
         md_path = _find_dir_skill_md(skill_dir)
-        if md_path:
-            try:
-                content_md = md_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                return None
-            meta, body = _parse_frontmatter_lite(content_md)
-            comp_files = _collect_companion_files(skill_dir, md_path.name)
-            title = meta.get("title") or clean_slug
-            return {
-                "slug": clean_slug,
-                "title": title,
-                "description": meta.get("description") or _fallback_desc(body, title),
-                "tags": meta.get("tags") or [],
-                "content_md": content_md,
-                "files": comp_files,
-                "file_count": len(comp_files),
-                "is_default": True,
-            }
-
-    flat_path = root / f"{clean_slug}.md"
-    if flat_path.is_file() and not flat_path.is_symlink() and flat_path.name.lower() not in _IGNORED_ROOT_FILES:
+        if md_path is None:
+            return None
         try:
-            content_md = flat_path.read_text(encoding="utf-8", errors="replace")
+            content_md = md_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return None
-        meta, body = _parse_frontmatter_lite(content_md)
-        title = meta.get("title") or clean_slug
-        return {
-            "slug": clean_slug,
-            "title": title,
-            "description": meta.get("description") or _fallback_desc(body, title),
-            "tags": meta.get("tags") or [],
-            "content_md": content_md,
-            "files": [],
-            "file_count": 0,
-            "is_default": True,
-        }
+        comp_files = _collect_companion_files(skill_dir, md_path.name)
+        return _build_skill_entry(
+            category=category,
+            name=name,
+            content_md=content_md,
+            comp_files=comp_files,
+            include_content=True,
+        )
+
+    if flat_md is not None:
+        try:
+            content_md = flat_md.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        return _build_skill_entry(
+            category=category,
+            name=name,
+            content_md=content_md,
+            comp_files=[],
+            include_content=True,
+        )
 
     return None

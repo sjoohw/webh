@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 
 from server.config import Settings
 from server.db import SkillDB, slugify
-from server.default_skills import list_default_skills, read_default_skill
+from server.default_skills import list_default_skill_catalog, read_default_skill
 from server.llm import LLMClient, LLMClientError
 
 router = APIRouter(prefix="/api/skills", tags=["skills"])
@@ -336,19 +336,19 @@ def get_popular_tags(
 
 @router.get("/defaults")
 def get_default_skills(request: Request) -> Dict[str, Any]:
-    """List server-managed default skills (enabled by default for all users)."""
+    """List server-managed categorized skills (Default ON + Tech categories)."""
     settings = _get_settings(request)
-    items = list_default_skills(settings.default_skills_dir)
-    return {"items": items, "count": len(items)}
+    items, categories = list_default_skill_catalog(settings.default_skills_dir)
+    return {"items": items, "categories": categories, "count": len(items)}
 
 
-@router.get("/defaults/{slug}")
+@router.get("/defaults/{slug:path}")
 def get_default_skill_detail(
     request: Request,
     slug: str,
     path: Optional[str] = Query(default=None),
 ) -> Dict[str, Any]:
-    """Read a server default skill's SKILL.md or one of its companion files."""
+    """Read a server default/tech skill's SKILL.md or one of its companion files."""
     settings = _get_settings(request)
     res = read_default_skill(settings.default_skills_dir, slug, rel_path=path or "")
     if not res:

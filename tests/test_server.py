@@ -639,6 +639,101 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertNotIn("run_cmd", plan_tools)
         self.assertNotIn("submit_managed_hspice_job", plan_tools)
 
+    def test_categorized_default_and_tech_skills(self):
+        def_dir = Path(self.tmpdir.name) / "cat_skills"
+        (def_dir / "Default").mkdir(parents=True, exist_ok=True)
+        (def_dir / "TECH_A" / "sram-margin" / "examples").mkdir(parents=True, exist_ok=True)
+        (def_dir / "TECH_B").mkdir(parents=True, exist_ok=True)
+
+        (def_dir / "Default" / "common.md").write_text(
+            "---\ntitle: 공통 가이드\ndescription: 모든 공정 공통\n---\n공통 본문\n",
+            encoding="utf-8",
+        )
+        # Same filename in two different Tech folders must not collide
+        (def_dir / "TECH_A" / "corner-guide.md").write_text(
+            "---\ntitle: TECH_A 코너\ndescription: TECH_A 코너 정의\n---\nTECH_A_CORNERS\n",
+            encoding="utf-8",
+        )
+        (def_dir / "TECH_A" / "sram-margin" / "SKILL.md").write_text(
+            "---\ntitle: TECH_A SRAM 마진\ndescription: TECH_A 마진 측정\n---\nexamples/run.sp 참조\n",
+            encoding="utf-8",
+        )
+        (def_dir / "TECH_A" / "sram-margin" / "examples" / "run.sp").write_text(
+            "* TECH_A cell\n", encoding="utf-8"
+        )
+        (def_dir / "TECH_B" / "corner-guide.md").write_text(
+            "---\ntitle: TECH_B 코너\ndescription: TECH_B 코너 정의\n---\nTECH_B_CORNERS\n",
+            encoding="utf-8",
+        )
+        self.app.state.settings.default_skills_dir = def_dir
+
+        # 1) Catalog lists Default first (default_enabled=True), then TECH_A/TECH_B (default_enabled=False)
+        cat_res = self.client.get("/api/skills/defaults").json()
+        self.assertEqual(cat_res["count"], 4)
+        cats = cat_res["categories"]
+        self.assertEqual([c["name"] for c in cats], ["Default", "TECH_A", "TECH_B"])
+        self.assertTrue(cats[0]["default_enabled"])
+        self.assertFalse(cats[1]["default_enabled"])
+        self.assertFalse(cats[2]["default_enabled"])
+
+        # 2) Preview <Tech>/<slug> and companion file
+        a_detail = self.client.get("/api/skills/defaults/TECH_A/corner-guide").json()
+        self.assertEqual(a_detail["category"], "TECH_A")
+        self.assertIn("TECH_A_CORNERS", a_detail["content_md"])
+
+        b_detail = self.client.get("/api/skills/defaults/TECH_B/corner-guide").json()
+        self.assertEqual(b_detail["category"], "TECH_B")
+        self.assertIn("TECH_B_CORNERS", b_detail["content_md"])
+
+        comp = self.client.get(
+            "/api/skills/defaults/TECH_A/sram-margin", params={"path": "examples/run.sp"}
+        ).json()
+        self.assertIn("TECH_A cell", comp["content"])
+
+        # 3) Without enabled_default_skills, only Default category is active (Tech categories OFF by default)
+        self.fake_llm.scripted_responses = [{"role": "assistant", "content": "ok"}]
+        self.client.post(
+            "/api/chat/turn",
+            json={"messages": [{"role": "user", "content": "안녕"}], "harness_connected": False},
+        )
+        sys_default_only = self.fake_llm.calls[-1]["messages"][0]["content"]
+        self.assertIn("`common`", sys_default_only)
+        self.assertNotIn("TECH_A/corner-guide", sys_default_only)
+
+        # 4) When user enables TECH_A category skills, LLM can inline-load TECH_A/sram-margin
+        self.fake_llm.scripted_responses = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_tech_1",
+                        "type": "function",
+                        "function": {
+                            "name": "load_skill",
+                            "arguments": json.dumps({"slug": "TECH_A/sram-margin", "path": "examples/run.sp"}),
+                        },
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "TECH_A 예제를 확인했습니다."},
+        ]
+        res = self.client.post(
+            "/api/chat/turn",
+            json={
+                "messages": [{"role": "user", "content": "TECH_A 마진 예제 보여줘"}],
+                "harness_connected": False,
+                "enabled_default_skills": ["common", "TECH_A/corner-guide", "TECH_A/sram-margin"],
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["status"], "done")
+        self.assertIn("TECH_A cell", body["server_tool_logs"][0]["result"])
+        sys_with_tech = self.fake_llm.calls[-2]["messages"][0]["content"]
+        self.assertIn("`TECH_A/corner-guide` [TECH_A]", sys_with_tech)
+        self.assertNotIn("TECH_B/corner-guide", sys_with_tech)
+
 
 if __name__ == "__main__":
     unittest.main()

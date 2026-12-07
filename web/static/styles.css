@@ -1062,6 +1062,94 @@ html, body {
   padding-bottom: 14px;
   border-bottom: 1px solid var(--border);
 }
+.skill-cat-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.skill-cat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  color: var(--ink-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+.skill-cat-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+.skill-cat-chip.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+[data-theme="dark"] .skill-cat-chip.active {
+  color: #0b1414;
+}
+.skill-cat-chip-cnt {
+  font-family: var(--mono);
+  font-size: 10px;
+  opacity: 0.8;
+}
+.default-skills-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.skill-cat-group {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 9px 10px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.skill-cat-group.is-cat-off {
+  background: var(--canvas);
+}
+.skill-cat-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.skill-cat-group-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.skill-cat-name {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.skill-cat-tag {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.skill-cat-tag.is-default {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.skill-cat-tag.is-tech {
+  background: var(--signal-soft);
+  color: var(--signal);
+}
 .default-skills-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;

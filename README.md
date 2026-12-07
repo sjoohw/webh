@@ -31,7 +31,7 @@
   - **`@파일명` 자동완성 · 표 `[엑셀 복사]` · `/rewind` / 분기**: Workspace 파일 멘션, 결과 표 TSV 원클릭 복사, 과거 질문 시점 되감기 및 새 세션 분기.
   - **`/plan` 모드 & Diff/명령 승인 게이트**: 읽기 전용 계획 모드 전환, `write_file`(Diff 미리보기)·`run_cmd`·`submit_managed_hspice_job` 실행 전 승인 확인(세션 자동 허용 토글 지원).
 - **대용량 `.lis` 스마트 읽기 (`read_file` 구간/tail + `grep_file` + 기본 스킬)**: 대용량 파일 전체 로드 시 앞/끝 일부(~32KB)만 반환해 컨텍스트 폭발을 차단하고, `grep_file` + `default_skills/large-log-triage.md` 기본 스킬로 선검색·후확대 분석 수행.
-- **서버 기본 제공 스킬 (`DEFAULT_SKILLS_DIR`)**: 서버의 `default_skills/` 폴더에 `.md` 또는 `<스킬폴더>/SKILL.md`를 넣어두면 재시작 없이 모든 사용자에게 기본 활성화(Default ON)되며, 각 사용자는 `Skill` 팝업에서 개별 ON/OFF 토글이 가능합니다.
+- **카테고리별 서버 제공 스킬 (`DEFAULT_SKILLS_DIR`)**: `default_skills/Default/` 폴더의 스킬은 기본 ON, 그 외 Tech별 하위 폴더(예: `default_skills/<TECH_A>/`)는 폴더명이 곧 카테고리가 되어 기본 OFF로 노출되며, `Skill` 팝업에서 카테고리 단위·개별 단위로 즉시 ON/OFF 가능합니다(서버 재시작 불필요).
 - **ZIP 패키지 멀티파일 스킬 & Skill Hub**:
   - 단일 `.md`뿐 아니라 예제 코드·스크립트가 포함된 **`.zip` 스킬 패키지** 업로드/다운로드/미리보기 지원 (기본 제한: ZIP 2MB, 해제 총 5MB, 단일 파일 1MB, 최대 50개).
   - 업로드/등록 시 `SKILL.md`와 모든 UTF-8 텍스트 부속 파일의 개인 경로·내부 IP·시크릿을 자동 마스킹.
@@ -124,7 +124,7 @@ curl -s http://<중앙서버>:8080/install.sh | bash
 ## 검증 및 테스트
 
 ```bash
-# 중앙 서버 통합 테스트 (10개 통과)
+# 중앙 서버 통합 테스트 (11개 통과)
 python3.11 -m unittest discover -s tests -v
 
 # Go 로컬 에이전트 단위 테스트

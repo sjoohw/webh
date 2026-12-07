@@ -248,6 +248,7 @@ class ChatTurnRequest(BaseModel):
     model: str = ""
     local_skills: List[LocalSkillMeta] = Field(default_factory=list)
     disabled_default_skills: List[str] = Field(default_factory=list)
+    enabled_default_skills: Optional[List[str]] = None
     mcp_tools: List[MCPToolMeta] = Field(default_factory=list)
     explicit_skill: Optional[ExplicitSkillPayload] = None
     harness_connected: bool = False
@@ -329,14 +330,24 @@ def _is_blocked_in_plan_mode(tool_name: str) -> bool:
 def _resolve_active_default_skills(
     settings: Settings, payload: ChatTurnRequest
 ) -> List[Dict[str, Any]]:
-    """Return server default skills enabled for this turn (all ON by default minus user-disabled & local overrides)."""
-    disabled = {s.strip() for s in (payload.disabled_default_skills or []) if str(s).strip()}
+    """Return enabled server skills (Default + selected Tech categories) minus local overrides."""
     local_slugs = {sk.slug.strip() for sk in (payload.local_skills or []) if sk.slug.strip()}
-    all_defaults = list_default_skills(settings.default_skills_dir)
+    all_skills = list_default_skills(settings.default_skills_dir)
+
+    if payload.enabled_default_skills is not None:
+        enabled_set = {str(s).strip() for s in payload.enabled_default_skills if str(s).strip()}
+        return [
+            sk
+            for sk in all_skills
+            if sk["slug"] in enabled_set and sk["slug"] not in local_slugs
+        ]
+
+    # Backward-compatible default: enable all default_enabled=True skills (Default/) minus disabled_default_skills
+    disabled = {str(s).strip() for s in (payload.disabled_default_skills or []) if str(s).strip()}
     return [
         sk
-        for sk in all_defaults
-        if sk["slug"] not in disabled and sk["slug"] not in local_slugs
+        for sk in all_skills
+        if sk.get("default_enabled", True) and sk["slug"] not in disabled and sk["slug"] not in local_slugs
     ]
 
 
@@ -407,21 +418,22 @@ def _build_system_prompt(
     ]
 
     if active_defaults:
-        lines.append("\n## 서버 기본 제공 스킬 (Progressive Disclosure · 기본 활성화)")
+        lines.append("\n## 서버 제공 스킬 (카테고리별 활성화 · Progressive Disclosure)")
         lines.append(
-            "아래 기본 스킬 중 현재 작업과 관련이 있으면 스스로 `load_skill(slug)` 툴을 호출해 본문을 읽고 절차를 따르세요:"
+            "아래 활성화된 스킬 중 현재 작업과 관련이 있으면 스스로 `load_skill(slug)` 툴을 호출해 본문을 읽고 절차를 따르세요:"
         )
         for sk in active_defaults:
             desc = sk.get("description") or sk.get("title") or sk["slug"]
+            cat = sk.get("category") or "Default"
             fpaths = [f["path"] for f in (sk.get("files") or []) if isinstance(f, dict) and f.get("path")]
             if fpaths:
                 preview_files = ", ".join(fpaths[:6])
                 more = f" 외 {len(fpaths) - 6}개" if len(fpaths) > 6 else ""
                 lines.append(
-                    f"- `{sk['slug']}`: {desc} (부속 파일: {preview_files}{more} — `load_skill(slug, path)`로 읽기 가능)"
+                    f"- `{sk['slug']}` [{cat}]: {desc} (부속 파일: {preview_files}{more} — `load_skill(slug, path)`로 읽기 가능)"
                 )
             else:
-                lines.append(f"- `{sk['slug']}`: {desc}")
+                lines.append(f"- `{sk['slug']}` [{cat}]: {desc}")
 
     if payload.local_skills:
         lines.append("\n## 사용자 PC에 설치된 로컬 스킬 목록 (Progressive Disclosure)")

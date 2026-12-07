@@ -13,6 +13,7 @@
   const STORAGE_MODEL = "webh_model_v1";
   const STORAGE_LEFT_SIDEBAR = "spicemate_left_sidebar_hidden_v1";
   const STORAGE_DISABLED_DEFAULT_SKILLS = "spicemate_disabled_default_skills_v1";
+  const STORAGE_SERVER_SKILL_PREFS = "spicemate_server_skill_prefs_v2";
   const STORAGE_AUTO_COMPACT = "spicemate_auto_compact_v1";
   const STORAGE_APPROVAL_GATE = "spicemate_approval_gate_v1";
   const MAX_CONTEXT_TOKENS = 256000;
@@ -37,7 +38,9 @@
     messages: [],
     activeExplicitSkill: null,
     defaultSkills: [],
-    disabledDefaultSkills: [],
+    defaultSkillCategories: [],
+    defaultSkillCategoryFilter: "ALL",
+    serverSkillPrefs: { enabledCategories: [], disabledCategories: [], skillOverrides: {} },
     hubSkills: [],
     top5Skills: [],
     hubTags: [],
@@ -1664,30 +1667,100 @@
 
   relay.onStatusChange = updateHarnessUI;
 
-  // ---- Default Server Skills (Default ON, User-Toggleable) & Local Skills ----
+  // ---- Categorized Server Skills (Default=ON, Tech=OFF, Category & Per-Skill Toggles) ----
+  function encodeSkillPath(slug) {
+    return String(slug || "").split("/").map(encodeURIComponent).join("/");
+  }
+
   function loadDisabledDefaultSkills() {
+    const prefs = { enabledCategories: [], disabledCategories: [], skillOverrides: {} };
     try {
-      const raw = localStorage.getItem(STORAGE_DISABLED_DEFAULT_SKILLS);
-      if (raw) {
-        const arr = JSON.parse(raw);
-        if (Array.isArray(arr)) {
-          state.disabledDefaultSkills = arr.map((s) => String(s).trim()).filter(Boolean);
+      const rawV2 = localStorage.getItem(STORAGE_SERVER_SKILL_PREFS);
+      if (rawV2) {
+        const parsed = JSON.parse(rawV2);
+        if (parsed && typeof parsed === "object") {
+          prefs.enabledCategories = Array.isArray(parsed.enabledCategories) ? parsed.enabledCategories.map(String) : [];
+          prefs.disabledCategories = Array.isArray(parsed.disabledCategories) ? parsed.disabledCategories.map(String) : [];
+          prefs.skillOverrides = parsed.skillOverrides && typeof parsed.skillOverrides === "object" ? parsed.skillOverrides : {};
+          state.serverSkillPrefs = prefs;
           return;
         }
       }
+      // Migrate legacy v1 disabled default skills list
+      const rawV1 = localStorage.getItem(STORAGE_DISABLED_DEFAULT_SKILLS);
+      if (rawV1) {
+        const arr = JSON.parse(rawV1);
+        if (Array.isArray(arr)) {
+          arr.forEach((slug) => {
+            const s = String(slug || "").trim();
+            if (s) prefs.skillOverrides[s] = false;
+          });
+        }
+      }
     } catch (_) {}
-    state.disabledDefaultSkills = [];
+    state.serverSkillPrefs = prefs;
   }
 
-  function saveDisabledDefaultSkills() {
+  function saveServerSkillPrefs() {
     try {
-      localStorage.setItem(STORAGE_DISABLED_DEFAULT_SKILLS, JSON.stringify(state.disabledDefaultSkills));
+      localStorage.setItem(STORAGE_SERVER_SKILL_PREFS, JSON.stringify(state.serverSkillPrefs));
     } catch (_) {}
+  }
+
+  function isCategoryEnabled(categoryName) {
+    const cat = String(categoryName || "Default");
+    const { enabledCategories, disabledCategories } = state.serverSkillPrefs;
+    if (enabledCategories.includes(cat)) return true;
+    if (disabledCategories.includes(cat)) return false;
+    return cat.toLowerCase() === "default";
+  }
+
+  function isServerSkillEnabled(sk) {
+    const overrides = state.serverSkillPrefs.skillOverrides || {};
+    if (Object.prototype.hasOwnProperty.call(overrides, sk.slug)) {
+      return Boolean(overrides[sk.slug]);
+    }
+    return isCategoryEnabled(sk.category || "Default");
+  }
+
+  function toggleCategoryEnabled(categoryName, enable) {
+    const cat = String(categoryName || "Default");
+    const prefs = state.serverSkillPrefs;
+    prefs.enabledCategories = prefs.enabledCategories.filter((c) => c !== cat);
+    prefs.disabledCategories = prefs.disabledCategories.filter((c) => c !== cat);
+    if (enable) prefs.enabledCategories.push(cat);
+    else prefs.disabledCategories.push(cat);
+
+    // Clear per-skill overrides inside this category so the master switch cleanly applies to all
+    state.defaultSkills.forEach((sk) => {
+      if ((sk.category || "Default") === cat) {
+        delete prefs.skillOverrides[sk.slug];
+      }
+    });
+    saveServerSkillPrefs();
+    renderDefaultSkills();
+    showToast(enable ? `카테고리 '${cat}' 전체 활성화됨` : `카테고리 '${cat}' 전체 비활성화됨`);
+  }
+
+  function toggleServerSkillEnabled(sk, enable) {
+    const prefs = state.serverSkillPrefs;
+    const catOn = isCategoryEnabled(sk.category || "Default");
+    if (enable === catOn) {
+      delete prefs.skillOverrides[sk.slug];
+    } else {
+      prefs.skillOverrides[sk.slug] = enable;
+    }
+    saveServerSkillPrefs();
+    renderDefaultSkills();
+    showToast(enable ? `스킬 '/${sk.slug}' 활성화됨` : `스킬 '/${sk.slug}' 비활성화됨`);
   }
 
   function getEnabledDefaultSkills() {
-    const disabledSet = new Set(state.disabledDefaultSkills);
-    return state.defaultSkills.filter((sk) => !disabledSet.has(sk.slug));
+    return state.defaultSkills.filter((sk) => isServerSkillEnabled(sk));
+  }
+
+  function getEnabledDefaultSkillSlugs() {
+    return getEnabledDefaultSkills().map((sk) => sk.slug);
   }
 
   function updateSkillBtnCount() {
@@ -1703,78 +1776,157 @@
       if (!res.ok) return;
       const data = await res.json();
       state.defaultSkills = Array.isArray(data.items) ? data.items : [];
+      state.defaultSkillCategories = Array.isArray(data.categories) ? data.categories : [];
+      if (
+        state.defaultSkillCategoryFilter !== "ALL" &&
+        !state.defaultSkillCategories.some((c) => c.name === state.defaultSkillCategoryFilter)
+      ) {
+        state.defaultSkillCategoryFilter = "ALL";
+      }
       renderDefaultSkills();
     } catch (_) {}
   }
 
   function renderDefaultSkills() {
-    const ul = $("defaultSkillsList");
+    const container = $("defaultSkillsList");
+    const catBar = $("defaultSkillCategoryBar");
     const countEl = $("defaultSkillsCount");
     const total = state.defaultSkills.length;
-    const disabledSet = new Set(state.disabledDefaultSkills);
-    const enabledCount = state.defaultSkills.filter((sk) => !disabledSet.has(sk.slug)).length;
+    const enabledTotal = getEnabledDefaultSkills().length;
 
-    if (countEl) countEl.textContent = `${enabledCount}/${total}`;
+    if (countEl) countEl.textContent = `${enabledTotal}/${total}`;
     updateSkillBtnCount();
-    if (!ul) return;
+    if (!container) return;
 
-    if (!total) {
-      ul.innerHTML = `<li class="empty-hint">서버의 <code>default_skills/</code> 폴더에 <code>.md</code> 또는 <code>&lt;스킬폴더&gt;/SKILL.md</code>를 추가하면 모든 사용자에게 기본 활성화됩니다.</li>`;
+    const categories = state.defaultSkillCategories.length
+      ? state.defaultSkillCategories
+      : [...new Set(state.defaultSkills.map((s) => s.category || "Default"))].map((name) => ({
+          name,
+          default_enabled: name.toLowerCase() === "default",
+          count: state.defaultSkills.filter((s) => (s.category || "Default") === name).length,
+        }));
+
+    if (!categories.length && !total) {
+      if (catBar) {
+        catBar.classList.add("hidden");
+        catBar.innerHTML = "";
+      }
+      container.innerHTML = `<div class="empty-hint">서버의 <code>default_skills/Default/</code> 또는 <code>default_skills/&lt;Tech명&gt;/</code> 폴더에 스킬을 추가하면 카테고리별로 활성화할 수 있습니다.</div>`;
       return;
     }
 
-    ul.innerHTML = "";
-    state.defaultSkills.forEach((sk) => {
-      const isEnabled = !disabledSet.has(sk.slug);
-      const li = document.createElement("li");
-      li.className = `compact-item default-skill-item ${isEnabled ? "" : "is-disabled"}`;
-      const fCount = sk.file_count || (Array.isArray(sk.files) ? sk.files.length : 0);
-      const fileBadge = fCount > 0 ? `<span class="file-badge">+${fCount} 파일</span>` : "";
-      li.innerHTML = `
-        <div class="compact-item-top">
-          <div class="compact-title-wrap">
-            <label class="toggle-switch" title="${isEnabled ? "기본 스킬 끄기" : "기본 스킬 켜기"}">
-              <input type="checkbox" class="default-skill-toggle" ${isEnabled ? "checked" : ""} />
+    // Category filter bar
+    if (catBar) {
+      catBar.classList.remove("hidden");
+      catBar.innerHTML = "";
+      const makeChip = (key, label, activeCount, totalCount) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `skill-cat-chip ${state.defaultSkillCategoryFilter === key ? "active" : ""}`;
+        btn.innerHTML = `${escapeHtml(label)} <span class="skill-cat-chip-cnt">${activeCount}/${totalCount}</span>`;
+        btn.onclick = () => {
+          state.defaultSkillCategoryFilter = key;
+          renderDefaultSkills();
+        };
+        return btn;
+      };
+      catBar.appendChild(makeChip("ALL", "전체", enabledTotal, total));
+      categories.forEach((cat) => {
+        const catSkills = state.defaultSkills.filter((s) => (s.category || "Default") === cat.name);
+        const catEnabled = catSkills.filter((s) => isServerSkillEnabled(s)).length;
+        catBar.appendChild(makeChip(cat.name, cat.name, catEnabled, catSkills.length));
+      });
+    }
+
+    const visibleCats =
+      state.defaultSkillCategoryFilter === "ALL"
+        ? categories
+        : categories.filter((c) => c.name === state.defaultSkillCategoryFilter);
+
+    container.innerHTML = "";
+    visibleCats.forEach((cat) => {
+      const catSkills = state.defaultSkills.filter((s) => (s.category || "Default") === cat.name);
+      const catEnabledCount = catSkills.filter((s) => isServerSkillEnabled(s)).length;
+      const allOn = catSkills.length > 0 ? catEnabledCount === catSkills.length : isCategoryEnabled(cat.name);
+      const someOn = catEnabledCount > 0 && catEnabledCount < catSkills.length;
+      const isDefCat = cat.name.toLowerCase() === "default";
+
+      const group = document.createElement("div");
+      group.className = `skill-cat-group ${allOn || someOn ? "" : "is-cat-off"}`;
+      group.innerHTML = `
+        <div class="skill-cat-group-head">
+          <div class="skill-cat-group-title">
+            <label class="toggle-switch" title="${allOn ? `${cat.name} 카테고리 전체 끄기` : `${cat.name} 카테고리 전체 켜기`}">
+              <input type="checkbox" class="cat-master-toggle" ${allOn ? "checked" : ""} />
               <span class="toggle-slider"></span>
             </label>
-            <span class="compact-title mono-slug" title="${escapeHtml(sk.description || sk.title)}">/${escapeHtml(sk.slug)}</span>
-            ${fileBadge}
+            <span class="skill-cat-name">${escapeHtml(cat.name)}</span>
+            <span class="skill-cat-tag ${isDefCat ? "is-default" : "is-tech"}">${isDefCat ? "기본" : "TECH"}</span>
+            <span class="count-pill">${catEnabledCount}/${catSkills.length}</span>
           </div>
-          <div class="compact-actions">
-            <button class="btn-icon use-btn" title="채팅에 적용">${ICONS.arrowUpRight}</button>
-          </div>
+          <span class="field-hint">${isDefCat ? "기본 ON" : "카테고리 선택 활성화"}</span>
         </div>
-        <div class="compact-sub"><span class="compact-sub-text">${escapeHtml(sk.description || sk.title || sk.slug)}</span></div>
+        <ul class="compact-list default-skills-grid"></ul>
       `;
-      li.querySelector(".default-skill-toggle").onchange = (e) => {
-        const checked = e.target.checked;
-        if (checked) {
-          state.disabledDefaultSkills = state.disabledDefaultSkills.filter((s) => s !== sk.slug);
-        } else if (!state.disabledDefaultSkills.includes(sk.slug)) {
-          state.disabledDefaultSkills.push(sk.slug);
-        }
-        saveDisabledDefaultSkills();
-        renderDefaultSkills();
-        showToast(checked ? `기본 스킬 '/${sk.slug}' 활성화됨` : `기본 스킬 '/${sk.slug}' 비활성화됨`);
+
+      const masterInput = group.querySelector(".cat-master-toggle");
+      if (someOn) masterInput.indeterminate = true;
+      masterInput.onchange = (e) => {
+        toggleCategoryEnabled(cat.name, e.target.checked);
       };
-      li.querySelector(".compact-title").onclick = () => previewDefaultSkill(sk.slug);
-      li.querySelector(".use-btn").onclick = async () => {
-        closeModal("skillPopupModal");
-        await activateExplicitDefaultSkill(sk.slug);
-      };
-      ul.appendChild(li);
+
+      const ul = group.querySelector("ul");
+      if (!catSkills.length) {
+        ul.innerHTML = `<li class="empty-hint">이 카테고리 폴더에 등록된 스킬이 아직 없습니다.</li>`;
+      } else {
+        catSkills.forEach((sk) => {
+          const isEnabled = isServerSkillEnabled(sk);
+          const li = document.createElement("li");
+          li.className = `compact-item default-skill-item ${isEnabled ? "" : "is-disabled"}`;
+          const fCount = sk.file_count || (Array.isArray(sk.files) ? sk.files.length : 0);
+          const fileBadge = fCount > 0 ? `<span class="file-badge">+${fCount} 파일</span>` : "";
+          const displayName = sk.name || sk.slug;
+          li.innerHTML = `
+            <div class="compact-item-top">
+              <div class="compact-title-wrap">
+                <label class="toggle-switch" title="${isEnabled ? "스킬 끄기" : "스킬 켜기"}">
+                  <input type="checkbox" class="default-skill-toggle" ${isEnabled ? "checked" : ""} />
+                  <span class="toggle-slider"></span>
+                </label>
+                <span class="compact-title mono-slug" title="${escapeHtml(sk.description || sk.title)}">/${escapeHtml(displayName)}</span>
+                ${fileBadge}
+              </div>
+              <div class="compact-actions">
+                <button class="btn-icon use-btn" title="채팅에 적용">${ICONS.arrowUpRight}</button>
+              </div>
+            </div>
+            <div class="compact-sub"><span class="compact-sub-text">${escapeHtml(sk.description || sk.title || displayName)}</span></div>
+          `;
+          li.querySelector(".default-skill-toggle").onchange = (e) => {
+            toggleServerSkillEnabled(sk, e.target.checked);
+          };
+          li.querySelector(".compact-title").onclick = () => previewDefaultSkill(sk.slug);
+          li.querySelector(".use-btn").onclick = async () => {
+            closeModal("skillPopupModal");
+            await activateExplicitDefaultSkill(sk.slug);
+          };
+          ul.appendChild(li);
+        });
+      }
+      container.appendChild(group);
     });
   }
 
   async function previewDefaultSkill(slug) {
     try {
-      const res = await fetch(`/api/skills/defaults/${encodeURIComponent(slug)}`, { headers: apiHeaders() });
-      if (!res.ok) throw new Error("기본 스킬을 불러오지 못했습니다.");
+      const res = await fetch(`/api/skills/defaults/${encodeSkillPath(slug)}`, { headers: apiHeaders() });
+      if (!res.ok) throw new Error("서버 스킬을 불러오지 못했습니다.");
       const data = await res.json();
       openPreviewModal({
         slug: data.slug,
-        title: data.title || data.slug,
-        author: "서버 기본 제공",
+        title: data.title || data.name || data.slug,
+        category: data.category || "Default",
+        author: `서버 제공 (${data.category || "Default"})`,
         content_md: data.content_md || "",
         files: Array.isArray(data.files) ? data.files : [],
         file_count: data.file_count || 0,
@@ -1787,11 +1939,12 @@
 
   async function activateExplicitDefaultSkill(slug) {
     try {
-      const res = await fetch(`/api/skills/defaults/${encodeURIComponent(slug)}`, { headers: apiHeaders() });
-      if (!res.ok) throw new Error("기본 스킬을 불러오지 못했습니다.");
+      const res = await fetch(`/api/skills/defaults/${encodeSkillPath(slug)}`, { headers: apiHeaders() });
+      if (!res.ok) throw new Error("서버 스킬을 불러오지 못했습니다.");
       const data = await res.json();
+      const cat = data.category || "Default";
       state.activeExplicitSkill = { slug: data.slug, title: data.title || data.slug, content_md: data.content_md || "" };
-      $("activeSkillLabel").textContent = `/${data.slug} (기본)`;
+      $("activeSkillLabel").textContent = `/${data.slug} (${cat})`;
       $("activeSkillChip").classList.remove("hidden");
       switchTab("chat");
       $("chatInput").focus();
@@ -2176,7 +2329,7 @@
           user_id: relay.userId,
           knox_id: state.userConfig.knox_id || "",
           local_skills: relay.localSkills,
-          disabled_default_skills: state.disabledDefaultSkills,
+          enabled_default_skills: getEnabledDefaultSkillSlugs(),
           mcp_tools: relay.mcpTools,
           harness_connected: relay.connected,
           plan_mode: state.planMode,
@@ -2742,7 +2895,7 @@
     }
 
     let promptText = rawText;
-    const slashMatch = rawText.match(/^\/([\p{L}\p{N}._-]+)\s*([\s\S]*)$/u);
+    const slashMatch = rawText.match(/^\/([\p{L}\p{N}._\/-]+)\s*([\s\S]*)$/u);
     if (slashMatch && !state.activeExplicitSkill) {
       const localCandidate = relay.connected
         ? relay.localSkills.find((s) => s.slug === slashMatch[1])
@@ -2813,7 +2966,7 @@
             knox_id: state.userConfig.knox_id || "",
             model: $("modelSelect") ? $("modelSelect").value : "",
             local_skills: relay.localSkills,
-            disabled_default_skills: state.disabledDefaultSkills,
+            enabled_default_skills: getEnabledDefaultSkillSlugs(),
             mcp_tools: relay.mcpTools,
             explicit_skill: explicitForThisTurn,
             harness_connected: relay.connected,
@@ -3066,7 +3219,7 @@
         sk.source === "cmd"
           ? `<span class="skill-source-badge cmd-badge">명령</span>`
           : sk.source === "default"
-            ? `<span class="skill-source-badge">기본</span>`
+            ? `<span class="skill-source-badge">${escapeHtml(sk.category || "Default")}</span>`
             : "";
       div.innerHTML = `<div class="slash-item-name">/${escapeHtml(sk.slug)} ${badge}</div><div class="slash-item-desc">${escapeHtml(sk.description || sk.title)}</div>`;
       div.onclick = async () => {
@@ -3447,7 +3600,7 @@
     const hasFiles = files.length > 0;
     $("previewTitle").textContent = sk.title || sk.slug;
     $("previewMeta").textContent = sk.isDefault
-      ? `서버 기본 제공 스킬 · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
+      ? `서버 제공 스킬 [${sk.category || "Default"}] · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
       : sk.isLocal
         ? `로컬 스킬 · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
         : `등록자 @${sk.author} · 좋아요 ${sk.like_count} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`;
@@ -3490,7 +3643,7 @@
             try {
               if (sk.isDefault) {
                 const res = await fetch(
-                  `/api/skills/defaults/${encodeURIComponent(sk.slug)}?path=${encodeURIComponent(f.path)}`,
+                  `/api/skills/defaults/${encodeSkillPath(sk.slug)}?path=${encodeURIComponent(f.path)}`,
                   { headers: apiHeaders() }
                 );
                 if (!res.ok) throw new Error("부속 파일을 불러오지 못했습니다.");

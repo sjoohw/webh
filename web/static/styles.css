@@ -2207,6 +2207,15 @@ html, body {
   cursor: not-allowed;
   user-select: all;
 }
+.inline-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.inline-input-row input {
+  flex: 1;
+  min-width: 0;
+}
 .extract-hub-opt {
   margin-top: 10px;
   font-size: 12px;

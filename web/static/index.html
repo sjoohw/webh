@@ -783,8 +783,11 @@
             <input id="exSkillTitle" type="text" placeholder="예: Vth Sweep 자동화 절차" maxlength="120" required />
           </label>
           <label class="form-row">
-            <span>Tech명 <span class="locked-pill">자동 기입 · 수정 불가</span></span>
-            <input id="exSkillTech" type="text" class="readonly-input mono-input" readonly tabindex="-1" />
+            <span>Tech명 <span class="locked-pill">자동 기입</span></span>
+            <div class="inline-input-row">
+              <input id="exSkillTech" type="text" list="skCategoryList" class="readonly-input mono-input" readonly tabindex="-1" />
+              <button type="button" id="unlockExSkillTechBtn" class="btn btn-xs">수정</button>
+            </div>
           </label>
           <label class="form-row">
             <span>Skill화 취지 <span class="req-mark">*</span></span>

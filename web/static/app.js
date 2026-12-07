@@ -4434,7 +4434,13 @@
     const sess = getActiveSession();
     const detectedTech = detectActiveTechForExtraction();
     $("exSkillTitle").value = (sess?.title && sess.title !== "새 세션") ? sess.title.replace(/…$/, "") : "";
-    $("exSkillTech").value = detectedTech;
+    const techInput = $("exSkillTech");
+    techInput.value = detectedTech;
+    techInput.readOnly = true;
+    techInput.tabIndex = -1;
+    techInput.classList.add("readonly-input");
+    $("unlockExSkillTechBtn").classList.remove("hidden");
+    refreshCategoryDatalist();
     $("exSkillPurpose").value = "";
     $("exShareHubCheck").checked = false;
     $("exSkillStatus").classList.add("hidden");
@@ -5037,6 +5043,16 @@
 
   $("harnessBadge").onclick = () => openModal("installModal");
   $("extractSkillBtn").onclick = extractChatToSkill;
+  $("unlockExSkillTechBtn").onclick = () => {
+    if (!confirm("원활한 관리를 위해 꼭 필요한 경우가 아니면 수정을 지양해주세요.")) return;
+    const techInput = $("exSkillTech");
+    techInput.readOnly = false;
+    techInput.removeAttribute("tabindex");
+    techInput.classList.remove("readonly-input");
+    $("unlockExSkillTechBtn").classList.add("hidden");
+    techInput.focus();
+    techInput.select();
+  };
   $("extractSkillForm").addEventListener("submit", runExtractAndRegisterSkill);
   $("saveSkillBtn").onclick = saveSkillFromModal;
   $("newSkillBtn").onclick = openUploadHubSkillModal;

@@ -1062,6 +1062,42 @@ html, body {
   padding-bottom: 14px;
   border-bottom: 1px solid var(--border);
 }
+.default-skills-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.skill-server-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.skill-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.skill-search-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--ink-muted);
+  pointer-events: none;
+}
+.skill-search-wrap input {
+  width: 100%;
+  background: var(--canvas);
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  padding: 5px 10px 5px 28px;
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.skill-search-wrap input:focus {
+  border-color: var(--accent);
+  background: var(--surface);
+}
 .skill-cat-bar {
   display: flex;
   align-items: center;
@@ -1103,16 +1139,22 @@ html, body {
 .default-skills-groups {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 .skill-cat-group {
   border: 1px solid var(--border);
   border-radius: 9px;
-  padding: 9px 10px;
+  padding: 8px 10px;
   background: var(--surface);
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+.skill-cat-group.is-collapsed {
+  gap: 0;
+}
+.skill-cat-group.is-collapsed .default-skills-grid {
+  display: none;
 }
 .skill-cat-group.is-cat-off {
   background: var(--canvas);
@@ -1123,11 +1165,21 @@ html, body {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  cursor: pointer;
+  user-select: none;
 }
 .skill-cat-group-title {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
+}
+.skill-cat-chevron {
+  width: 22px;
+  height: 22px;
+  transition: transform 0.14s ease;
+}
+.skill-cat-group.is-expanded .skill-cat-chevron {
+  transform: rotate(90deg);
 }
 .skill-cat-name {
   font-family: var(--mono);

@@ -40,7 +40,8 @@
     defaultSkills: [],
     defaultSkillCategories: [],
     defaultSkillCategoryFilter: "ALL",
-    serverSkillPrefs: { enabledCategories: [], disabledCategories: [], skillOverrides: {} },
+    defaultSkillSearch: "",
+    serverSkillPrefs: { enabledCategories: [], disabledCategories: [], skillOverrides: {}, collapsedCategories: [] },
     hubSkills: [],
     top5Skills: [],
     hubTags: [],
@@ -1673,7 +1674,7 @@
   }
 
   function loadDisabledDefaultSkills() {
-    const prefs = { enabledCategories: [], disabledCategories: [], skillOverrides: {} };
+    const prefs = { enabledCategories: [], disabledCategories: [], skillOverrides: {}, collapsedCategories: [] };
     try {
       const rawV2 = localStorage.getItem(STORAGE_SERVER_SKILL_PREFS);
       if (rawV2) {
@@ -1682,6 +1683,7 @@
           prefs.enabledCategories = Array.isArray(parsed.enabledCategories) ? parsed.enabledCategories.map(String) : [];
           prefs.disabledCategories = Array.isArray(parsed.disabledCategories) ? parsed.disabledCategories.map(String) : [];
           prefs.skillOverrides = parsed.skillOverrides && typeof parsed.skillOverrides === "object" ? parsed.skillOverrides : {};
+          prefs.collapsedCategories = Array.isArray(parsed.collapsedCategories) ? parsed.collapsedCategories.map(String) : [];
           state.serverSkillPrefs = prefs;
           return;
         }
@@ -1787,12 +1789,55 @@
     } catch (_) {}
   }
 
+  function isCategoryCollapsed(categoryName) {
+    const list = state.serverSkillPrefs.collapsedCategories || [];
+    return list.includes(String(categoryName || "Default"));
+  }
+
+  function toggleCategoryCollapsed(categoryName) {
+    const cat = String(categoryName || "Default");
+    const list = state.serverSkillPrefs.collapsedCategories || (state.serverSkillPrefs.collapsedCategories = []);
+    const idx = list.indexOf(cat);
+    if (idx >= 0) list.splice(idx, 1);
+    else list.push(cat);
+    saveServerSkillPrefs();
+    renderDefaultSkills();
+  }
+
+  function toggleAllSkillCategories() {
+    const categories = state.defaultSkillCategories.length
+      ? state.defaultSkillCategories.map((c) => c.name)
+      : [...new Set(state.defaultSkills.map((s) => s.category || "Default"))];
+    if (!categories.length) return;
+    const allCollapsed = categories.every((name) => isCategoryCollapsed(name));
+    state.serverSkillPrefs.collapsedCategories = allCollapsed ? [] : [...categories];
+    saveServerSkillPrefs();
+    renderDefaultSkills();
+  }
+
+  function matchesServerSkillQuery(sk, q) {
+    if (!q) return true;
+    const hay = [
+      sk.category || "Default",
+      sk.name || "",
+      sk.slug || "",
+      sk.title || "",
+      sk.description || "",
+      ...(Array.isArray(sk.tags) ? sk.tags : []),
+    ]
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  }
+
   function renderDefaultSkills() {
     const container = $("defaultSkillsList");
     const catBar = $("defaultSkillCategoryBar");
     const countEl = $("defaultSkillsCount");
+    const toggleAllBtn = $("toggleAllSkillCatsBtn");
     const total = state.defaultSkills.length;
     const enabledTotal = getEnabledDefaultSkills().length;
+    const query = (state.defaultSkillSearch || "").trim().toLowerCase();
 
     if (countEl) countEl.textContent = `${enabledTotal}/${total}`;
     updateSkillBtnCount();
@@ -1805,6 +1850,12 @@
           default_enabled: name.toLowerCase() === "default",
           count: state.defaultSkills.filter((s) => (s.category || "Default") === name).length,
         }));
+
+    if (toggleAllBtn) {
+      const allCollapsed = categories.length > 0 && categories.every((c) => isCategoryCollapsed(c.name));
+      toggleAllBtn.textContent = allCollapsed ? "모두 펼치기" : "모두 접기";
+      toggleAllBtn.classList.toggle("hidden", categories.length === 0);
+    }
 
     if (!categories.length && !total) {
       if (catBar) {
@@ -1844,36 +1895,63 @@
         : categories.filter((c) => c.name === state.defaultSkillCategoryFilter);
 
     container.innerHTML = "";
+    let renderedGroups = 0;
+
     visibleCats.forEach((cat) => {
-      const catSkills = state.defaultSkills.filter((s) => (s.category || "Default") === cat.name);
-      const catEnabledCount = catSkills.filter((s) => isServerSkillEnabled(s)).length;
-      const allOn = catSkills.length > 0 ? catEnabledCount === catSkills.length : isCategoryEnabled(cat.name);
-      const someOn = catEnabledCount > 0 && catEnabledCount < catSkills.length;
+      const allCatSkills = state.defaultSkills.filter((s) => (s.category || "Default") === cat.name);
+      const catNameMatched = Boolean(query) && cat.name.toLowerCase().includes(query);
+      const catSkills = query
+        ? catNameMatched
+          ? allCatSkills
+          : allCatSkills.filter((s) => matchesServerSkillQuery(s, query))
+        : allCatSkills;
+
+      if (query && !catNameMatched && catSkills.length === 0) {
+        return;
+      }
+
+      renderedGroups++;
+      const catEnabledCount = allCatSkills.filter((s) => isServerSkillEnabled(s)).length;
+      const allOn = allCatSkills.length > 0 ? catEnabledCount === allCatSkills.length : isCategoryEnabled(cat.name);
+      const someOn = catEnabledCount > 0 && catEnabledCount < allCatSkills.length;
       const isDefCat = cat.name.toLowerCase() === "default";
+      // Auto-expand matching categories while searching
+      const collapsed = query ? false : isCategoryCollapsed(cat.name);
 
       const group = document.createElement("div");
-      group.className = `skill-cat-group ${allOn || someOn ? "" : "is-cat-off"}`;
+      group.className = `skill-cat-group ${allOn || someOn ? "" : "is-cat-off"} ${collapsed ? "is-collapsed" : "is-expanded"}`;
       group.innerHTML = `
         <div class="skill-cat-group-head">
           <div class="skill-cat-group-title">
+            <button type="button" class="btn-icon skill-cat-chevron" title="${collapsed ? "펼치기" : "접기"}" aria-expanded="${collapsed ? "false" : "true"}">${ICONS.chevron}</button>
             <label class="toggle-switch" title="${allOn ? `${cat.name} 카테고리 전체 끄기` : `${cat.name} 카테고리 전체 켜기`}">
               <input type="checkbox" class="cat-master-toggle" ${allOn ? "checked" : ""} />
               <span class="toggle-slider"></span>
             </label>
             <span class="skill-cat-name">${escapeHtml(cat.name)}</span>
             <span class="skill-cat-tag ${isDefCat ? "is-default" : "is-tech"}">${isDefCat ? "기본" : "TECH"}</span>
-            <span class="count-pill">${catEnabledCount}/${catSkills.length}</span>
+            <span class="count-pill">${catEnabledCount}/${allCatSkills.length}</span>
           </div>
-          <span class="field-hint">${isDefCat ? "기본 ON" : "카테고리 선택 활성화"}</span>
+          <span class="field-hint">${query ? `검색 ${catSkills.length}건` : isDefCat ? "기본 ON" : "카테고리 선택 활성화"}</span>
         </div>
         <ul class="compact-list default-skills-grid"></ul>
       `;
 
+      const headEl = group.querySelector(".skill-cat-group-head");
+      const chevronBtn = group.querySelector(".skill-cat-chevron");
+      const toggleLabel = group.querySelector(".toggle-switch");
       const masterInput = group.querySelector(".cat-master-toggle");
       if (someOn) masterInput.indeterminate = true;
+
+      toggleLabel.onclick = (e) => e.stopPropagation();
       masterInput.onchange = (e) => {
         toggleCategoryEnabled(cat.name, e.target.checked);
       };
+      chevronBtn.onclick = (e) => {
+        e.stopPropagation();
+        toggleCategoryCollapsed(cat.name);
+      };
+      headEl.onclick = () => toggleCategoryCollapsed(cat.name);
 
       const ul = group.querySelector("ul");
       if (!catSkills.length) {
@@ -1915,6 +1993,10 @@
       }
       container.appendChild(group);
     });
+
+    if (renderedGroups === 0) {
+      container.innerHTML = `<div class="empty-hint">검색 조건에 맞는 서버 스킬이 없습니다.</div>`;
+    }
   }
 
   async function previewDefaultSkill(slug) {
@@ -3175,12 +3257,6 @@
         }
       }
     }
-    for (const s of getEnabledDefaultSkills()) {
-      if (!seen.has(s.slug)) {
-        seen.add(s.slug);
-        merged.push({ ...s, source: "default" });
-      }
-    }
     return merged;
   }
 
@@ -3204,16 +3280,30 @@
     else await activateExplicitSkill(sk.slug);
   }
 
+  function keepMenuActiveVisible(menu, activeEl) {
+    if (!menu || !activeEl) return;
+    const itemTop = activeEl.offsetTop;
+    const itemBottom = itemTop + activeEl.offsetHeight;
+    if (itemTop < menu.scrollTop) {
+      menu.scrollTop = itemTop;
+    } else if (itemBottom > menu.scrollTop + menu.clientHeight) {
+      menu.scrollTop = itemBottom - menu.clientHeight;
+    }
+  }
+
   function renderSlashMenu() {
     const menu = $("slashMenu");
     if (!state.slashMatches.length) {
       hideSlashMenu();
       return;
     }
+    const prevScroll = menu.scrollTop;
     menu.innerHTML = "";
+    let activeEl = null;
     state.slashMatches.forEach((sk, idx) => {
       const div = document.createElement("div");
-      div.className = `slash-item ${idx === state.slashIndex ? "active" : ""}`;
+      const isActive = idx === state.slashIndex;
+      div.className = `slash-item ${isActive ? "active" : ""}`;
       div.setAttribute("role", "option");
       const badge =
         sk.source === "cmd"
@@ -3227,9 +3317,12 @@
         hideSlashMenu();
         await pickSlashSkill(sk);
       };
+      if (isActive) activeEl = div;
       menu.appendChild(div);
     });
     menu.classList.remove("hidden");
+    menu.scrollTop = prevScroll;
+    keepMenuActiveVisible(menu, activeEl);
   }
 
   function updateSlashMenu() {
@@ -3270,18 +3363,24 @@
       hideMentionMenu();
       return;
     }
+    const prevScroll = menu.scrollTop;
     menu.innerHTML = "";
+    let activeEl = null;
     state.mentionMatches.forEach((item, idx) => {
       const div = document.createElement("div");
-      div.className = `slash-item ${idx === state.mentionIndex ? "active" : ""}`;
+      const isActive = idx === state.mentionIndex;
+      div.className = `slash-item ${isActive ? "active" : ""}`;
       div.setAttribute("role", "option");
       const label = item.is_dir ? `${item.name}/` : item.name;
       const meta = item.is_dir ? "폴더" : formatBytes(item.size);
       div.innerHTML = `<div class="slash-item-name">@${escapeHtml(label)}</div><div class="slash-item-desc">${escapeHtml(meta)}</div>`;
       div.onclick = () => insertMentionChoice(item);
+      if (isActive) activeEl = div;
       menu.appendChild(div);
     });
     menu.classList.remove("hidden");
+    menu.scrollTop = prevScroll;
+    keepMenuActiveVisible(menu, activeEl);
   }
 
   function insertMentionChoice(item) {
@@ -3813,6 +3912,11 @@
     if (relay.connected) relay.refreshLocalSkills();
   };
   $("refreshDefaultSkillsBtn").onclick = loadDefaultSkills;
+  $("toggleAllSkillCatsBtn").onclick = toggleAllSkillCategories;
+  $("defaultSkillSearchInput").addEventListener("input", (e) => {
+    state.defaultSkillSearch = e.target.value;
+    renderDefaultSkills();
+  });
   $("goToHubFromPopupBtn").onclick = () => {
     closeModal("skillPopupModal");
     switchTab("hub");

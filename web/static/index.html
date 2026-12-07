@@ -444,13 +444,24 @@
               <h3>SERVER SKILLS (Default · Tech 카테고리)</h3>
               <span id="defaultSkillsCount" class="count-pill">0/0</span>
             </div>
-            <button id="refreshDefaultSkillsBtn" class="btn-icon" title="서버 스킬 새로고침" aria-label="서버 스킬 새로고침">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
-              </svg>
-            </button>
+            <div class="default-skills-head-actions">
+              <button type="button" id="toggleAllSkillCatsBtn" class="btn btn-xs" title="모든 카테고리 접기/펼치기">모두 접기</button>
+              <button id="refreshDefaultSkillsBtn" class="btn-icon" title="서버 스킬 새로고침" aria-label="서버 스킬 새로고침">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
+                </svg>
+              </button>
+            </div>
           </div>
-          <div id="defaultSkillCategoryBar" class="skill-cat-bar hidden" role="tablist" aria-label="스킬 카테고리 필터"></div>
+          <div class="skill-server-toolbar">
+            <div class="skill-search-wrap">
+              <svg class="skill-search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/>
+              </svg>
+              <input id="defaultSkillSearchInput" type="search" spellcheck="false" placeholder="카테고리, 스킬명, 설명, 태그 검색..." />
+            </div>
+            <div id="defaultSkillCategoryBar" class="skill-cat-bar hidden" role="tablist" aria-label="스킬 카테고리 필터"></div>
+          </div>
           <div id="defaultSkillsList" class="default-skills-groups">
             <div class="empty-hint">불러오는 중...</div>
           </div>

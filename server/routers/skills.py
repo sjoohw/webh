@@ -239,35 +239,30 @@ def _clean_optional_identity(raw: Optional[str]) -> str:
     return val
 
 
-def _is_admin(settings: Settings, os_user: Optional[str], knox_id: Optional[str]) -> bool:
+def _is_admin(settings: Settings, os_user: Optional[str]) -> bool:
+    """Admin check strictly uses OS whoami (X-Agent-User), never user-editable KNOX ID."""
     admins = {a.lower() for a in (settings.skill_hub_admins or []) if a}
-    if not admins:
-        return False
-    for ident in (os_user, knox_id):
-        if ident and ident.strip().lower() in admins:
-            return True
-    return False
+    uid = (os_user or "").strip().lower()
+    return bool(uid and uid in admins)
 
 
 def _can_delete_skill(
     skill: Dict[str, Any],
     settings: Settings,
     os_user: Optional[str],
-    knox_id: Optional[str],
+    _knox_id: Optional[str] = None,
 ) -> bool:
-    if _is_admin(settings, os_user, knox_id):
-        return True
-    viewer_ids = {
-        s.strip().lower() for s in (os_user, knox_id) if s and s.strip()
-    }
-    if not viewer_ids:
+    """Only OS whoami (X-Agent-User) grants admin or author delete permission (KNOX ID ignored)."""
+    uid = (os_user or "").strip().lower()
+    if not uid:
         return False
-    author_ids = {
-        str(skill.get(k) or "").strip().lower()
-        for k in ("author", "author_os_user", "author_knox_id")
-        if str(skill.get(k) or "").strip()
-    }
-    return bool(viewer_ids & author_ids)
+    if _is_admin(settings, uid):
+        return True
+    author_os = str(skill.get("author_os_user") or "").strip().lower()
+    if author_os:
+        return uid == author_os
+    legacy_author = str(skill.get("author") or "").strip().lower()
+    return bool(legacy_author and uid == legacy_author)
 
 
 def _annotate_permissions(
@@ -560,7 +555,7 @@ def create_skill(
         )
     except DuplicateSkillError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    created["can_delete"] = True
+    created["can_delete"] = _can_delete_skill(created, settings, os_user)
     return created
 
 
@@ -593,23 +588,22 @@ def delete_skill(
     x_agent_user: Optional[str] = Header(default=None),
     x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    """Delete a skill from Skill Hub (allowed for the original author or configured admins)."""
+    """Delete a skill from Skill Hub (strictly verified via OS whoami / X-Agent-User)."""
     os_user = _clean_optional_identity(x_agent_user)
-    knox_user = _clean_optional_identity(x_knox_id)
-    if not os_user and not knox_user:
+    if not os_user:
         raise HTTPException(
             status_code=401,
-            detail="스킬 삭제는 작성자 본인 또는 관리자 계정 확인 후 가능합니다.",
+            detail="스킬 삭제는 로컬 에이전트 연결(OS whoami 확인) 후 작성자 본인 또는 관리자만 가능합니다.",
         )
     db = _get_db(request)
     settings = _get_settings(request)
     item = db.get_skill(skill_id)
     if not item:
         raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
-    if not _can_delete_skill(item, settings, os_user, knox_user):
+    if not _can_delete_skill(item, settings, os_user):
         raise HTTPException(
             status_code=403,
-            detail="작성자 본인 또는 Skill Hub 관리자만 이 스킬을 삭제할 수 있습니다.",
+            detail="작성자 본인 또는 Skill Hub 관리자(whoami)만 이 스킬을 삭제할 수 있습니다.",
         )
     db.delete_skill(skill_id)
     return {"deleted": True, "skill_id": skill_id}

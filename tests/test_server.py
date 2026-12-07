@@ -987,22 +987,40 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual(blocked_up.status_code, 429)
         self.assertIn("retry-after", {k.lower() for k in blocked_up.headers.keys()})
 
-        # 6) Delete authorization: non-author 403, admin 200
+        # 6) Delete authorization: KNOX ID spoofing blocked, only OS whoami (X-Agent-User) grants admin/author delete
         del_forbid = self.client.delete(
             f"/api/skills/{sid}",
             headers={"X-Agent-User": "bob", "X-Knox-Id": "bob.lee"},
         )
         self.assertEqual(del_forbid.status_code, 403)
 
-        admin_view = self.client.get(
+        # Spoofing admin's ID via KNOX ID (with non-admin whoami or no whoami) MUST be rejected
+        spoof_view = self.client.get(
+            f"/api/skills/{sid}",
+            headers={"X-Agent-User": "bob", "X-Knox-Id": "hub.admin"},
+        ).json()
+        self.assertFalse(spoof_view["can_delete"])
+        del_spoof_knox = self.client.delete(
+            f"/api/skills/{sid}",
+            headers={"X-Agent-User": "bob", "X-Knox-Id": "hub.admin"},
+        )
+        self.assertEqual(del_spoof_knox.status_code, 403)
+        del_no_whoami = self.client.delete(
             f"/api/skills/{sid}",
             headers={"X-Knox-Id": "hub.admin"},
+        )
+        self.assertEqual(del_no_whoami.status_code, 401)
+
+        # Matching admin via OS whoami (X-Agent-User) succeeds
+        admin_view = self.client.get(
+            f"/api/skills/{sid}",
+            headers={"X-Agent-User": "hub.admin"},
         ).json()
         self.assertTrue(admin_view["can_delete"])
 
         del_admin = self.client.delete(
             f"/api/skills/{sid}",
-            headers={"X-Knox-Id": "hub.admin"},
+            headers={"X-Agent-User": "hub.admin"},
         )
         self.assertEqual(del_admin.status_code, 200)
         self.assertEqual(self.client.get(f"/api/skills/{sid}").status_code, 404)

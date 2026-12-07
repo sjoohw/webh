@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS skills (
     author            TEXT NOT NULL,
     author_os_user    TEXT NOT NULL DEFAULT '',
     author_knox_id    TEXT NOT NULL DEFAULT '',
+    co_authors        TEXT NOT NULL DEFAULT '[]',
     security_warnings TEXT NOT NULL DEFAULT '[]',
     like_count        INTEGER NOT NULL DEFAULT 0,
     created_at        DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -120,6 +121,46 @@ def bump_version(current: Optional[str]) -> str:
     return f"{ver}.1"
 
 
+_CO_AUTHOR_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+
+
+def normalize_co_authors(
+    raw: Any,
+    primary_author: str = "",
+    author_os_user: str = "",
+) -> List[str]:
+    """Normalize a list/string of co-author OS user IDs (deduped, primary author excluded)."""
+    if not raw:
+        return []
+    tokens: List[str] = []
+    if isinstance(raw, str):
+        tokens = [p.strip() for p in re.split(r"[,;\s]+", raw) if p.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            for p in re.split(r"[,;\s]+", str(item or "")):
+                if p.strip():
+                    tokens.append(p.strip())
+    excluded = {
+        s.strip().lower()
+        for s in (primary_author, author_os_user)
+        if s and s.strip()
+    }
+    seen: set = set()
+    result: List[str] = []
+    for tok in tokens:
+        clean = tok.lstrip("@").strip()
+        if not clean or not _CO_AUTHOR_RE.match(clean):
+            continue
+        low = clean.lower()
+        if low in excluded or low in seen:
+            continue
+        seen.add(low)
+        result.append(clean)
+        if len(result) >= 30:
+            break
+    return result
+
+
 def _escape_like(val: str) -> str:
     return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -163,6 +204,7 @@ class SkillDB:
                 ("version", "TEXT NOT NULL DEFAULT '1.0'"),
                 ("author_os_user", "TEXT NOT NULL DEFAULT ''"),
                 ("author_knox_id", "TEXT NOT NULL DEFAULT ''"),
+                ("co_authors", "TEXT NOT NULL DEFAULT '[]'"),
                 ("security_warnings", "TEXT NOT NULL DEFAULT '[]'"),
             ):
                 if col_name not in skill_cols:
@@ -219,6 +261,7 @@ class SkillDB:
         keys = row.keys()
         category = normalize_category(row["category"]) if "category" in keys else "Default"
         version = normalize_version(row["version"]) if "version" in keys else "1.0"
+        co_authors = cls._parse_tags(row["co_authors"]) if "co_authors" in keys else []
         warnings = cls._parse_tags(row["security_warnings"]) if "security_warnings" in keys else []
         d = {
             "id": row["id"],
@@ -232,6 +275,7 @@ class SkillDB:
             "author": row["author"],
             "author_os_user": row["author_os_user"] if "author_os_user" in keys else "",
             "author_knox_id": row["author_knox_id"] if "author_knox_id" in keys else "",
+            "co_authors": co_authors,
             "security_warnings": warnings,
             "like_count": row["like_count"],
             "created_at": row["created_at"],
@@ -311,12 +355,16 @@ class SkillDB:
         version: str = "1.0",
         author_os_user: str = "",
         author_knox_id: str = "",
+        co_authors: Optional[List[str]] = None,
         security_warnings: Optional[List[str]] = None,
         files: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         base_slug = slugify(slug or title)
         clean_category = normalize_category(category)
         clean_version = normalize_version(version)
+        clean_co_authors = normalize_co_authors(
+            co_authors, primary_author=author, author_os_user=author_os_user
+        )
         clean_tags = []
         seen = set()
         for t in tags:
@@ -325,6 +373,7 @@ class SkillDB:
                 seen.add(ts.lower())
                 clean_tags.append(ts)
         tags_json = json.dumps(clean_tags, ensure_ascii=False)
+        co_authors_json = json.dumps(clean_co_authors, ensure_ascii=False)
         warn_json = json.dumps(list(security_warnings or []), ensure_ascii=False)
         with self.connect(immediate=True) as conn:
             clean_title = title.strip()
@@ -355,9 +404,9 @@ class SkillDB:
                 """
                 INSERT INTO skills (
                     slug, title, description, content_md, category, version, tags,
-                    author, author_os_user, author_knox_id, security_warnings
+                    author, author_os_user, author_knox_id, co_authors, security_warnings
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     candidate,
@@ -370,6 +419,7 @@ class SkillDB:
                     author.strip(),
                     (author_os_user or "").strip(),
                     (author_knox_id or "").strip(),
+                    co_authors_json,
                     warn_json,
                 ),
             )
@@ -414,6 +464,7 @@ class SkillDB:
         tags: List[str],
         category: str = "Default",
         version: Optional[str] = None,
+        co_authors: Optional[List[str]] = None,
         security_warnings: Optional[List[str]] = None,
         files: Optional[List[Dict[str, Any]]] = None,
         user_id: Optional[str] = None,
@@ -457,6 +508,16 @@ class SkillDB:
             else:
                 next_ver = bump_version(existing_ver)
 
+            if co_authors is not None:
+                clean_co_authors = normalize_co_authors(
+                    co_authors,
+                    primary_author=existing["author"],
+                    author_os_user=existing["author_os_user"] if "author_os_user" in existing.keys() else "",
+                )
+                co_authors_json = json.dumps(clean_co_authors, ensure_ascii=False)
+            else:
+                co_authors_json = existing["co_authors"] if "co_authors" in existing.keys() else "[]"
+
             conn.execute(
                 """
                 UPDATE skills
@@ -466,6 +527,7 @@ class SkillDB:
                     category = ?,
                     version = ?,
                     tags = ?,
+                    co_authors = ?,
                     security_warnings = ?,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = ?
@@ -477,6 +539,7 @@ class SkillDB:
                     clean_category,
                     next_ver,
                     tags_json,
+                    co_authors_json,
                     warn_json,
                     skill_id,
                 ),

@@ -22,6 +22,7 @@ from server.db import (
     SkillDB,
     bump_version,
     normalize_category,
+    normalize_co_authors,
     normalize_version,
     slugify,
 )
@@ -78,14 +79,14 @@ def parse_frontmatter(md_text: str) -> Tuple[Dict[str, Any], str]:
         key, val = line.split(":", 1)
         key = key.strip().lower()
         val = val.strip()
-        if key == "tags":
+        if key in ("tags", "co_authors"):
             if val.startswith("[") and val.endswith("]"):
                 inner = val[1:-1]
-                meta["tags"] = [
+                meta[key] = [
                     t.strip().strip("'\"") for t in inner.split(",") if t.strip().strip("'\"")
                 ]
             else:
-                meta["tags"] = [t.strip() for t in val.split(",") if t.strip()]
+                meta[key] = [t.strip() for t in val.split(",") if t.strip()]
         else:
             meta[key] = val.strip("'\"")
     return meta, body
@@ -101,9 +102,16 @@ def build_skill_md(
     body: str,
     category: str = "Default",
     version: str = "1.0",
+    co_authors: Optional[List[str]] = None,
 ) -> str:
     tags_str = ", ".join(_yaml_scalar(t) for t in tags if t.strip())
     cat_clean = normalize_category(category)
+    co_list = normalize_co_authors(co_authors, primary_author=author)
+    co_line = (
+        f"co_authors: [{', '.join(_yaml_scalar(c) for c in co_list)}]\n"
+        if co_list
+        else ""
+    )
     body_clean = body.strip()
     return (
         "---\n"
@@ -113,6 +121,7 @@ def build_skill_md(
         f"category: {_yaml_scalar(cat_clean)}\n"
         f"tags: [{tags_str}]\n"
         f"author: {_yaml_scalar(author)}\n"
+        f"{co_line}"
         f"version: {_yaml_scalar(version)}\n"
         "---\n\n"
         f"{body_clean}\n"
@@ -188,6 +197,7 @@ class SkillCreateRequest(BaseModel):
     version: Optional[str] = None
     tags: List[str] = Field(default_factory=list)
     author: Optional[str] = None
+    co_authors: List[str] = Field(default_factory=list)
     files: List[SkillFileInput] = Field(default_factory=list)
 
 
@@ -198,6 +208,7 @@ class SkillUpdateRequest(BaseModel):
     category: Optional[str] = "Default"
     version: Optional[str] = None
     tags: List[str] = Field(default_factory=list)
+    co_authors: Optional[List[str]] = None
     files: Optional[List[SkillFileInput]] = None
 
 
@@ -283,6 +294,22 @@ def _can_delete_skill(
     return bool(legacy_author and uid == legacy_author)
 
 
+def _can_edit_skill(
+    skill: Dict[str, Any],
+    settings: Settings,
+    os_user: Optional[str],
+    _knox_id: Optional[str] = None,
+) -> bool:
+    """OS whoami (X-Agent-User) grants edit/update permission to author, co-authors, or admins."""
+    if _can_delete_skill(skill, settings, os_user, _knox_id):
+        return True
+    uid = (os_user or "").strip().lower()
+    if not uid:
+        return False
+    co_set = {str(c).strip().lower() for c in (skill.get("co_authors") or []) if str(c).strip()}
+    return uid in co_set
+
+
 def _annotate_permissions(
     items: List[Dict[str, Any]],
     settings: Settings,
@@ -291,6 +318,7 @@ def _annotate_permissions(
 ) -> List[Dict[str, Any]]:
     for it in items:
         it["can_delete"] = _can_delete_skill(it, settings, os_user, knox_id)
+        it["can_edit"] = _can_edit_skill(it, settings, os_user, knox_id)
     return items
 
 
@@ -537,6 +565,11 @@ def create_skill(
     tags = [str(t).strip()[:32] for t in raw_tags if str(t).strip()][: settings.skill_max_tags]
     category = normalize_category(payload.category or meta.get("category") or "Default")
     version = normalize_version(payload.version or meta.get("version") or "1.0")
+    co_authors = normalize_co_authors(
+        payload.co_authors if payload.co_authors else meta.get("co_authors"),
+        primary_author=author,
+        author_os_user=os_user,
+    )
     masked_body = mask_sensitive_paths(body if meta else payload.content_md)
     full_md = build_skill_md(
         slug=slug,
@@ -545,6 +578,7 @@ def create_skill(
         category=category,
         tags=tags,
         author=author,
+        co_authors=co_authors,
         body=masked_body,
         version=version,
     )
@@ -570,12 +604,14 @@ def create_skill(
             author=author,
             author_os_user=os_user,
             author_knox_id=knox_user,
+            co_authors=co_authors,
             security_warnings=security_warnings,
             files=validated_files,
         )
     except DuplicateSkillError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     created["can_delete"] = _can_delete_skill(created, settings, os_user)
+    created["can_edit"] = _can_edit_skill(created, settings, os_user)
     return created
 
 
@@ -598,6 +634,7 @@ def get_skill(
     if not item:
         raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
     item["can_delete"] = _can_delete_skill(item, settings, x_agent_user, x_knox_id)
+    item["can_edit"] = _can_edit_skill(item, settings, x_agent_user, x_knox_id)
     return item
 
 
@@ -614,17 +651,17 @@ def update_skill(
     if not os_user:
         raise HTTPException(
             status_code=401,
-            detail="스킬 수정은 로컬 에이전트 연결(OS whoami 확인) 후 작성자 본인 또는 관리자만 가능합니다.",
+            detail="스킬 수정은 로컬 에이전트 연결(OS whoami 확인) 후 작성자, 공동 저자 또는 관리자만 가능합니다.",
         )
     db = _get_db(request)
     settings = _get_settings(request)
     existing = db.get_skill(skill_id)
     if not existing:
         raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
-    if not _can_delete_skill(existing, settings, os_user):
+    if not _can_edit_skill(existing, settings, os_user):
         raise HTTPException(
             status_code=403,
-            detail="작성자 본인 또는 Skill Hub 관리자(whoami)만 이 스킬을 수정할 수 있습니다.",
+            detail="작성자 본인, 등록된 공동 저자 또는 Skill Hub 관리자(whoami)만 이 스킬을 수정할 수 있습니다.",
         )
     if len(payload.content_md.encode("utf-8")) > settings.skill_content_max_bytes:
         raise HTTPException(
@@ -632,6 +669,7 @@ def update_skill(
             detail=f"SKILL.md 본문 크기가 제한({_format_mb(settings.skill_content_max_bytes)})을 초과했습니다.",
         )
 
+    is_owner_or_admin = _can_delete_skill(existing, settings, os_user)
     meta, body = parse_frontmatter(payload.content_md)
     raw_tags = payload.tags or meta.get("tags") or []
     tags = [str(t).strip()[:32] for t in raw_tags if str(t).strip()][: settings.skill_max_tags]
@@ -639,6 +677,17 @@ def update_skill(
     existing_ver = normalize_version(existing.get("version") or "1.0")
     req_ver = normalize_version(payload.version) if payload.version and payload.version.strip() else ""
     next_version = req_ver if (req_ver and req_ver != existing_ver) else bump_version(existing_ver)
+
+    if payload.co_authors is not None and is_owner_or_admin:
+        next_co_authors = normalize_co_authors(
+            payload.co_authors,
+            primary_author=existing.get("author") or "",
+            author_os_user=existing.get("author_os_user") or "",
+        )
+        co_authors_to_save: Optional[List[str]] = next_co_authors
+    else:
+        next_co_authors = list(existing.get("co_authors") or [])
+        co_authors_to_save = None
 
     masked_body = mask_sensitive_paths(body if meta else payload.content_md)
     full_md = build_skill_md(
@@ -648,6 +697,7 @@ def update_skill(
         category=category,
         tags=tags,
         author=existing["author"],
+        co_authors=next_co_authors,
         body=masked_body,
         version=next_version,
     )
@@ -675,6 +725,7 @@ def update_skill(
             category=category,
             version=next_version,
             tags=tags,
+            co_authors=co_authors_to_save,
             security_warnings=security_warnings,
             files=validated_files,
             user_id=os_user,
@@ -684,7 +735,8 @@ def update_skill(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not updated:
         raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
-    updated["can_delete"] = True
+    updated["can_delete"] = _can_delete_skill(updated, settings, os_user)
+    updated["can_edit"] = _can_edit_skill(updated, settings, os_user)
     return updated
 
 
@@ -996,6 +1048,8 @@ async def parse_uploaded_markdown(
         "title": title,
         "description": description,
         "category": normalize_category(meta.get("category") or "Default"),
+        "version": normalize_version(meta.get("version") or "1.0"),
+        "co_authors": normalize_co_authors(meta.get("co_authors")),
         "tags": tags,
         "content_md": cleaned_md,
         "files": [],

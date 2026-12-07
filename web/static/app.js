@@ -57,6 +57,7 @@
     localSkillCategories: {},
     localSkillVersions: {},
     editingHubSkillId: null,
+    editingHubSkillCanManageCoAuthors: true,
     likingSkillIds: new Set(),
     previewSkill: null,
     editorFiles: [],
@@ -1841,7 +1842,7 @@
   function renderHelpVersionInfo() {
     const webEl = $("helpWebUiVersion");
     if (webEl) {
-      const wv = state.config.web_ui_version || "1.6.0";
+      const wv = state.config.web_ui_version || "1.6.1";
       const sha = state.config.git_commit ? ` (${state.config.git_commit})` : "";
       webEl.textContent = `v${wv}${sha}`;
     }
@@ -2156,6 +2157,22 @@
     if (parts.length === 1) return `${parts[0]}.1`;
     parts[parts.length - 1] += 1;
     return parts.join(".");
+  }
+
+  function parseCoAuthorsInput(raw) {
+    const seen = new Set();
+    const out = [];
+    String(raw || "")
+      .split(/[,;\s]+/)
+      .forEach((tok) => {
+        const clean = tok.replace(/^@+/, "").trim();
+        if (!clean) return;
+        const low = clean.toLowerCase();
+        if (seen.has(low)) return;
+        seen.add(low);
+        out.push(clean);
+      });
+    return out;
   }
 
   function compareVersions(a, b) {
@@ -2874,11 +2891,15 @@
       const warnBadge = warns.length
         ? `<span class="sec-warn-badge" title="${escapeHtml(warns.join(" / "))}">⚠ 주의 ${warns.length}</span>`
         : "";
-      const editBtnHtml = sk.can_delete
-        ? `<button class="btn btn-xs btn-ghost edit-hub-btn" title="이 스킬 수정 (작성자/관리자)">수정</button>`
+      const editBtnHtml = (sk.can_edit || sk.can_delete)
+        ? `<button class="btn btn-xs btn-ghost edit-hub-btn" title="이 스킬 수정 (작성자/공동저자/관리자)">수정</button>`
         : "";
       const delBtnHtml = sk.can_delete
         ? `<button class="btn btn-xs btn-ghost delete-hub-btn" title="이 스킬 삭제 (작성자/관리자)">삭제</button>`
+        : "";
+      const coAuthors = Array.isArray(sk.co_authors) ? sk.co_authors.filter(Boolean) : [];
+      const coAuthorHtml = coAuthors.length
+        ? `<span class="coauthor-chip" title="공동 저자 (whoami): ${escapeHtml(coAuthors.join(", "))}">+${coAuthors.length} 공동</span>`
         : "";
       const existingLocal = findLocalSkillMatch(sk);
       const localVer = existingLocal ? getLocalSkillVersion(existingLocal) : "";
@@ -2911,6 +2932,7 @@
           <div class="author-badge">
             <span class="author-avatar">${escapeHtml(initials)}</span>
             <span class="author-name">${escapeHtml(sk.author)}</span>
+            ${coAuthorHtml}
           </div>
           <div class="card-actions">
             ${editBtnHtml}
@@ -3017,6 +3039,8 @@
         category: sk.category || "Default",
         version: sk.version || "1.0",
         tags: sk.tags || [],
+        co_authors: Array.isArray(sk.co_authors) ? sk.co_authors : [],
+        can_delete: Boolean(sk.can_delete),
         content_md: sk.content_md || "",
         files: [],
         isHubEdit: true,
@@ -4898,6 +4922,15 @@
       ? bumpVersionClient(data.version || "1.0")
       : normalizeVersionClient(data.version || "1.0");
     $("skTags").value = (data.tags || []).join(", ");
+    const coInput = $("skCoAuthors");
+    const canManageCo = !isHubEdit || Boolean(data.can_delete);
+    state.editingHubSkillCanManageCoAuthors = canManageCo;
+    if (coInput) {
+      coInput.value = (Array.isArray(data.co_authors) ? data.co_authors : []).join(", ");
+      coInput.readOnly = !canManageCo;
+      coInput.classList.toggle("readonly-input", !canManageCo);
+      coInput.title = canManageCo ? "" : "원작성자 또는 관리자만 공동 저자 목록을 변경할 수 있습니다.";
+    }
     $("skContent").value = data.content_md || "";
     $("skAuthorLabel").textContent = relay.userId || state.userConfig.knox_id || "미연결";
     const filesBox = document.querySelector("#skillModal .editor-files-box");
@@ -4969,9 +5002,9 @@
       const key = line.slice(0, idx).trim().toLowerCase();
       const val = line.slice(idx + 1).trim();
       if (!key || !val) return;
-      if (key === "tags") {
+      if (key === "tags" || key === "co_authors") {
         const inner = val.startsWith("[") && val.endsWith("]") ? val.slice(1, -1) : val;
-        meta.tags = inner.split(",").map((t) => t.trim().replace(/^['"]|['"]$/g, "")).filter(Boolean);
+        meta[key] = inner.split(",").map((t) => t.trim().replace(/^['"]|['"]$/g, "")).filter(Boolean);
       } else {
         meta[key] = val.replace(/^['"]|['"]$/g, "");
       }
@@ -4999,9 +5032,10 @@
     const s = String(slug || "").trim().toLowerCase();
     const t = String(title || "").trim().toLowerCase();
     const hub = Array.isArray(state.hubSkills) ? state.hubSkills : [];
+    const canEdit = (h) => Boolean(h && (h.can_edit || h.can_delete));
     return (
-      hub.find((h) => h.can_delete && h.slug && s && h.slug.toLowerCase() === s) ||
-      hub.find((h) => h.can_delete && h.title && t && h.title.trim().toLowerCase() === t) ||
+      hub.find((h) => canEdit(h) && h.slug && s && h.slug.toLowerCase() === s) ||
+      hub.find((h) => canEdit(h) && h.title && t && h.title.trim().toLowerCase() === t) ||
       null
     );
   }
@@ -5012,10 +5046,17 @@
     const metaBox = $("hubUploadMetaBox");
     const updateBanner = $("hubUploadUpdateBanner");
     const submitBtn = $("submitHubUploadBtn");
+    const coInput = $("hubUploadCoAuthors");
     setHubUploadError("");
     if (updateBanner) {
       updateBanner.classList.add("hidden");
       updateBanner.innerHTML = "";
+    }
+    if (coInput) {
+      coInput.value = "";
+      coInput.readOnly = false;
+      coInput.classList.remove("readonly-input");
+      coInput.title = "";
     }
     if (submitBtn) submitBtn.textContent = "Skill Hub에 올리기";
     if (!slug || !relay.connected) {
@@ -5033,6 +5074,7 @@
       const category = fm.category || getLocalSkillCategory({ slug }) || detectActiveTechForExtraction() || "Default";
       const version = normalizeVersionClient(fm.version || getLocalSkillVersion({ slug }));
       const tags = Array.isArray(fm.tags) ? fm.tags : [];
+      const coAuthorsFromFm = Array.isArray(fm.co_authors) ? fm.co_authors : [];
       const files = Array.isArray(res.files) ? res.files : [];
 
       selectedUploadLocalSkill = {
@@ -5042,6 +5084,7 @@
         category,
         version,
         tags,
+        co_authors: coAuthorsFromFm,
         content_md: contentMd,
         files,
       };
@@ -5051,6 +5094,16 @@
 
       $("hubUploadTitle").value = matched ? matched.title || title : title;
       $("hubUploadTags").value = (tags.length ? tags : (matched?.tags || [])).join(", ");
+      if (coInput) {
+        const initialCo = matched
+          ? (Array.isArray(matched.co_authors) ? matched.co_authors : [])
+          : coAuthorsFromFm;
+        coInput.value = initialCo.join(", ");
+        const canManageCo = !matched || Boolean(matched.can_delete);
+        coInput.readOnly = !canManageCo;
+        coInput.classList.toggle("readonly-input", !canManageCo);
+        coInput.title = canManageCo ? "" : "원작성자 또는 관리자만 공동 저자 목록을 변경할 수 있습니다.";
+      }
       const authorLabel = relay.userId || state.userConfig.knox_id || "미확인";
       metaBox.innerHTML = `
         <div class="hub-upload-meta-row">
@@ -5065,8 +5118,11 @@
       if (matched && updateBanner) {
         const curHubVer = normalizeVersionClient(matched.version || "1.0");
         const nextHubVer = bumpVersionClient(curHubVer);
+        const roleNotice = matched.can_delete
+          ? "이미 Skill Hub에 등록된 내 스킬입니다"
+          : `공동 저자로 업데이트할 수 있는 스킬입니다 (원작성자 @${escapeHtml(matched.author)})`;
         updateBanner.innerHTML =
-          `🔄 이미 Skill Hub에 등록된 내 스킬입니다 (<code>/${escapeHtml(matched.slug)}</code> · ` +
+          `🔄 ${roleNotice} (<code>/${escapeHtml(matched.slug)}</code> · ` +
           `현재 <strong>v${escapeHtml(curHubVer)}</strong> → 업데이트 시 <strong>v${escapeHtml(nextHubVer)}</strong> 자동 반영 · 부속 파일 포함)`;
         updateBanner.classList.remove("hidden");
         if (submitBtn) submitBtn.textContent = `Skill Hub 업데이트 (v${nextHubVer})`;
@@ -5086,6 +5142,11 @@
     sel.innerHTML = "";
     $("hubUploadTitle").value = "";
     $("hubUploadTags").value = "";
+    if ($("hubUploadCoAuthors")) {
+      $("hubUploadCoAuthors").value = "";
+      $("hubUploadCoAuthors").readOnly = false;
+      $("hubUploadCoAuthors").classList.remove("readonly-input");
+    }
     metaBox.classList.add("hidden");
     metaBox.innerHTML = "";
     if (updateBanner) {
@@ -5147,6 +5208,7 @@
     const slug = $("hubUploadSkillSelect").value;
     const title = $("hubUploadTitle").value.trim();
     const tags = $("hubUploadTags").value.split(",").map((s) => s.trim()).filter(Boolean);
+    const coAuthors = parseCoAuthorsInput($("hubUploadCoAuthors") ? $("hubUploadCoAuthors").value : "");
 
     if (!slug || !selectedUploadLocalSkill) {
       setHubUploadError("업로드할 로컬 스킬을 선택해 주세요.");
@@ -5181,17 +5243,21 @@
       }
 
       if (isUpdate) {
+        const updateBody = {
+          title,
+          description: selectedUploadLocalSkill.description || `${title} 작업 가이드`,
+          category: selectedUploadLocalSkill.category || matchedHubSkillForUpload.category || "Default",
+          tags,
+          content_md: selectedUploadLocalSkill.content_md,
+          files: filesPayload,
+        };
+        if (matchedHubSkillForUpload.can_delete) {
+          updateBody.co_authors = coAuthors;
+        }
         const res = await fetch(`/api/skills/${matchedHubSkillForUpload.id}`, {
           method: "PUT",
           headers: apiHeaders(),
-          body: JSON.stringify({
-            title,
-            description: selectedUploadLocalSkill.description || `${title} 작업 가이드`,
-            category: selectedUploadLocalSkill.category || matchedHubSkillForUpload.category || "Default",
-            tags,
-            content_md: selectedUploadLocalSkill.content_md,
-            files: filesPayload,
-          }),
+          body: JSON.stringify(updateBody),
         });
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
@@ -5218,6 +5284,7 @@
           category: selectedUploadLocalSkill.category || "Default",
           version: selectedUploadLocalSkill.version || "1.0",
           tags,
+          co_authors: coAuthors,
           content_md: selectedUploadLocalSkill.content_md,
           author: relay.userId || state.userConfig.knox_id,
           files: filesPayload,
@@ -5425,6 +5492,7 @@
     const category = $("skCategory").value.trim() || "Default";
     const version = $("skVersion").value.trim();
     const tags = $("skTags").value.split(",").map((s) => s.trim()).filter(Boolean);
+    const coAuthors = parseCoAuthorsInput($("skCoAuthors") ? $("skCoAuthors").value : "");
     const content_md = $("skContent").value.trim();
     const saveLocal = $("skSaveLocal").checked;
     const shareHub = $("skShareHub").checked;
@@ -5437,17 +5505,21 @@
     // Hub Edit Mode (PUT /api/skills/{id})
     if (state.editingHubSkillId) {
       const editId = state.editingHubSkillId;
+      const updateBody = {
+        title,
+        description,
+        category,
+        version: version || undefined,
+        tags,
+        content_md,
+      };
+      if (state.editingHubSkillCanManageCoAuthors) {
+        updateBody.co_authors = coAuthors;
+      }
       const res = await fetch(`/api/skills/${editId}`, {
         method: "PUT",
         headers: apiHeaders(),
-        body: JSON.stringify({
-          title,
-          description,
-          category,
-          version: version || undefined,
-          tags,
-          content_md,
-        }),
+        body: JSON.stringify(updateBody),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -5488,6 +5560,7 @@
           category,
           version: normalizeVersionClient(version || "1.0"),
           tags,
+          co_authors: coAuthors,
           content_md,
           author: relay.userId || state.userConfig.knox_id,
           files: filesPayload,
@@ -5643,12 +5716,14 @@
     const files = Array.isArray(sk.files) ? sk.files : [];
     const hasFiles = files.length > 0;
     const verText = `v${normalizeVersionClient(sk.version || "1.0")}`;
+    const coAuthors = Array.isArray(sk.co_authors) ? sk.co_authors.filter(Boolean) : [];
+    const coAuthorMeta = coAuthors.length ? ` · 공동저자 @${coAuthors.join(", @")}` : "";
     $("previewTitle").textContent = sk.title || sk.slug;
     $("previewMeta").textContent = sk.isDefault
       ? `서버 제공 스킬 [${sk.category || "Default"}] · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
       : sk.isLocal
         ? `로컬 스킬 [${sk.category || "Default"}] · ${verText} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
-        : `[${sk.category || "Default"}] · ${verText} · 등록자 @${sk.author} · 좋아요 ${sk.like_count} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`;
+        : `[${sk.category || "Default"}] · ${verText} · 등록자 @${sk.author}${coAuthorMeta} · 좋아요 ${sk.like_count} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`;
     $("previewContent").textContent = sk.content_md || "";
     const warnEl = $("previewSecurityWarn");
     const warns = Array.isArray(sk.security_warnings) ? sk.security_warnings : [];
@@ -5663,7 +5738,7 @@
     }
     const editBtn = $("previewEditHubBtn");
     if (editBtn) {
-      const showEdit = Boolean(!sk.isLocal && !sk.isDefault && sk.id && sk.can_delete);
+      const showEdit = Boolean(!sk.isLocal && !sk.isDefault && sk.id && (sk.can_edit || sk.can_delete));
       editBtn.classList.toggle("hidden", !showEdit);
       editBtn.onclick = showEdit ? () => openHubSkillEditor(sk) : null;
     }

@@ -1256,8 +1256,8 @@ class TestWebHarnessPlatform(unittest.TestCase):
         # 1) /api/health and /api/config expose web_ui_version and git_commit
         health = self.client.get("/api/health").json()
         cfg = self.client.get("/api/config").json()
-        self.assertEqual(health["web_ui_version"], "1.6.0")
-        self.assertEqual(cfg["web_ui_version"], "1.6.0")
+        self.assertEqual(health["web_ui_version"], "1.6.1")
+        self.assertEqual(cfg["web_ui_version"], "1.6.1")
         self.assertIn("git_commit", health)
         self.assertIn("git_commit", cfg)
 
@@ -1358,6 +1358,140 @@ class TestWebHarnessPlatform(unittest.TestCase):
         migrated = SkillDB(legacy_db_path).list_skills()
         self.assertEqual(len(migrated), 1)
         self.assertEqual(migrated[0]["version"], "1.0")
+        self.assertEqual(migrated[0]["co_authors"], [])
+
+    def test_skill_co_authors_permissions_and_updates(self):
+        # 1) Author 'alice' creates a skill with co_authors ['bob', 'alice'] (primary author auto-excluded)
+        create_res = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "alice", "X-Knox-Id": "alice.kim"},
+            json={
+                "slug": "team-skill",
+                "title": "Team Shared Skill",
+                "description": "Shared by alice & bob",
+                "category": "TECH_TEAM",
+                "tags": ["sram"],
+                "co_authors": ["bob", "@alice", "charlie"],
+                "content_md": "v1 team body",
+                "files": [{"path": "run.sh", "content_text": "echo v1\n"}],
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+        sk = create_res.json()
+        self.assertEqual(sk["co_authors"], ["bob", "charlie"])
+        self.assertTrue(sk["can_edit"])
+        self.assertTrue(sk["can_delete"])
+        self.assertIn("co_authors: [bob, charlie]", sk["content_md"])
+
+        # 2) Permission flags in list/get: bob (co-author) has can_edit=True, can_delete=False
+        bob_item = self.client.get(
+            f"/api/skills/{sk['id']}",
+            headers={"X-Agent-User": "bob", "X-Knox-Id": "bob.lee"},
+        ).json()
+        self.assertTrue(bob_item["can_edit"])
+        self.assertFalse(bob_item["can_delete"])
+
+        # Stranger 'dave' even spoofing X-Knox-Id='bob' has can_edit=False, can_delete=False
+        dave_item = self.client.get(
+            f"/api/skills/{sk['id']}",
+            headers={"X-Agent-User": "dave", "X-Knox-Id": "bob"},
+        ).json()
+        self.assertFalse(dave_item["can_edit"])
+        self.assertFalse(dave_item["can_delete"])
+
+        # 3) Co-author 'bob' (whoami) CAN update content, version, and files,
+        #    while co_authors list remains protected from co-author tampering
+        bob_upd = self.client.put(
+            f"/api/skills/{sk['id']}",
+            headers={"X-Agent-User": "bob", "X-Knox-Id": "bob.lee"},
+            json={
+                "title": "Team Shared Skill",
+                "description": "Updated by co-author bob",
+                "category": "TECH_TEAM",
+                "tags": ["sram", "updated"],
+                "co_authors": ["evil_hijacker"],
+                "content_md": "v1.1 body by bob",
+                "files": [{"path": "run.sh", "content_text": "echo v1.1-bob\n"}],
+            },
+        )
+        self.assertEqual(bob_upd.status_code, 200)
+        upd_json = bob_upd.json()
+        self.assertEqual(upd_json["version"], "1.1")
+        self.assertIn("v1.1 body by bob", upd_json["content_md"])
+        self.assertEqual(upd_json["co_authors"], ["bob", "charlie"])
+        self.assertTrue(upd_json["can_edit"])
+        self.assertFalse(upd_json["can_delete"])
+
+        f_check = self.client.get(f"/api/skills/{sk['id']}/files/run.sh").json()
+        self.assertIn("v1.1-bob", f_check["content_text"])
+
+        # 4) Co-author 'bob' CANNOT delete the skill (403)
+        self.assertEqual(
+            self.client.delete(
+                f"/api/skills/{sk['id']}",
+                headers={"X-Agent-User": "bob", "X-Knox-Id": "alice.kim"},
+            ).status_code,
+            403,
+        )
+
+        # 5) Non-co-author 'dave' (even with spoofed X-Knox-Id='bob') CANNOT edit (403)
+        self.assertEqual(
+            self.client.put(
+                f"/api/skills/{sk['id']}",
+                headers={"X-Agent-User": "dave", "X-Knox-Id": "bob"},
+                json={
+                    "title": "Team Shared Skill",
+                    "description": "Hacked",
+                    "category": "TECH_TEAM",
+                    "content_md": "hacked",
+                },
+            ).status_code,
+            403,
+        )
+
+        # 6) Primary author 'alice' CAN update co_authors list (removing bob, adding dave)
+        alice_upd = self.client.put(
+            f"/api/skills/{sk['id']}",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "title": "Team Shared Skill",
+                "description": "Owner updated co-authors",
+                "category": "TECH_TEAM",
+                "co_authors": ["dave"],
+                "content_md": "v1.2 body by alice",
+            },
+        )
+        self.assertEqual(alice_upd.status_code, 200)
+        self.assertEqual(alice_upd.json()["co_authors"], ["dave"])
+        self.assertEqual(alice_upd.json()["version"], "1.2")
+
+        # Now bob lost edit permission (403), while dave gained edit permission (200)
+        self.assertEqual(
+            self.client.put(
+                f"/api/skills/{sk['id']}",
+                headers={"X-Agent-User": "bob"},
+                json={
+                    "title": "Team Shared Skill",
+                    "description": "Should fail",
+                    "category": "TECH_TEAM",
+                    "content_md": "no longer co-author",
+                },
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.put(
+                f"/api/skills/{sk['id']}",
+                headers={"X-Agent-User": "dave"},
+                json={
+                    "title": "Team Shared Skill",
+                    "description": "Dave can now edit",
+                    "category": "TECH_TEAM",
+                    "content_md": "v1.3 body by dave",
+                },
+            ).status_code,
+            200,
+        )
 
 
 if __name__ == "__main__":

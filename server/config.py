@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-WEB_UI_VERSION = "1.6.0"
+WEB_UI_VERSION = "1.6.1"
 
 
 def _detect_git_short_sha() -> str:

@@ -1811,7 +1811,7 @@
         catBar.classList.add("hidden");
         catBar.innerHTML = "";
       }
-      container.innerHTML = `<div class="empty-hint">서버의 <code>default_skills/Default/</code> 또는 <code>default_skills/&lt;Tech명&gt;/</code> 폴더에 스킬을 추가하면 카테고리별로 활성화할 수 있습니다.</div>`;
+      container.innerHTML = `<div class="empty-hint">서버의 <code>skills/Default/</code> 또는 <code>skills/&lt;Tech명&gt;/</code> 폴더에 스킬을 추가하면 카테고리별로 활성화할 수 있습니다.</div>`;
       return;
     }
 

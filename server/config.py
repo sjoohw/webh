@@ -126,10 +126,9 @@ class Settings:
     )
     default_skills_dir: Path = field(
         default_factory=lambda: Path(
-            os.getenv(
-                "DEFAULT_SKILLS_DIR",
-                str(Path(__file__).resolve().parent.parent / "default_skills"),
-            )
+            os.getenv("SERVER_SKILLS_DIR")
+            or os.getenv("DEFAULT_SKILLS_DIR")
+            or str(Path(__file__).resolve().parent.parent / "skills")
         )
     )
     server_public_url: str = field(

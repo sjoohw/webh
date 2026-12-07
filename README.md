@@ -30,8 +30,8 @@
   - **`/btw` 샛길 질문**: 메인 대화 기록과 Skill화 대상을 오염시키지 않고 툴 없이 즉시 오버레이 답변 확인.
   - **`@파일명` 자동완성 · 표 `[엑셀 복사]` · `/rewind` / 분기**: Workspace 파일 멘션, 결과 표 TSV 원클릭 복사, 과거 질문 시점 되감기 및 새 세션 분기.
   - **`/plan` 모드 & Diff/명령 승인 게이트**: 읽기 전용 계획 모드 전환, `write_file`(Diff 미리보기)·`run_cmd`·`submit_managed_hspice_job` 실행 전 승인 확인(세션 자동 허용 토글 지원).
-- **대용량 `.lis` 스마트 읽기 (`read_file` 구간/tail + `grep_file` + 기본 스킬)**: 대용량 파일 전체 로드 시 앞/끝 일부(~32KB)만 반환해 컨텍스트 폭발을 차단하고, `grep_file` + `default_skills/large-log-triage.md` 기본 스킬로 선검색·후확대 분석 수행.
-- **카테고리별 서버 제공 스킬 (`DEFAULT_SKILLS_DIR`)**: `default_skills/Default/` 폴더의 스킬은 기본 ON, 그 외 Tech별 하위 폴더(예: `default_skills/<TECH_A>/`)는 폴더명이 곧 카테고리가 되어 기본 OFF로 노출되며, `Skill` 팝업에서 카테고리 단위·개별 단위로 즉시 ON/OFF 가능합니다(서버 재시작 불필요).
+- **대용량 `.lis` 스마트 읽기 (`read_file` 구간/tail + `grep_file` + 기본 스킬)**: 대용량 파일 전체 로드 시 앞/끝 일부(~32KB)만 반환해 컨텍스트 폭발을 차단하고, `grep_file` + `skills/Default/large-log-triage.md` 기본 스킬로 선검색·후확대 분석 수행.
+- **카테고리별 서버 제공 스킬 (`SERVER_SKILLS_DIR`)**: `skills/Default/` 폴더의 스킬은 기본 ON, 그 외 Tech별 하위 폴더(예: `skills/<TECH_A>/`)는 폴더명이 곧 카테고리가 되어 기본 OFF로 노출되며, `Skill` 팝업에서 카테고리 단위·개별 단위로 즉시 ON/OFF 가능합니다(서버 재시작 불필요).
 - **ZIP 패키지 멀티파일 스킬 & Skill Hub**:
   - 단일 `.md`뿐 아니라 예제 코드·스크립트가 포함된 **`.zip` 스킬 패키지** 업로드/다운로드/미리보기 지원 (기본 제한: ZIP 2MB, 해제 총 5MB, 단일 파일 1MB, 최대 50개).
   - 업로드/등록 시 `SKILL.md`와 모든 UTF-8 텍스트 부속 파일의 개인 경로·내부 IP·시크릿을 자동 마스킹.
@@ -68,7 +68,7 @@ cp .env.example .env
 | 변수명 | 기본값 / 형식 | 설명 |
 |---|---|---|
 | `APP_TITLE` | `SPICEmate for DVC/SRAM2` | 웹 페이지 `<title>` |
-| `DEFAULT_SKILLS_DIR` | `./default_skills` | 서버 일괄 제공 기본 스킬 폴더 (재시작 없이 반영, 기본 ON) |
+| `SERVER_SKILLS_DIR` | `./skills` | 서버 제공 스킬 루트 폴더 (`Default/` 기본 ON + Tech 폴더별 선택 활성화, `DEFAULT_SKILLS_DIR` 하위 호환) |
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 단일 모델 폴백 | `LLM_MODELS` 미설정 시 사용 |
 | `LLM_MODELS` | `'[{"id":...,"name":...,"base_url":...,"model":...}]'` | 다중 모델 레지스트리 (설정 시 웹 UI 모델 선택기 표시) |
 | `LLM_DEFAULT_MODEL` | 첫 번째 모델 `id` | 기본 선택 모델 `id` |

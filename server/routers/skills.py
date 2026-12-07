@@ -17,7 +17,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from server.config import Settings
-from server.db import SkillDB, slugify
+from server.db import SkillDB, normalize_category, slugify
 from server.default_skills import list_default_skill_catalog, read_default_skill
 from server.llm import LLMClient, LLMClientError
 
@@ -91,15 +91,18 @@ def build_skill_md(
     tags: List[str],
     author: str,
     body: str,
+    category: str = "Default",
     version: str = "1.0",
 ) -> str:
     tags_str = ", ".join(_yaml_scalar(t) for t in tags if t.strip())
+    cat_clean = normalize_category(category)
     body_clean = body.strip()
     return (
         "---\n"
         f"name: {_yaml_scalar(slug)}\n"
         f"title: {_yaml_scalar(title)}\n"
         f"description: {_yaml_scalar(description)}\n"
+        f"category: {_yaml_scalar(cat_clean)}\n"
         f"tags: [{tags_str}]\n"
         f"author: {_yaml_scalar(author)}\n"
         f"version: {_yaml_scalar(version)}\n"
@@ -173,6 +176,7 @@ class SkillCreateRequest(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     description: str = Field(..., min_length=1, max_length=1000)
     content_md: str = Field(..., min_length=1)
+    category: Optional[str] = "Default"
     tags: List[str] = Field(default_factory=list)
     author: Optional[str] = None
     files: List[SkillFileInput] = Field(default_factory=list)
@@ -305,13 +309,16 @@ def list_skills(
     request: Request,
     q: Optional[str] = Query(default=None),
     tag: Optional[str] = Query(default=None),
+    category: Optional[str] = Query(default=None),
     sort: str = Query(default="recent"),
     limit: int = Query(default=50, ge=1, le=200),
     x_agent_user: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     sort_mode = "popular" if sort == "popular" else "recent"
     db = _get_db(request)
-    items = db.list_skills(query=q, tag=tag, sort=sort_mode, limit=limit, user_id=x_agent_user)
+    items = db.list_skills(
+        query=q, tag=tag, category=category, sort=sort_mode, limit=limit, user_id=x_agent_user
+    )
     return {"items": items, "count": len(items)}
 
 
@@ -332,6 +339,15 @@ def get_popular_tags(
 ) -> Dict[str, Any]:
     db = _get_db(request)
     return {"items": db.list_popular_tags(limit=limit)}
+
+
+@router.get("/categories")
+def get_skill_categories(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=100),
+) -> Dict[str, Any]:
+    db = _get_db(request)
+    return {"items": db.list_categories(limit=limit)}
 
 
 @router.get("/defaults")
@@ -372,11 +388,13 @@ def create_skill(
     meta, body = parse_frontmatter(payload.content_md)
     slug = slugify(payload.slug or meta.get("name") or payload.title)
     tags = payload.tags or meta.get("tags") or []
+    category = normalize_category(payload.category or meta.get("category") or "Default")
     masked_body = mask_sensitive_paths(body if meta else payload.content_md)
     full_md = build_skill_md(
         slug=slug,
         title=payload.title.strip(),
         description=payload.description.strip(),
+        category=category,
         tags=tags,
         author=author,
         body=masked_body,
@@ -389,6 +407,7 @@ def create_skill(
         title=payload.title.strip(),
         description=payload.description.strip(),
         content_md=full_md,
+        category=category,
         tags=tags,
         author=author,
         files=validated_files,
@@ -532,11 +551,13 @@ async def extract_skill_from_chat(
     title = meta.get("title") or "추출된 작업 스킬"
     slug = slugify(meta.get("name") or title)
     description = meta.get("description") or "대화에서 추출된 재사용 작업 절차"
+    category = normalize_category(meta.get("category") or "Default")
     tags = meta.get("tags") or []
     full_md = build_skill_md(
         slug=slug,
         title=title,
         description=description,
+        category=category,
         tags=tags,
         author=author,
         body=body if meta else raw_md,
@@ -546,6 +567,7 @@ async def extract_skill_from_chat(
         "slug": slug,
         "title": title,
         "description": description,
+        "category": category,
         "tags": tags,
         "author": author,
         "content_md": full_md,
@@ -608,6 +630,7 @@ async def parse_uploaded_markdown(
         "slug": slug,
         "title": title,
         "description": description,
+        "category": normalize_category(meta.get("category") or "Default"),
         "tags": tags,
         "content_md": cleaned_md,
         "files": [],

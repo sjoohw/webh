@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS skills (
     title       TEXT NOT NULL,
     description TEXT NOT NULL,
     content_md  TEXT NOT NULL,
+    category    TEXT NOT NULL DEFAULT 'Default',
     tags        TEXT NOT NULL DEFAULT '[]',
     author      TEXT NOT NULL,
     like_count  INTEGER NOT NULL DEFAULT 0,
@@ -87,6 +88,14 @@ def slugify(text: str) -> str:
     return cleaned or "untitled-skill"
 
 
+def normalize_category(raw: Optional[str]) -> str:
+    cleaned = re.sub(r"[\r\n\t/\\]+", " ", str(raw or "")).strip()
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)[:64]
+    if not cleaned or cleaned.lower() == "default":
+        return "Default"
+    return cleaned
+
+
 def _escape_like(val: str) -> str:
     return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -123,6 +132,10 @@ class SkillDB:
     def _init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(CORE_SCHEMA_SQL)
+            # Auto-migrate older SQLite DBs created before category column existed
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()}
+            if "category" not in cols:
+                conn.execute("ALTER TABLE skills ADD COLUMN category TEXT NOT NULL DEFAULT 'Default'")
             try:
                 conn.executescript(FTS5_SCHEMA_SQL)
                 self._has_fts5 = True
@@ -148,12 +161,15 @@ class SkillDB:
     @classmethod
     def _row_to_dict(cls, row: sqlite3.Row, liked_ids: Optional[set] = None) -> Dict[str, Any]:
         tags = cls._parse_tags(row["tags"])
+        keys = row.keys()
+        category = normalize_category(row["category"]) if "category" in keys else "Default"
         d = {
             "id": row["id"],
             "slug": row["slug"],
             "title": row["title"],
             "description": row["description"],
             "content_md": row["content_md"],
+            "category": category,
             "tags": tags,
             "author": row["author"],
             "like_count": row["like_count"],
@@ -214,9 +230,11 @@ class SkillDB:
         content_md: str,
         tags: List[str],
         author: str,
+        category: str = "Default",
         files: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         base_slug = slugify(slug or title)
+        clean_category = normalize_category(category)
         clean_tags = []
         seen = set()
         for t in tags:
@@ -234,10 +252,18 @@ class SkillDB:
 
             cur = conn.execute(
                 """
-                INSERT INTO skills (slug, title, description, content_md, tags, author)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO skills (slug, title, description, content_md, category, tags, author)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (candidate, title.strip(), description.strip(), content_md, tags_json, author.strip()),
+                (
+                    candidate,
+                    title.strip(),
+                    description.strip(),
+                    content_md,
+                    clean_category,
+                    tags_json,
+                    author.strip(),
+                ),
             )
             skill_id = cur.lastrowid
             for f in files or []:
@@ -335,6 +361,29 @@ class SkillDB:
             ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
             return [{"tag": tag, "count": cnt} for tag, cnt in ordered]
 
+    def list_categories(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT category, COUNT(*) AS cnt
+                FROM skills
+                GROUP BY lower(category)
+                """
+            ).fetchall()
+        items = [
+            {"category": normalize_category(r["category"]), "count": int(r["cnt"])}
+            for r in rows
+        ]
+        items.sort(key=lambda x: (0 if x["category"] == "Default" else 1, -x["count"], x["category"].lower()))
+        return items[:limit]
+
+    @staticmethod
+    def _append_category_filter(sql: str, params: List[Any], clean_category: str) -> str:
+        if not clean_category:
+            return sql
+        params.append(clean_category)
+        return sql + " AND lower(s.category) = lower(?)"
+
     def _append_tag_filter(self, sql: str, params: List[Any], clean_tag: str) -> str:
         if not clean_tag:
             return sql
@@ -365,6 +414,7 @@ class SkillDB:
         *,
         query: Optional[str] = None,
         tag: Optional[str] = None,
+        category: Optional[str] = None,
         sort: str = "recent",
         limit: int = 50,
         user_id: Optional[str] = None,
@@ -375,6 +425,7 @@ class SkillDB:
             else "s.created_at DESC, s.id DESC"
         )
         clean_tag = (tag or "").strip()
+        clean_category = (category or "").strip()
         sql_limit = limit if (not clean_tag or self._has_json1) else max(limit * 3, 200)
 
         with self.connect() as conn:
@@ -394,6 +445,7 @@ class SkillDB:
                                 WHERE skills_fts MATCH ?
                             """
                             params = [fts_expr]
+                            sql = self._append_category_filter(sql, params, clean_category)
                             sql = self._append_tag_filter(sql, params, clean_tag)
                             sql += f" ORDER BY {order_clause} LIMIT ?"
                             params.append(sql_limit)
@@ -411,11 +463,13 @@ class SkillDB:
                     WHERE (
                         s.title LIKE ? ESCAPE '\\'
                         OR s.description LIKE ? ESCAPE '\\'
+                        OR s.category LIKE ? ESCAPE '\\'
                         OR s.tags LIKE ? ESCAPE '\\'
                         OR s.content_md LIKE ? ESCAPE '\\'
                     )
                 """
-                params = [like_pat, like_pat, like_pat, like_pat]
+                params = [like_pat, like_pat, like_pat, like_pat, like_pat]
+                sql = self._append_category_filter(sql, params, clean_category)
                 sql = self._append_tag_filter(sql, params, clean_tag)
                 sql += f" ORDER BY {order_clause} LIMIT ?"
                 params.append(sql_limit)
@@ -423,6 +477,7 @@ class SkillDB:
                 return self._finalize_rows(conn, rows, liked_ids, clean_tag, limit)
 
             sql = "SELECT s.* FROM skills s WHERE 1=1"
+            sql = self._append_category_filter(sql, params, clean_category)
             sql = self._append_tag_filter(sql, params, clean_tag)
             sql += f" ORDER BY {order_clause} LIMIT ?"
             params.append(sql_limit)

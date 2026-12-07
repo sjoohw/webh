@@ -45,6 +45,8 @@
     serverSkillPrefs: { enabledCategories: [], disabledCategories: [], skillOverrides: {}, collapsedCategories: [] },
     hubSkills: [],
     top5Skills: [],
+    hubCategories: [],
+    hubCategoryFilter: "",
     hubTags: [],
     hubSort: "popular",
     hubTagFilter: "",
@@ -1829,6 +1831,7 @@
         state.defaultSkillCategoryFilter = "ALL";
       }
       renderDefaultSkills();
+      refreshCategoryDatalist();
     } catch (_) {}
   }
 
@@ -2192,6 +2195,76 @@
     });
   }
 
+  async function loadHubCategories() {
+    try {
+      const res = await fetch("/api/skills/categories");
+      const data = await res.json();
+      state.hubCategories = data.items || [];
+      renderHubCategories();
+      refreshCategoryDatalist();
+    } catch (_) {}
+  }
+
+  function refreshCategoryDatalist() {
+    const dl = $("skCategoryList");
+    if (!dl) return;
+    const seen = new Set();
+    const ordered = [];
+    const pushCat = (name) => {
+      const clean = String(name || "").trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      ordered.push(clean);
+    };
+    pushCat("Default");
+    (state.defaultSkillCategories || []).forEach((c) => pushCat(c.name));
+    (state.hubCategories || []).forEach((c) => pushCat(c.category));
+    dl.innerHTML = ordered.map((c) => `<option value="${escapeHtml(c)}"></option>`).join("");
+  }
+
+  function renderHubCategories() {
+    const bar = $("hubCategoryBar");
+    if (!bar) return;
+    if (!state.hubCategories.length) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+    bar.innerHTML = "";
+
+    const label = document.createElement("span");
+    label.className = "cat-filter-label";
+    label.textContent = "카테고리";
+    bar.appendChild(label);
+
+    const allBtn = document.createElement("button");
+    allBtn.type = "button";
+    allBtn.className = `cat-pill ${state.hubCategoryFilter === "" ? "active" : ""}`;
+    allBtn.textContent = "전체";
+    allBtn.onclick = () => {
+      state.hubCategoryFilter = "";
+      renderHubCategories();
+      loadHubSkills();
+    };
+    bar.appendChild(allBtn);
+
+    state.hubCategories.forEach((item) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const active = state.hubCategoryFilter.toLowerCase() === item.category.toLowerCase();
+      btn.className = `cat-pill ${active ? "active" : ""}`;
+      btn.innerHTML = `${escapeHtml(item.category)} <span class="tag-pill-count">${item.count}</span>`;
+      btn.onclick = () => {
+        state.hubCategoryFilter = active ? "" : item.category;
+        renderHubCategories();
+        loadHubSkills();
+      };
+      bar.appendChild(btn);
+    });
+  }
+
   async function loadHubTags() {
     try {
       const res = await fetch("/api/skills/tags");
@@ -2237,6 +2310,7 @@
     const q = $("hubSearchInput").value.trim();
     const params = new URLSearchParams({ sort: state.hubSort });
     if (q) params.set("q", q);
+    if (state.hubCategoryFilter) params.set("category", state.hubCategoryFilter);
     if (state.hubTagFilter) params.set("tag", state.hubTagFilter);
     const res = await fetch(`/api/skills?${params.toString()}`, { headers: apiHeaders() });
     const data = await res.json();
@@ -2259,12 +2333,15 @@
       const tagsHtml = (sk.tags || [])
         .map((t) => `<span class="tag" data-tag="${escapeHtml(t)}">#${escapeHtml(t)}</span>`)
         .join("");
+      const catName = sk.category || "Default";
+      const catBadge = `<button type="button" class="cat-badge${catName === "Default" ? " is-default" : ""}" data-cat="${escapeHtml(catName)}" title="카테고리 필터">${escapeHtml(catName)}</button>`;
       const pkgBadge = sk.file_count > 0 ? `<span class="file-badge">ZIP · +${sk.file_count} 파일</span>` : "";
       card.innerHTML = `
         <div class="skill-card-head">
           <div class="skill-card-titles">
             <h4>${escapeHtml(sk.title)}</h4>
             <div class="skill-slug-row">
+              ${catBadge}
               <span class="skill-slug-sub">/${escapeHtml(sk.slug)}</span>
               ${pkgBadge}
             </div>
@@ -2290,6 +2367,14 @@
       card.querySelector(".like-btn").onclick = () => toggleLike(sk.id);
       card.querySelector(".preview-btn").onclick = () => openPreviewModal(sk);
       card.querySelector(".install-btn").onclick = () => installHubSkillToLocal(sk);
+      const catBtn = card.querySelector(".cat-badge");
+      if (catBtn) {
+        catBtn.onclick = () => {
+          state.hubCategoryFilter = state.hubCategoryFilter.toLowerCase() === catName.toLowerCase() ? "" : catName;
+          renderHubCategories();
+          loadHubSkills();
+        };
+      }
       card.querySelectorAll(".tag").forEach((tagEl) => {
         tagEl.onclick = () => {
           state.hubTagFilter = tagEl.dataset.tag.toLowerCase();
@@ -3739,9 +3824,11 @@
     $("skTitle").value = data.title || "";
     $("skSlug").value = data.slug || "";
     $("skDesc").value = data.description || "";
+    $("skCategory").value = data.category || state.hubCategoryFilter || "Default";
     $("skTags").value = (data.tags || []).join(", ");
     $("skContent").value = data.content_md || "";
     $("skAuthorLabel").textContent = relay.userId || state.userConfig.knox_id || "미연결";
+    refreshCategoryDatalist();
     state.editorFiles = Array.isArray(data.files)
       ? data.files.map((f) => ({
           path: f.path,
@@ -3821,6 +3908,7 @@
     const title = $("skTitle").value.trim();
     const rawSlug = $("skSlug").value.trim();
     const description = $("skDesc").value.trim();
+    const category = $("skCategory").value.trim() || "Default";
     const tags = $("skTags").value.split(",").map((s) => s.trim()).filter(Boolean);
     const content_md = $("skContent").value.trim();
     const saveLocal = $("skSaveLocal").checked;
@@ -3853,6 +3941,7 @@
           slug: safeSlug,
           title,
           description,
+          category,
           tags,
           content_md,
           author: relay.userId || state.userConfig.knox_id,
@@ -3882,7 +3971,7 @@
           showToast(`Hub 공유 완료 (로컬 저장 실패: ${e.message})`);
         }
       }
-      await Promise.all([loadHubSkills(), loadTop5(), loadHubTags()]);
+      await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
       showToast(
         filesPayload.length > 0
           ? `공용 Skill Hub에 패키지(부속 파일 ${filesPayload.length}개 포함)를 공유했습니다.`
@@ -3979,7 +4068,7 @@
       ? `서버 제공 스킬 [${sk.category || "Default"}] · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
       : sk.isLocal
         ? `로컬 스킬 · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
-        : `등록자 @${sk.author} · 좋아요 ${sk.like_count} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`;
+        : `[${sk.category || "Default"}] · 등록자 @${sk.author} · 좋아요 ${sk.like_count} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`;
     $("previewContent").textContent = sk.content_md || "";
     $("previewOpenGeditBtn").classList.add("hidden");
     $("previewInstallLocalBtn").classList.toggle("hidden", Boolean(sk.isLocal || sk.isDefault));
@@ -4070,6 +4159,7 @@
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${name}`));
     if (name === "hub") {
       loadHubSkills();
+      loadHubCategories();
       loadHubTags();
     }
   }
@@ -4571,7 +4661,7 @@
     renderWorkspaceTree();
 
     await loadConfig();
-    await Promise.all([loadDefaultSkills(), loadTop5(), loadHubSkills(), loadHubTags()]);
+    await Promise.all([loadDefaultSkills(), loadTop5(), loadHubSkills(), loadHubCategories(), loadHubTags()]);
 
     const initialWsPath = activeWs?.path || state.userConfig.default_workspace || "";
     let connected = await relay.tryReconnectStored(initialWsPath);

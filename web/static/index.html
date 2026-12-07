@@ -279,6 +279,7 @@
               <button id="newSkillBtn" class="btn btn-primary btn-sm">+ 직접 등록</button>
             </div>
 
+            <div id="hubCategoryBar" class="cat-filter-bar hidden"></div>
             <div id="hubTagBar" class="tag-filter-bar hidden"></div>
 
             <div id="dropZone" class="drop-zone">
@@ -546,10 +547,17 @@
           설명 (Description — LLM 자율 로드 판단 기준)
           <input id="skDesc" type="text" placeholder="언제 이 스킬을 적용해야 하는지 1~2문장으로 입력" />
         </label>
-        <label class="form-row">
-          태그 (쉼표로 구분)
-          <input id="skTags" type="text" placeholder="hspice, convergence, transient" />
-        </label>
+        <div class="form-grid">
+          <label>
+            카테고리 (Default 또는 Tech명)
+            <input id="skCategory" type="text" list="skCategoryList" placeholder="Default 또는 공정/Tech명" />
+            <datalist id="skCategoryList"></datalist>
+          </label>
+          <label>
+            태그 (쉼표로 구분)
+            <input id="skTags" type="text" placeholder="hspice, convergence, transient" />
+          </label>
+        </div>
         <label class="form-row">
           SKILL.md 본문
           <textarea id="skContent" rows="12" class="mono"></textarea>

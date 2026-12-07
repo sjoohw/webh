@@ -535,6 +535,7 @@ def _execute_server_tool(
                 "id": it["id"],
                 "slug": it["slug"],
                 "title": it["title"],
+                "category": it.get("category", "Default"),
                 "description": it["description"],
                 "tags": it["tags"],
                 "author": it["author"],

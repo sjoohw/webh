@@ -758,6 +758,121 @@ class TestWebHarnessPlatform(unittest.TestCase):
         ):
             self.assertIn(expected, sys_prompt)
 
+    def test_skill_hub_category_crud_filter_and_migration(self):
+        # 1) Create skills across Default, TECH_A, TECH_B
+        r1 = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "title": "공통 로그 점검",
+                "description": "공통 절차",
+                "tags": ["common"],
+                "content_md": "공통 본문",
+            },
+        )
+        self.assertEqual(r1.status_code, 201)
+        self.assertEqual(r1.json()["category"], "Default")
+
+        r2 = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "title": "TECH_A 마진 검증",
+                "description": "TECH_A 전용",
+                "category": "TECH_A",
+                "tags": ["sram", "margin"],
+                "content_md": "TECH_A 본문",
+            },
+        )
+        self.assertEqual(r2.status_code, 201)
+        self.assertEqual(r2.json()["category"], "TECH_A")
+        self.assertIn("category: TECH_A", r2.json()["content_md"])
+
+        r3 = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "bob"},
+            json={
+                "title": "TECH_B 코너 셋업",
+                "description": "TECH_B 전용",
+                "category": "TECH_B",
+                "tags": ["sram"],
+                "content_md": "TECH_B 본문",
+            },
+        )
+        self.assertEqual(r3.status_code, 201)
+        self.assertEqual(r3.json()["category"], "TECH_B")
+
+        # 2) Categories endpoint lists Default first, then Tech categories
+        cats_res = self.client.get("/api/skills/categories")
+        self.assertEqual(cats_res.status_code, 200)
+        cat_items = cats_res.json()["items"]
+        self.assertEqual(cat_items[0], {"category": "Default", "count": 1})
+        self.assertEqual({c["category"] for c in cat_items}, {"Default", "TECH_A", "TECH_B"})
+
+        # 3) Filter by category alone and combined with tag/query
+        only_a = self.client.get("/api/skills", params={"category": "TECH_A"}).json()["items"]
+        self.assertEqual([it["title"] for it in only_a], ["TECH_A 마진 검증"])
+
+        a_and_tag = self.client.get(
+            "/api/skills", params={"category": "TECH_A", "tag": "sram"}
+        ).json()["items"]
+        self.assertEqual(len(a_and_tag), 1)
+        self.assertEqual(a_and_tag[0]["category"], "TECH_A")
+
+        a_with_q = self.client.get(
+            "/api/skills", params={"category": "TECH_A", "q": "마진"}
+        ).json()["items"]
+        self.assertEqual(len(a_with_q), 1)
+
+        b_with_wrong_q = self.client.get(
+            "/api/skills", params={"category": "TECH_B", "q": "마진"}
+        ).json()["items"]
+        self.assertEqual(len(b_with_wrong_q), 0)
+
+        # 4) parse-md extracts category from frontmatter
+        parsed = self.client.post(
+            "/api/skills/parse-md",
+            json={
+                "filename": "tech_guide.md",
+                "content_md": "---\nname: tech-guide\ntitle: Guide\ndescription: Desc\ncategory: TECH_C\ntags: [hspice]\n---\nBody\n",
+            },
+        )
+        self.assertEqual(parsed.status_code, 200)
+        self.assertEqual(parsed.json()["category"], "TECH_C")
+
+        # 5) Legacy SQLite DB without category column auto-migrates cleanly
+        import sqlite3
+        from server.db import SkillDB
+
+        legacy_db_path = Path(self.tmpdir.name) / "legacy_no_cat.db"
+        conn = sqlite3.connect(str(legacy_db_path))
+        conn.executescript(
+            """
+            CREATE TABLE skills (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                content_md TEXT NOT NULL,
+                tags TEXT NOT NULL DEFAULT '[]',
+                author TEXT NOT NULL,
+                like_count INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO skills (slug, title, description, content_md, tags, author)
+            VALUES ('old-skill', 'Old Skill', 'Legacy row', 'body', '[]', 'legacy_user');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        migrated_db = SkillDB(legacy_db_path)
+        rows = migrated_db.list_skills()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["slug"], "old-skill")
+        self.assertEqual(rows[0]["category"], "Default")
+
 
 if __name__ == "__main__":
     unittest.main()

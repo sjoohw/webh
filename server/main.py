@@ -9,6 +9,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
+from server.chat_runs import ChatRunManager
 from server.config import Settings, get_settings
 from server.db import SkillDB
 from server.llm import LLMClient
@@ -28,6 +29,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.db = SkillDB(cfg.db_path)
     app.state.llm = LLMClient(cfg)
     app.state.rate_limiter = SlidingWindowLimiter()
+    app.state.chat_runs = ChatRunManager()
 
     @app.middleware("http")
     async def add_csp_headers(request: Request, call_next):

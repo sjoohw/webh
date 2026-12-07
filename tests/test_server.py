@@ -1196,6 +1196,62 @@ class TestWebHarnessPlatform(unittest.TestCase):
         plan_tools = {t["function"]["name"] for t in (self.fake_llm.calls[-1]["tools"] or [])}
         self.assertNotIn("save_local_skill", plan_tools)
 
+    def test_resumable_background_chat_runs(self):
+        self.fake_llm.scripted_responses = [
+            {"role": "assistant", "content": "새로고침해도 유지되는 백그라운드 응답입니다."}
+        ]
+        # 1) Create background run
+        create_res = self.client.post(
+            "/api/chat/runs",
+            headers={"X-Knox-Id": "alice.kim"},
+            json={
+                "messages": [{"role": "user", "content": "긴 작업 돌려줘"}],
+                "knox_id": "alice.kim",
+                "harness_connected": False,
+            },
+        )
+        self.assertEqual(create_res.status_code, 200)
+        run_id = create_res.json()["run_id"]
+        self.assertTrue(len(run_id) >= 16)
+
+        # 2) First subscription receives full SSE stream
+        ev1 = self.client.get(
+            f"/api/chat/runs/{run_id}/events",
+            headers={"X-Knox-Id": "alice.kim"},
+        )
+        self.assertEqual(ev1.status_code, 200)
+        self.assertIn("event: delta", ev1.text)
+        self.assertIn("event: done", ev1.text)
+        self.assertIn("백그라운드 응답입니다.", ev1.text)
+
+        # 3) Simulated F5 refresh: second subscription replays buffered events cleanly
+        ev2 = self.client.get(
+            f"/api/chat/runs/{run_id}/events?after=0",
+            headers={"X-Knox-Id": "alice.kim"},
+        )
+        self.assertEqual(ev2.status_code, 200)
+        self.assertIn("event: done", ev2.text)
+        self.assertIn("백그라운드 응답입니다.", ev2.text)
+
+        # 4) Different owner cannot access alice's run_id (404)
+        other = self.client.get(
+            f"/api/chat/runs/{run_id}/events",
+            headers={"X-Knox-Id": "bob.lee"},
+        )
+        self.assertEqual(other.status_code, 404)
+
+        # 5) Cancel endpoint returns clean JSON for owner and 404 for unknown run
+        c_res = self.client.post(
+            f"/api/chat/runs/{run_id}/cancel",
+            headers={"X-Knox-Id": "alice.kim"},
+        )
+        self.assertEqual(c_res.status_code, 200)
+        self.assertEqual(c_res.json()["run_id"], run_id)
+        self.assertEqual(
+            self.client.post("/api/chat/runs/nonexistent/cancel", headers={"X-Knox-Id": "alice.kim"}).status_code,
+            404,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

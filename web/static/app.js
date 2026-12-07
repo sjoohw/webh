@@ -18,6 +18,7 @@
   const STORAGE_APPROVAL_GATE = "spicemate_approval_gate_v1";
   const STORAGE_SCHEDULER_JOBS = "spicemate_scheduler_jobs_v1";
   const STORAGE_LOCAL_SKILL_CATS = "spicemate_local_skill_cats_v1";
+  const STORAGE_ACTIVE_RUN = "spicemate_active_run_v1";
   const MAX_CONTEXT_TOKENS = 256000;
   const AUTO_COMPACT_TOKENS = 200000;
   const MAX_LOCAL_TOOL_HOPS = 40;
@@ -93,6 +94,9 @@
     pendingApprovalResolve: null,
     sending: false,
     abortController: null,
+    activeRunId: null,
+    localToolRunning: false,
+    pageUnloading: false,
     slashIndex: 0,
     slashMatches: [],
     autoPollTimer: null,
@@ -3945,50 +3949,181 @@
     appendUserBubble(rawText, true, { turnIndex: userTurnIdx });
     updateContextMeterUI();
 
+    const explicitForThisTurn = state.activeExplicitSkill;
+    state.activeExplicitSkill = null;
+    $("activeSkillChip").classList.add("hidden");
+
+    await runChatTurnLoop({
+      session,
+      inputWorkspace,
+      promptText,
+      explicitForThisTurn,
+      resumeRunId: null,
+      startHop: 0,
+      initialTraces: [],
+      savedPartialText: "",
+    });
+  }
+
+  function saveActiveRunState(info) {
+    try {
+      sessionStorage.setItem(
+        STORAGE_ACTIVE_RUN,
+        JSON.stringify({ ...info, updatedAt: Date.now() })
+      );
+    } catch (_) {}
+  }
+
+  function loadActiveRunState() {
+    try {
+      const raw = sessionStorage.getItem(STORAGE_ACTIVE_RUN);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.runId) return null;
+      if (Date.now() - (parsed.updatedAt || 0) > 10 * 60 * 1000) {
+        sessionStorage.removeItem(STORAGE_ACTIVE_RUN);
+        return null;
+      }
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function clearActiveRunState() {
+    try {
+      sessionStorage.removeItem(STORAGE_ACTIVE_RUN);
+    } catch (_) {}
+  }
+
+  async function resumeActiveChatRunIfAny() {
+    const saved = loadActiveRunState();
+    if (!saved || state.sending) return;
+    const ws = state.workspaces.find((w) => w.id === saved.wsId);
+    const sess = ws?.sessions?.find((s) => s.id === saved.sessionId);
+    if (!ws || !sess) {
+      clearActiveRunState();
+      return;
+    }
+    if (state.activeWorkspaceId !== ws.id || state.activeSessionId !== sess.id) {
+      await selectSession(ws.id, sess.id, false);
+    }
+    await runChatTurnLoop({
+      session: sess,
+      inputWorkspace: ws.path || getActiveWorkspacePath(),
+      promptText: saved.promptText || "",
+      explicitForThisTurn: null,
+      resumeRunId: saved.runId,
+      startHop: Number(saved.hop || 0),
+      initialTraces: Array.isArray(saved.traces) ? saved.traces : [],
+      savedPartialText: saved.streamedText || "",
+    });
+  }
+
+  async function runChatTurnLoop({
+    session,
+    inputWorkspace = "",
+    promptText = "",
+    explicitForThisTurn = null,
+    resumeRunId = null,
+    startHop = 0,
+    initialTraces = [],
+    savedPartialText = "",
+  }) {
     state.sending = true;
+    state.localToolRunning = false;
     if ($("sendBtnLabel")) $("sendBtnLabel").textContent = "보정/예약";
     if ($("steerModeSelect")) $("steerModeSelect").classList.remove("hidden");
     $("stopBtn").classList.remove("hidden");
 
     const turnView = createAssistantTurnView();
     const collectedTraces = [];
+    for (const tr of initialTraces) {
+      collectedTraces.push(tr);
+      turnView.addToolTrace(tr.scope || "local", tr.tool, tr.arguments || {}, tr.result || "");
+    }
     let finalAssistantText = "";
     let finished = false;
     let retriedOverflowCompact = false;
+    let activeExplicit = explicitForThisTurn;
+    let pendingResumeRunId = resumeRunId;
 
     try {
-      let explicitForThisTurn = state.activeExplicitSkill;
-      state.activeExplicitSkill = null;
-      $("activeSkillChip").classList.add("hidden");
-
       const maxHops = MAX_LOCAL_TOOL_HOPS;
       let lastToolSig = "";
       let repeatToolSigCount = 0;
       let stoppedByRepeatLoop = false;
-      for (let hop = 0; hop < maxHops; hop++) {
+      let currentHop = startHop;
+      for (let hop = startHop; hop < maxHops; hop++) {
+        currentHop = hop;
         state.abortController = new AbortController();
-        const resp = await fetch("/api/chat/stream", {
-          method: "POST",
+        let currentRunId = pendingResumeRunId;
+        pendingResumeRunId = null;
+
+        if (!currentRunId) {
+          const createResp = await fetch("/api/chat/runs", {
+            method: "POST",
+            headers: apiHeaders(),
+            signal: state.abortController.signal,
+            body: JSON.stringify({
+              messages: state.messages,
+              workspace_path: relay.workspacePath || inputWorkspace,
+              user_id: relay.userId,
+              knox_id: state.userConfig.knox_id || "",
+              model: $("modelSelect") ? $("modelSelect").value : "",
+              local_skills: relay.localSkills,
+              enabled_default_skills: getEnabledDefaultSkillSlugs(),
+              mcp_tools: relay.mcpTools,
+              explicit_skill: activeExplicit,
+              harness_connected: relay.connected,
+              plan_mode: state.planMode,
+            }),
+          });
+          activeExplicit = null;
+
+          if (!createResp.ok) {
+            const err = await createResp.json().catch(() => ({}));
+            finalAssistantText = `**오류:** ${err.detail || createResp.statusText}`;
+            turnView.setFinalText(finalAssistantText);
+            finished = true;
+            break;
+          }
+          const created = await createResp.json();
+          currentRunId = created.run_id;
+        } else {
+          turnView.setStatus("새로고침 후 진행 중인 응답에 다시 연결하는 중...");
+        }
+
+        state.activeRunId = currentRunId;
+        saveActiveRunState({
+          wsId: state.activeWorkspaceId,
+          sessionId: session?.id || state.activeSessionId,
+          runId: currentRunId,
+          hop,
+          traces: collectedTraces,
+          promptText,
+          streamedText: turnView.getStreamedText ? turnView.getStreamedText() : "",
+        });
+
+        const resp = await fetch(`/api/chat/runs/${encodeURIComponent(currentRunId)}/events?after=0`, {
+          method: "GET",
           headers: apiHeaders(),
           signal: state.abortController.signal,
-          body: JSON.stringify({
-            messages: state.messages,
-            workspace_path: relay.workspacePath || inputWorkspace,
-            user_id: relay.userId,
-            knox_id: state.userConfig.knox_id || "",
-            model: $("modelSelect") ? $("modelSelect").value : "",
-            local_skills: relay.localSkills,
-            enabled_default_skills: getEnabledDefaultSkillSlugs(),
-            mcp_tools: relay.mcpTools,
-            explicit_skill: explicitForThisTurn,
-            harness_connected: relay.connected,
-            plan_mode: state.planMode,
-          }),
         });
-        explicitForThisTurn = null;
 
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}));
+          if (resp.status === 404 && resumeRunId && hop === startHop) {
+            finalAssistantText = savedPartialText
+              ? `${savedPartialText}\n\n---\n*(서버 재시작 또는 세션 만료로 이전 스트림이 종료되었습니다. 아래 버튼으로 이어서 진행할 수 있습니다.)*`
+              : "서버 재시작 또는 세션 만료로 이전 응답 스트림이 종료되었습니다. 아래 버튼으로 이어서 진행할 수 있습니다.";
+            turnView.setFinalText(finalAssistantText);
+            turnView.showContinueButton("이어서 계속 진행", () => {
+              sendChatMessage("방금 중단된 작업을 이어서 계속 진행해 주세요.");
+            });
+            finished = true;
+            break;
+          }
           finalAssistantText = `**오류:** ${err.detail || resp.statusText}`;
           turnView.setFinalText(finalAssistantText);
           finished = true;
@@ -4128,8 +4263,9 @@
           let shouldPollJobsAfterHop = false;
           const newlySubmittedJobIds = [];
           const stepLabel = hop > 0 ? ` · ${hop + 1}/${maxHops}` : "";
-
-          for (const wave of waves) {
+          state.localToolRunning = true;
+          try {
+            for (const wave of waves) {
             const uniqueNames = [...new Set(wave.items.map((it) => it.fnName))];
             if (wave.items.length > 1) {
               turnView.setStatus(`로컬 에이전트 병렬 실행 중 (${wave.items.length}개: ${uniqueNames.slice(0, 3).join(", ")}${stepLabel})...`);
@@ -4201,6 +4337,9 @@
                 }
               })
             );
+            }
+          } finally {
+            state.localToolRunning = false;
           }
 
           if (newlySubmittedJobIds.length > 0) {
@@ -4227,6 +4366,8 @@
               content: resultContent,
             });
           }
+          // Persist completed tool step immediately so a refresh never loses completed work
+          saveWorkspacesState();
 
           // Guard against genuine infinite loops calling the exact same tool+args repeatedly
           if (repeatToolSigCount === 3) {
@@ -4278,6 +4419,7 @@
         });
       }
     } catch (e) {
+      if (state.pageUnloading) return;
       const partial = (turnView.getStreamedText ? turnView.getStreamedText() : "").trim();
       if (e.name === "AbortError") {
         finalAssistantText = partial
@@ -4294,6 +4436,22 @@
         turnView.setFinalText(finalAssistantText);
       }
     } finally {
+      if (state.pageUnloading) {
+        // Page is unloading/refreshing: preserve active run in sessionStorage for seamless resume!
+        if (state.activeRunId) {
+          saveActiveRunState({
+            wsId: state.activeWorkspaceId,
+            sessionId: session?.id || state.activeSessionId,
+            runId: state.activeRunId,
+            hop: currentHop,
+            traces: collectedTraces,
+            promptText,
+            streamedText: turnView.getStreamedText ? turnView.getStreamedText() : "",
+          });
+        }
+        return;
+      }
+      clearActiveRunState();
       if (session) {
         session.uiTurns.push({ role: "assistant", text: finalAssistantText, traces: collectedTraces });
         session.updatedAt = Date.now();
@@ -4302,6 +4460,8 @@
       }
       state.sending = false;
       state.abortController = null;
+      state.activeRunId = null;
+      state.localToolRunning = false;
       if ($("sendBtnLabel")) $("sendBtnLabel").textContent = "전송";
       if ($("steerModeSelect")) $("steerModeSelect").classList.add("hidden");
       $("stopBtn").classList.add("hidden");
@@ -4317,6 +4477,8 @@
   }
 
   async function stopGeneration() {
+    const rid = state.activeRunId;
+    clearActiveRunState();
     if (state.pendingApprovalResolve) {
       const r = state.pendingApprovalResolve;
       state.pendingApprovalResolve = null;
@@ -4324,6 +4486,12 @@
     }
     if (state.abortController) {
       state.abortController.abort();
+    }
+    if (rid) {
+      fetch(`/api/chat/runs/${encodeURIComponent(rid)}/cancel`, {
+        method: "POST",
+        headers: apiHeaders(),
+      }).catch(() => {});
     }
     if (relay.connected) {
       await relay.cancelRunningTool();
@@ -5848,6 +6016,23 @@
     if (!connected && !state.bannerDismissed) {
       $("installBanner").classList.remove("hidden");
     }
+
+    // Warn before accidental refresh ONLY while a local tool (run_cmd etc.) is actively running;
+    // during LLM streaming, mark pageUnloading so F5 seamlessly reconnects after reload!
+    window.addEventListener("beforeunload", (e) => {
+      state.pageUnloading = true;
+      setTimeout(() => { state.pageUnloading = false; }, 1500);
+      if (state.sending && state.localToolRunning) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    });
+    window.addEventListener("pagehide", () => {
+      state.pageUnloading = true;
+    });
+
+    // Resume any in-flight server background chat run that survived page refresh!
+    resumeActiveChatRunIfAny();
 
     // Show First-Use Notice & Settings modal automatically if user hasn't configured KNOX ID yet
     if (!state.userConfig.onboarded || !state.userConfig.knox_id) {

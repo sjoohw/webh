@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from server.chat_runs import ChatRunManager
 from server.config import Settings
 from server.db import SkillDB
 from server.default_skills import list_default_skills, read_default_skill
@@ -1075,3 +1076,236 @@ async def chat_stream(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+_FALLBACK_CHAT_RUNS = ChatRunManager()
+
+
+def _get_chat_runs(request: Request) -> ChatRunManager:
+    return getattr(request.app.state, "chat_runs", _FALLBACK_CHAT_RUNS)
+
+
+def _resolve_run_owner(
+    knox_id: Optional[str] = None,
+    agent_user: Optional[str] = None,
+    payload_user: Optional[str] = None,
+) -> str:
+    return (knox_id or agent_user or payload_user or "").strip().lower()
+
+
+async def _execute_background_chat_hop(
+    *,
+    db: SkillDB,
+    llm: LLMClient,
+    settings: Settings,
+    payload: ChatTurnRequest,
+    knox_id: str,
+    emit: Callable[[str, Dict[str, Any]], Awaitable[None]],
+) -> None:
+    extra_headers = _user_llm_headers(llm, knox_id)
+    active_defaults = _resolve_active_default_skills(settings, payload)
+    default_slugs = {sk["slug"] for sk in active_defaults}
+
+    system_msg = {
+        "role": "system",
+        "content": _build_system_prompt(payload, knox_id, active_defaults=active_defaults),
+    }
+    working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
+    active_tools = _build_active_tools(payload, active_defaults=active_defaults)
+
+    server_tool_logs: List[Dict[str, Any]] = []
+    appended_messages: List[Dict[str, Any]] = []
+
+    for _ in range(settings.max_server_tool_hops):
+        await emit("status", {"stage": "thinking", "label": "사내 LLM 추론 중..."})
+
+        assistant_msg: Optional[Dict[str, Any]] = None
+        try:
+            if hasattr(llm, "chat_completion_stream"):
+                async for ev in llm.chat_completion_stream(
+                    messages=working_messages,
+                    tools=active_tools,
+                    extra_headers=extra_headers,
+                    model_id=payload.model,
+                ):
+                    if ev.get("type") == "delta":
+                        await emit("delta", {"content": ev.get("content", "")})
+                    elif ev.get("type") == "status":
+                        await emit("status", {"stage": "thinking", "label": ev.get("label", "사내 LLM 추론 중...")})
+                    elif ev.get("type") == "usage":
+                        await emit("usage", ev.get("usage") or {})
+                    elif ev.get("type") == "message":
+                        assistant_msg = ev.get("message") or {}
+            else:
+                assistant_msg = await llm.chat_completion(
+                    messages=working_messages,
+                    tools=active_tools,
+                    extra_headers=extra_headers,
+                    model_id=payload.model,
+                )
+                if assistant_msg.get("content"):
+                    await emit("delta", {"content": assistant_msg["content"]})
+        except LLMClientError as exc:
+            await emit("error", {"detail": str(exc)})
+            return
+
+        assistant_msg = assistant_msg or {"role": "assistant", "content": ""}
+        tool_calls = assistant_msg.get("tool_calls") or []
+        if not tool_calls:
+            await emit(
+                "done",
+                {
+                    "assistant_message": assistant_msg,
+                    "appended_messages": appended_messages + [assistant_msg],
+                    "server_tool_logs": server_tool_logs,
+                },
+            )
+            return
+
+        server_calls, local_calls, immediate_errors = _partition_tool_calls(
+            db, tool_calls, default_skill_slugs=default_slugs
+        )
+        working_messages.append(assistant_msg)
+        appended_messages.append(assistant_msg)
+
+        for tc, err_json in immediate_errors:
+            fn_name = (tc.get("function") or {}).get("name", "")
+            tool_msg = {
+                "role": "tool",
+                "tool_call_id": tc.get("id", ""),
+                "name": fn_name,
+                "content": err_json,
+            }
+            working_messages.append(tool_msg)
+            appended_messages.append(tool_msg)
+            log_entry = {"tool": fn_name, "arguments": {}, "result": err_json}
+            server_tool_logs.append(log_entry)
+            await emit("server_tool_result", log_entry)
+
+        for tc in server_calls:
+            fn = tc.get("function") or {}
+            fn_name = fn.get("name", "")
+            parsed_args = _parse_tool_args(fn.get("arguments", "{}"))
+            await emit(
+                "status",
+                {
+                    "stage": "server_tool",
+                    "tool": fn_name,
+                    "label": (
+                        f"기본 스킬 로드 중 ({parsed_args.get('slug', '')})..."
+                        if fn_name == "load_skill"
+                        else f"Skill Hub 조회 중 ({fn_name})..."
+                    ),
+                },
+            )
+            result_str = _execute_server_tool(db, settings, fn_name, parsed_args)
+            tool_msg = {
+                "role": "tool",
+                "tool_call_id": tc.get("id", ""),
+                "name": fn_name,
+                "content": result_str,
+            }
+            working_messages.append(tool_msg)
+            appended_messages.append(tool_msg)
+            log_entry = {
+                "tool": fn_name,
+                "arguments": parsed_args,
+                "result": result_str,
+            }
+            server_tool_logs.append(log_entry)
+            await emit("server_tool_result", log_entry)
+
+        if local_calls:
+            await emit(
+                "tool_calls",
+                {
+                    "assistant_message": assistant_msg,
+                    "local_tool_calls": local_calls,
+                    "appended_messages": appended_messages,
+                    "server_tool_logs": server_tool_logs,
+                },
+            )
+            return
+
+    await emit(
+        "done",
+        {
+            "assistant_message": {
+                "role": "assistant",
+                "content": "서버 툴 최대 호출 횟수에 도달했습니다. 질문을 더 구체적으로 입력해 주세요.",
+            },
+            "appended_messages": appended_messages,
+            "server_tool_logs": server_tool_logs,
+        },
+    )
+
+
+@router.post("/runs")
+async def create_chat_run(
+    request: Request,
+    payload: ChatTurnRequest,
+    x_knox_id: Optional[str] = Header(default=None),
+    x_agent_user: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Start a background LLM turn that survives browser refreshes."""
+    db: SkillDB = request.app.state.db
+    llm: LLMClient = request.app.state.llm
+    settings = request.app.state.settings
+    runs = _get_chat_runs(request)
+
+    knox_id = (payload.knox_id or x_knox_id or "").strip()
+    owner_key = _resolve_run_owner(knox_id, x_agent_user, payload.user_id)
+
+    run = runs.create_run(
+        owner_key=owner_key,
+        runner=lambda emit: _execute_background_chat_hop(
+            db=db,
+            llm=llm,
+            settings=settings,
+            payload=payload,
+            knox_id=knox_id,
+            emit=emit,
+        ),
+    )
+    return {"run_id": run.run_id}
+
+
+@router.get("/runs/{run_id}/events")
+async def stream_chat_run_events(
+    request: Request,
+    run_id: str,
+    after: int = Query(default=0, ge=0),
+    x_knox_id: Optional[str] = Header(default=None),
+    x_agent_user: Optional[str] = Header(default=None),
+) -> StreamingResponse:
+    """Subscribe/reconnect to a background chat run's SSE stream starting at event index `after`."""
+    runs = _get_chat_runs(request)
+    owner_key = _resolve_run_owner(x_knox_id, x_agent_user)
+    run = runs.get_run(run_id, owner_key=owner_key)
+    if not run:
+        raise HTTPException(status_code=404, detail="진행 중인 실행 세션을 찾을 수 없습니다 (만료되었거나 서버가 재시작됨).")
+
+    return StreamingResponse(
+        runs.stream_events(run, after=after),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/runs/{run_id}/cancel")
+async def cancel_chat_run(
+    request: Request,
+    run_id: str,
+    x_knox_id: Optional[str] = Header(default=None),
+    x_agent_user: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Cancel a background chat run."""
+    runs = _get_chat_runs(request)
+    owner_key = _resolve_run_owner(x_knox_id, x_agent_user)
+    cancelled = await runs.cancel_run(run_id, owner_key=owner_key)
+    if cancelled is None:
+        raise HTTPException(status_code=404, detail="실행 세션을 찾을 수 없습니다.")
+    return {"run_id": run_id, "cancelled": cancelled}

@@ -10,3 +10,5 @@ harness/agent-linux-amd64
 webh.zip
 .venv/
 wheelhouse/
+server.pid
+server.log

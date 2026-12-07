@@ -1,0 +1,95 @@
+#!/bin/csh -f
+# SPICEmate Central FastAPI Server Launcher for Linux csh/tcsh
+# Usage:
+#   ./run_server.csh          # foreground run
+#   ./run_server.csh bg       # background run (logs to server.log, PID in server.pid)
+#   ./run_server.csh stop     # stop background server
+# Optional override:
+#   setenv PYTHON_BIN /path/to/python3 ; ./run_server.csh
+
+set SCRIPT_DIR = `dirname "$0"`
+set ROOT_DIR = `(cd "$SCRIPT_DIR" && pwd)`
+cd "$ROOT_DIR"
+
+set MODE = "fg"
+if ( $#argv > 0 ) then
+    set MODE = "$argv[1]"
+endif
+
+if ( "$MODE" == "stop" ) then
+    if ( -f "$ROOT_DIR/server.pid" ) then
+        set PID = `cat "$ROOT_DIR/server.pid"`
+        if ( "$PID" != "" ) then
+            kill "$PID" >& /dev/null
+            if ( $status == 0 ) then
+                echo "[SPICEmate] Stopped server (PID $PID)"
+            else
+                echo "[SPICEmate] Process $PID not running (cleaning stale server.pid)"
+            endif
+        endif
+        rm -f "$ROOT_DIR/server.pid"
+    else
+        echo "[SPICEmate] server.pid not found."
+    endif
+    exit 0
+endif
+
+# Avoid csh/tcsh built-in HOST env var overriding HOST=0.0.0.0 from .env
+unsetenv HOST
+
+set PY_CMD = ""
+if ( $?PYTHON_BIN ) then
+    if ( "$PYTHON_BIN" != "" ) set PY_CMD = "$PYTHON_BIN"
+endif
+
+if ( "$PY_CMD" == "" && -x "$ROOT_DIR/.venv/bin/pypy3" ) then
+    set PY_CMD = "$ROOT_DIR/.venv/bin/pypy3"
+endif
+if ( "$PY_CMD" == "" && -x "$ROOT_DIR/.venv/bin/pypy" ) then
+    set PY_CMD = "$ROOT_DIR/.venv/bin/pypy"
+endif
+if ( "$PY_CMD" == "" && -x "$ROOT_DIR/.venv/bin/python3" ) then
+    set PY_CMD = "$ROOT_DIR/.venv/bin/python3"
+endif
+if ( "$PY_CMD" == "" && -x "$ROOT_DIR/.venv/bin/python" ) then
+    set PY_CMD = "$ROOT_DIR/.venv/bin/python"
+endif
+
+if ( "$PY_CMD" == "" ) then
+    which pypy3 >& /dev/null
+    if ( $status == 0 ) set PY_CMD = "pypy3"
+endif
+if ( "$PY_CMD" == "" ) then
+    which pypy >& /dev/null
+    if ( $status == 0 ) set PY_CMD = "pypy"
+endif
+if ( "$PY_CMD" == "" ) then
+    which python3 >& /dev/null
+    if ( $status == 0 ) set PY_CMD = "python3"
+endif
+if ( "$PY_CMD" == "" ) then
+    which python >& /dev/null
+    if ( $status == 0 ) set PY_CMD = "python"
+endif
+
+if ( "$PY_CMD" == "" ) then
+    echo "[ERROR] Python 3.9+ / PyPy3 not found. Create .venv or setenv PYTHON_BIN /path/to/python3"
+    exit 1
+endif
+
+echo "[SPICEmate] Using Python: $PY_CMD"
+
+if ( "$MODE" == "bg" ) then
+    nohup "$PY_CMD" -m server.run >& "$ROOT_DIR/server.log" &
+    set BG_PID = $!
+    echo "$BG_PID" > "$ROOT_DIR/server.pid"
+    echo "[SPICEmate] Started in background (PID $BG_PID, log: $ROOT_DIR/server.log)"
+    exit 0
+endif
+
+"$PY_CMD" -m server.run
+set RC = $status
+if ( $RC != 0 ) then
+    echo "[ERROR] Server exited with code $RC. Install deps: $PY_CMD -m pip install -r requirements.txt"
+    exit $RC
+endif

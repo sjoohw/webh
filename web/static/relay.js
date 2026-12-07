@@ -22,7 +22,7 @@ class HarnessRelay {
     this.mcpServers = [];
     this.pending = new Map();
     this.reqSeq = 1;
-    this.activeRunReqId = null;
+    this.activeRunReqIds = new Set();
     this.onStatusChange = null;
 
     this._lastPort = null;
@@ -327,7 +327,7 @@ class HarnessRelay {
           if (msg.id && this.pending.has(msg.id)) {
             const { resolve: res, reject: rej } = this.pending.get(msg.id);
             this.pending.delete(msg.id);
-            if (this.activeRunReqId === msg.id) this.activeRunReqId = null;
+            this.activeRunReqIds.delete(msg.id);
             if (msg.error) rej(new Error(msg.error));
             else res(msg.result);
           }
@@ -353,7 +353,7 @@ class HarnessRelay {
         this.ws = null;
         this.mcpTools = [];
         this.mcpServers = [];
-        this.activeRunReqId = null;
+        this.activeRunReqIds.clear();
         for (const [, p] of this.pending) p.reject(new Error("로컬 에이전트 연결이 종료되었습니다."));
         this.pending.clear();
         if (wasConnected) {
@@ -371,7 +371,7 @@ class HarnessRelay {
         return;
       }
       const id = String(this.reqSeq++);
-      if (trackAsRun) this.activeRunReqId = id;
+      if (trackAsRun) this.activeRunReqIds.add(id);
       this.pending.set(id, { resolve, reject });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
@@ -379,9 +379,10 @@ class HarnessRelay {
 
   async cancelRunningTool() {
     if (!this.connected) return { cancelled: 0 };
-    const targetId = this.activeRunReqId || "";
+    const ids = Array.from(this.activeRunReqIds);
+    const params = ids.length === 1 ? { id: ids[0] } : {};
     try {
-      return await this.call("tool.cancel", targetId ? { id: targetId } : {});
+      return await this.call("tool.cancel", params);
     } catch (_) {
       return { cancelled: 0 };
     }
@@ -600,6 +601,8 @@ class HarnessRelay {
 
   static extractSubmittedJobIds(command = "", stdout = "", stderr = "") {
     const combined = `${stdout || ""}\n${stderr || ""}`;
+    const cmdText = String(command || "");
+    const looksLikeSubmitCmd = /\b(?:bsub|jsub|qsub|sbatch|spicex|hspice)\b/i.test(cmdText);
     const found = [];
     const seen = new Set();
     const push = (id) => {
@@ -609,16 +612,28 @@ class HarnessRelay {
       found.push(clean);
     };
 
-    const patterns = [
-      /Job\s*<([0-9]{3,}(?:\[[0-9,-]+\])?)>/gi,
+    const strictPatterns = [
+      /Job\s*<([0-9]{3,}(?:\[[0-9,-]+\])?)>\s+is\s+submitted/gi,
       /Submitted\s+(?:batch\s+)?job\s+([0-9]{3,})/gi,
-      /\bjob[_ ]?id\s*[:=]\s*<?([0-9]{3,}(?:\[[0-9,-]+\])?)>?/gi,
       /\bjob\s+#?([0-9]{4,})\s+(?:is\s+)?submitted\b/gi,
     ];
-    for (const rx of patterns) {
+    for (const rx of strictPatterns) {
       let m;
       while ((m = rx.exec(combined)) !== null) {
         push(m[1]);
+      }
+    }
+
+    if (looksLikeSubmitCmd) {
+      const loosePatterns = [
+        /Job\s*<([0-9]{3,}(?:\[[0-9,-]+\])?)>/gi,
+        /\bjob[_ ]?id\s*[:=]\s*<?([0-9]{3,}(?:\[[0-9,-]+\])?)>?/gi,
+      ];
+      for (const rx of loosePatterns) {
+        let m;
+        while ((m = rx.exec(combined)) !== null) {
+          push(m[1]);
+        }
       }
     }
 
@@ -632,6 +647,30 @@ class HarnessRelay {
     } catch (_) {}
 
     return found;
+  }
+
+  static matchesJobFilter(job, filters = []) {
+    const list = Array.isArray(filters) ? filters.map((f) => String(f || "").trim()).filter(Boolean) : [];
+    if (!list.length) return true;
+    const queue = String(job?.queue || "").toLowerCase();
+    const name = String(job?.name || "").toLowerCase();
+    const cmd = String(job?.command || "").toLowerCase();
+    const rawLine = String(job?.raw_line || "").toLowerCase();
+    const hay = `${queue} ${name} ${cmd} ${rawLine}`.trim();
+    if (!hay) return false;
+
+    return list.some((pat) => {
+      const low = pat.toLowerCase();
+      if (low.includes("*")) {
+        const rxStr = low.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+        const rx = new RegExp(`(?:^|[\\s/._:-])${rxStr}(?:$|[\\s/._:-])`, "i");
+        return rx.test(queue) || rx.test(name) || rx.test(rawLine) || rx.test(cmd);
+      }
+      if (queue && queue === low) return true;
+      const escaped = low.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const tokenRe = new RegExp(`(?:^|[\\s/<(\\[,:;=])${escaped}(?:$|[\\s/>)\\],:;=._-])`, "i");
+      return tokenRe.test(hay) || name.includes(low) || queue.includes(low);
+    });
   }
 
   static parseSchedulerOutput(stdout = "") {
@@ -748,6 +787,7 @@ class HarnessRelay {
         queue: queue === "-" ? "" : queue,
         exec_host: execHost === "-" ? "" : execHost,
         name,
+        raw_line: line,
         source: "scheduler",
       });
     }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -70,6 +71,17 @@ def _parse_local_mcp_servers(raw: str) -> List[Dict[str, Any]]:
             env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
             servers.append({"name": name, "command": cmd, "args": args, "env": env})
     return servers
+
+
+def _parse_token_list(raw: str) -> List[str]:
+    out: List[str] = []
+    seen = set()
+    for part in re.split(r"[\s,]+", (raw or "").strip()):
+        s = part.strip()
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            out.append(s)
+    return out
 
 
 def _parse_csv_set(raw: str) -> List[str]:
@@ -194,6 +206,13 @@ class Settings:
     )
     skill_like_rate_limit: int = field(
         default_factory=lambda: int(os.getenv("SKILL_LIKE_RATE_LIMIT", "30"))
+    )
+
+    # Jobs panel filter (comma or space-separated queue/process names; empty = monitor all)
+    job_monitor_filters: List[str] = field(
+        default_factory=lambda: _parse_token_list(
+            os.getenv("JOB_MONITOR_FILTERS") or os.getenv("MONITORING_JOB_LIST") or ""
+        )
     )
 
     def model_endpoint(self, model_id: str = "") -> Tuple[str, str]:

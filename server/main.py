@@ -72,6 +72,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "skill_zip_max_file_bytes": cfg.skill_zip_max_file_bytes,
             "skill_zip_max_files": cfg.skill_zip_max_files,
             "local_mcp_servers": cfg.local_mcp_servers,
+            "job_monitor_filters": cfg.job_monitor_filters,
         }
 
     @app.get("/api/agent/version")

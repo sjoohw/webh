@@ -1221,6 +1221,7 @@
       run_directory: meta.run_directory || prev.run_directory || "",
       name: meta.name || prev.name || "",
       command: meta.command || prev.command || "",
+      manual: Boolean(meta.manual || prev.manual),
       added_at: prev.added_at || Date.now(),
     };
     saveTrackedSchedulerJobs();
@@ -1246,6 +1247,7 @@
       return;
     }
     const schedNames = state.hspiceSchedulers || [];
+    const filters = Array.isArray(state.config.job_monitor_filters) ? state.config.job_monitor_filters : [];
     const readySrvs = (relay.mcpServers || []).filter((s) => s.ready);
     const failedSrvs = (relay.mcpServers || []).filter((s) => !s.ready && s.error);
     const parts = [];
@@ -1255,9 +1257,12 @@
     if (readySrvs.length > 0) {
       parts.push(`MCP(${readySrvs.map((s) => `${s.name}:${s.tool_count}`).join(", ")})`);
     }
+    if (filters.length > 0) {
+      parts.push(`대상: ${filters.join(", ")}`);
+    }
     if (parts.length > 0) {
       el.classList.add("is-ready");
-      el.textContent = `연결됨 · ${parts.join(" · ")}`;
+      el.textContent = parts.join(" · ");
     } else if (failedSrvs.length > 0) {
       el.classList.add("is-error");
       el.textContent = `MCP 오류: ${failedSrvs[0].error}`;
@@ -1283,20 +1288,22 @@
     if (countEl) countEl.textContent = String(state.hspiceJobs.length);
 
     if (!relay.connected) {
-      ul.innerHTML = `<li class="empty-hint">로컬 에이전트를 연결하면 실행 중인 HSPICE Job(bjobs/jjobs/MCP)을 실시간으로 조회할 수 있습니다.</li>`;
+      ul.innerHTML = `<li class="empty-hint">로컬 에이전트를 연결하면 실행 중인 Jobs(bjobs/jjobs/MCP)를 실시간으로 조회할 수 있습니다.</li>`;
       return;
     }
     if (state.hspiceLoading && !state.hspiceJobs.length) {
-      ul.innerHTML = `<li class="empty-hint">HSPICE Job 상태를 불러오는 중...</li>`;
+      ul.innerHTML = `<li class="empty-hint">Jobs 상태를 불러오는 중...</li>`;
       return;
     }
     const hasAnyBackend = state.hspiceMcpReady || (state.hspiceSchedulers && state.hspiceSchedulers.length > 0);
     if (!hasAnyBackend && !state.hspiceJobs.length) {
-      ul.innerHTML = `<li class="empty-hint">로컬에서 <code>bjobs</code>/<code>jjobs</code> 또는 HSPICE MCP를 찾지 못했습니다. 로그인 쉘 PATH 또는 서버 <code>.env</code> 설정을 확인해 주세요.</li>`;
+      ul.innerHTML = `<li class="empty-hint">로컬에서 <code>bjobs</code>/<code>jjobs</code> 또는 MCP를 찾지 못했습니다. 로그인 쉘 PATH 또는 서버 <code>.env</code> 설정을 확인해 주세요.</li>`;
       return;
     }
     if (!state.hspiceJobs.length) {
-      ul.innerHTML = `<li class="empty-hint">추적 중인 HSPICE Job이 없습니다.<br/>채팅에서 시뮬레이션을 실행하면 자동 등록되며, 위 입력란에서 Job ID를 직접 추가할 수도 있습니다.</li>`;
+      const filters = Array.isArray(state.config.job_monitor_filters) ? state.config.job_monitor_filters : [];
+      const filterHint = filters.length ? `<br/>모니터링 대상: <code>${escapeHtml(filters.join(", "))}</code>` : "";
+      ul.innerHTML = `<li class="empty-hint">추적 중인 Job이 없습니다.<br/>채팅에서 작업을 실행하면 자동 등록되며, 위 입력란에서 Job ID를 직접 추가할 수도 있습니다.${filterHint}</li>`;
       return;
     }
 
@@ -1437,28 +1444,42 @@
       }
 
       // 2) Add scheduler jobs (auto-discovered active + tracked via bjobs/jjobs)
+      const filters = Array.isArray(state.config.job_monitor_filters) ? state.config.job_monitor_filters : [];
       const isActiveStatus = (st) => /^(RUN|PEND|RUNNING|PENDING|QUEUED|PROV|PSUSP|USUSP|SSUSP|WAIT|HOLD)$/i.test(String(st || ""));
       for (const [jid, sj] of schedById.entries()) {
         if (consumedSchedIds.has(jid)) continue;
         if (dismissedSet.has(jid) && !isActiveStatus(sj.status)) continue;
         const meta = state.trackedSchedulerJobs[jid] || {};
-        // Auto-remember active jobs so they remain visible when they finish (DONE/EXIT)
+        const candidate = {
+          ...sj,
+          name: sj.name || meta.name || "",
+          command: meta.command || "",
+          run_directory: sj.run_directory || meta.run_directory || "",
+          source: "scheduler",
+        };
+        // Enforce JOB_MONITOR_FILTERS for all auto-discovered / non-manual jobs
+        if (filters.length > 0 && !meta.manual && !window.HarnessRelay.matchesJobFilter(candidate, filters)) {
+          if (state.trackedSchedulerJobs[jid] && !meta.manual) {
+            delete state.trackedSchedulerJobs[jid];
+            saveTrackedSchedulerJobs();
+          }
+          continue;
+        }
+        // Auto-remember matching active jobs so they remain visible when they finish (DONE/EXIT)
         if (isActiveStatus(sj.status) && !state.trackedSchedulerJobs[jid]) {
           trackSchedulerJobLocal(jid, { name: sj.name || "" });
         }
-        merged.push({
-          ...sj,
-          name: sj.name || meta.name || meta.command || "",
-          run_directory: sj.run_directory || meta.run_directory || "",
-          source: "scheduler",
-        });
+        merged.push(candidate);
       }
 
-      // 3) Show tracked scheduler jobs not returned by either backend so user knows & can dismiss
+      // 3) Show manually tracked scheduler jobs not returned by either backend so user knows & can dismiss
       const presentIds = new Set(merged.map((j) => String(j.job_id)));
       for (const jid of trackedIds) {
         if (presentIds.has(jid) || dismissedSet.has(jid)) continue;
         const meta = state.trackedSchedulerJobs[jid] || {};
+        if (filters.length > 0 && !meta.manual && !window.HarnessRelay.matchesJobFilter(meta, filters)) {
+          continue;
+        }
         merged.push({
           job_id: jid,
           status: "not_found",
@@ -1484,7 +1505,7 @@
       merged.sort((a, b) => rank(a) - rank(b));
       state.hspiceJobs = merged;
     } catch (e) {
-      if (!silent) showToast(`HSPICE 상태 조회 실패: ${e.message}`);
+      if (!silent) showToast(`Jobs 상태 조회 실패: ${e.message}`);
     } finally {
       state.hspiceLoading = false;
       renderHspiceJobsList();
@@ -4032,67 +4053,151 @@
             repeatToolSigCount = 1;
           }
 
-          for (const tc of data.local_tool_calls) {
+          // Phase 1: Parse arguments and collect user approvals sequentially (1 approval card at a time)
+          const preparedCalls = [];
+          for (let idx = 0; idx < data.local_tool_calls.length; idx++) {
+            const tc = data.local_tool_calls[idx];
             const fnName = tc.function?.name;
             let fnArgs = {};
             try { fnArgs = JSON.parse(tc.function?.arguments || "{}"); } catch (_) {}
-
-            // Approval Gate & Diff Preview for write_file / run_cmd / submit_managed_hspice_job
             const approval = await requestToolApproval(turnView, fnName, fnArgs);
-            let resultContent = "";
-            if (!approval.allowed) {
-              resultContent = JSON.stringify({ error: "사용자가 해당 툴 실행을 거부했습니다." });
-            } else {
-              const stepLabel = hop > 0 ? ` · ${hop + 1}/${maxHops}` : "";
-              turnView.setStatus(`로컬 에이전트 실행 중 (${fnName}${stepLabel})...`);
-              try {
-                const localRes = await relay.executeLocalTool(fnName, fnArgs);
-                resultContent = JSON.stringify(localRes);
-                if (fnName === "install_hub_skill") {
-                  showToast(`Hub 스킬 '${fnArgs.slug}'을 로컬에 설치했습니다.`);
-                } else if (fnName === "save_local_skill") {
-                  const savedSlug = localRes?.slug || fnArgs.slug || "";
-                  const fm = parseLocalSkillFrontmatter(fnArgs.content_md || "");
-                  const savedCat = fnArgs.category || fm.category || "Default";
-                  if (savedSlug) {
-                    setLocalSkillCategory(savedSlug, savedCat);
-                    renderDefaultSkills();
-                    renderLocalSkills(relay.localSkills || []);
-                  }
-                  showToast(`내 스킬 목록에 '${fnArgs.title || savedSlug}' (/${savedSlug}) [${savedCat}] 저장 완료!`);
-                } else if (fnName === "run_cmd") {
-                  const submittedIds = window.HarnessRelay.extractSubmittedJobIds(
-                    fnArgs.command || "",
-                    localRes?.stdout || "",
-                    localRes?.stderr || ""
-                  );
-                  const cmdText = String(fnArgs.command || "").trim();
-                  const wsDir = getActiveWorkspacePath();
-                  if (submittedIds.length > 0) {
-                    submittedIds.forEach((jid) => {
-                      trackSchedulerJobLocal(jid, {
-                        run_directory: wsDir,
-                        command: cmdText.slice(0, 80),
-                      });
-                    });
-                    showToast(`HSPICE Job ${submittedIds.join(", ")} 자동 추적 등록됨`);
-                    pollHspiceJobs(true);
-                  } else if (/\b(?:bsub|jsub|qsub|sbatch|spicex|hspice)\b/i.test(cmdText)) {
-                    pollHspiceJobs(true);
-                  }
-                } else if (fnName && /hspice_job/i.test(fnName)) {
-                  const mcpIds = window.HarnessRelay.extractSubmittedJobIds(
-                    "",
-                    typeof localRes === "string" ? localRes : JSON.stringify(localRes || {}),
-                    ""
-                  );
-                  mcpIds.forEach((jid) => trackSchedulerJobLocal(jid, { run_directory: getActiveWorkspacePath() }));
-                  pollHspiceJobs(true);
-                }
-              } catch (err) {
-                resultContent = JSON.stringify({ error: err.message });
-              }
+            preparedCalls.push({ idx, tc, fnName, fnArgs, allowed: Boolean(approval.allowed) });
+          }
+
+          // Phase 2: Partition allowed calls into safe parallel execution waves
+          // - Independent reads run together; writes to distinct paths run together;
+          // - Independent run_cmd / MCP job submits run together;
+          // - Barriers prevent read/run_cmd racing with write_file or two writes to the same file.
+          const getToolWaveKind = (fnName) => {
+            if (fnName === "write_file" || fnName === "save_local_skill" || fnName === "install_hub_skill") return "write";
+            if (fnName === "run_cmd" || (fnName && /submit|monitor|cancel|delete|remove/i.test(fnName))) return "exec";
+            return "read";
+          };
+          const waves = [];
+          let currentWave = [];
+          let currentKind = null;
+          let waveWriteTargets = new Set();
+
+          for (const item of preparedCalls) {
+            if (!item.allowed) continue;
+            const kind = getToolWaveKind(item.fnName);
+            const targetKey = kind === "write" ? String(item.fnArgs?.path || item.fnArgs?.slug || "").toLowerCase() : "";
+            const conflicts =
+              (currentKind !== null && currentKind !== kind) ||
+              (kind === "write" && targetKey && waveWriteTargets.has(targetKey)) ||
+              currentWave.length >= 6;
+            if (conflicts && currentWave.length > 0) {
+              waves.push({ kind: currentKind, items: currentWave });
+              currentWave = [];
+              waveWriteTargets = new Set();
             }
+            currentKind = kind;
+            if (targetKey) waveWriteTargets.add(targetKey);
+            currentWave.push(item);
+          }
+          if (currentWave.length > 0) {
+            waves.push({ kind: currentKind, items: currentWave });
+          }
+
+          const resultsByIdx = new Array(preparedCalls.length).fill(null);
+          for (const item of preparedCalls) {
+            if (!item.allowed) {
+              resultsByIdx[item.idx] = {
+                resultContent: JSON.stringify({ error: "사용자가 해당 툴 실행을 거부했습니다." }),
+                localRes: null,
+              };
+            }
+          }
+
+          let shouldPollJobsAfterHop = false;
+          const newlySubmittedJobIds = [];
+          const stepLabel = hop > 0 ? ` · ${hop + 1}/${maxHops}` : "";
+
+          for (const wave of waves) {
+            const uniqueNames = [...new Set(wave.items.map((it) => it.fnName))];
+            if (wave.items.length > 1) {
+              turnView.setStatus(`로컬 에이전트 병렬 실행 중 (${wave.items.length}개: ${uniqueNames.slice(0, 3).join(", ")}${stepLabel})...`);
+            } else {
+              turnView.setStatus(`로컬 에이전트 실행 중 (${wave.items[0].fnName}${stepLabel})...`);
+            }
+
+            await Promise.all(
+              wave.items.map(async (item) => {
+                const { idx, fnName, fnArgs } = item;
+                try {
+                  const localRes = await relay.executeLocalTool(fnName, fnArgs);
+                  const resultContent = JSON.stringify(localRes);
+                  resultsByIdx[idx] = { resultContent, localRes };
+
+                  if (fnName === "install_hub_skill") {
+                    showToast(`Hub 스킬 '${fnArgs.slug}'을 로컬에 설치했습니다.`);
+                  } else if (fnName === "save_local_skill") {
+                    const savedSlug = localRes?.slug || fnArgs.slug || "";
+                    const fm = parseLocalSkillFrontmatter(fnArgs.content_md || "");
+                    const savedCat = fnArgs.category || fm.category || "Default";
+                    if (savedSlug) {
+                      setLocalSkillCategory(savedSlug, savedCat);
+                      renderDefaultSkills();
+                      renderLocalSkills(relay.localSkills || []);
+                    }
+                    showToast(`내 스킬 목록에 '${fnArgs.title || savedSlug}' (/${savedSlug}) [${savedCat}] 저장 완료!`);
+                  } else if (fnName === "run_cmd") {
+                    const submittedIds = window.HarnessRelay.extractSubmittedJobIds(
+                      fnArgs.command || "",
+                      localRes?.stdout || "",
+                      localRes?.stderr || ""
+                    );
+                    const cmdText = String(fnArgs.command || "").trim();
+                    const wsDir = getActiveWorkspacePath();
+                    const jobFilters = Array.isArray(state.config.job_monitor_filters) ? state.config.job_monitor_filters : [];
+                    if (submittedIds.length > 0) {
+                      const outSample = `${cmdText}\n${localRes?.stdout || ""}\n${localRes?.stderr || ""}`;
+                      const allowedByFilter =
+                        !jobFilters.length ||
+                        window.HarnessRelay.matchesJobFilter({ command: cmdText, raw_line: outSample }, jobFilters);
+                      if (allowedByFilter) {
+                        submittedIds.forEach((jid) => {
+                          trackSchedulerJobLocal(jid, {
+                            run_directory: wsDir,
+                            command: cmdText.slice(0, 80),
+                          });
+                          newlySubmittedJobIds.push(jid);
+                        });
+                      }
+                      shouldPollJobsAfterHop = true;
+                    } else if (/\b(?:bsub|jsub|qsub|sbatch|spicex|hspice)\b/i.test(cmdText)) {
+                      shouldPollJobsAfterHop = true;
+                    }
+                  } else if (fnName && /hspice_job/i.test(fnName)) {
+                    const mcpIds = window.HarnessRelay.extractSubmittedJobIds(
+                      "",
+                      typeof localRes === "string" ? localRes : JSON.stringify(localRes || {}),
+                      ""
+                    );
+                    mcpIds.forEach((jid) => trackSchedulerJobLocal(jid, { run_directory: getActiveWorkspacePath() }));
+                    shouldPollJobsAfterHop = true;
+                  }
+                } catch (err) {
+                  resultsByIdx[idx] = {
+                    resultContent: JSON.stringify({ error: err.message }),
+                    localRes: null,
+                  };
+                }
+              })
+            );
+          }
+
+          if (newlySubmittedJobIds.length > 0) {
+            showToast(`Job ${[...new Set(newlySubmittedJobIds)].join(", ")} 자동 추적 등록됨`);
+          }
+          if (shouldPollJobsAfterHop) {
+            pollHspiceJobs(true);
+          }
+
+          // Phase 3: Append tool traces & tool messages in the EXACT original tool_call order
+          for (const item of preparedCalls) {
+            const { idx, tc, fnName, fnArgs } = item;
+            const resultContent = resultsByIdx[idx]?.resultContent || JSON.stringify({ error: "툴 실행 결과를 받지 못했습니다." });
             const displayArgs = fnName === "install_hub_skill"
               ? { skill_id: fnArgs.skill_id, slug: fnArgs.slug, title: fnArgs.title }
               : fnArgs;
@@ -5242,7 +5347,7 @@
     }
     try {
       const isSchedId = /^[0-9]+(?:\[[0-9,-]+\])?$/.test(jid);
-      trackSchedulerJobLocal(jid, { run_directory: getActiveWorkspacePath() });
+      trackSchedulerJobLocal(jid, { run_directory: getActiveWorkspacePath(), manual: true });
       if (!isSchedId && state.hspiceMcpReady) {
         try { await relay.trackHspiceJob(jid, "add"); } catch (_) {}
       }

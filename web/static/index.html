@@ -155,7 +155,7 @@
           <div class="tabs-spacer"></div>
           <button type="button" id="contextMeterBtn" class="context-meter-pill" title="컨텍스트 사용량 (/context) · 200K 도달 시 자동 압축">0K / 256K</button>
           <span id="modelMetaPill" class="model-pill"></span>
-          <button id="toggleRightSidebarBtn" class="btn-icon sidebar-toggle-btn" title="파일 · HSPICE 패널 열기/숨기기" aria-label="파일 · HSPICE 패널 열기/숨기기" aria-expanded="false">
+          <button id="toggleRightSidebarBtn" class="btn-icon sidebar-toggle-btn" title="파일 · Jobs 패널 열기/숨기기" aria-label="파일 · Jobs 패널 열기/숨기기" aria-expanded="false">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
               <rect x="3" y="3" width="18" height="18" rx="2.5"/>
               <line x1="15" y1="3" x2="15" y2="21"/>
@@ -295,8 +295,8 @@
         </section>
       </main>
 
-      <!-- Right Sidebar: Workspace File Explorer & HSPICE Job State (hidden by default) -->
-      <aside id="rightSidebar" class="right-sidebar is-collapsed" aria-label="Workspace 파일 및 HSPICE 상태">
+      <!-- Right Sidebar: Workspace File Explorer & Jobs Monitor (hidden by default) -->
+      <aside id="rightSidebar" class="right-sidebar is-collapsed" aria-label="Workspace 파일 및 Jobs 상태">
         <div class="right-sidebar-header">
           <div class="right-tabs" role="tablist">
             <button type="button" class="right-tab-btn active" data-right-tab="files" role="tab" aria-selected="true">
@@ -304,7 +304,7 @@
               <span id="fileExplorerCount" class="count-pill">0</span>
             </button>
             <button type="button" class="right-tab-btn" data-right-tab="hspice" role="tab" aria-selected="false">
-              HSPICE
+              Jobs
               <span id="hspiceJobCount" class="count-pill">0</span>
             </button>
           </div>
@@ -365,7 +365,7 @@
           </div>
 
           <ul id="hspiceJobsList" class="file-explorer-list">
-            <li class="empty-hint">로컬 에이전트를 연결하면 실행 중인 HSPICE Job(bjobs/jjobs/MCP)이 자동 추적됩니다.</li>
+            <li class="empty-hint">로컬 에이전트를 연결하면 실행 중인 Jobs(bjobs/jjobs/MCP)가 자동 추적됩니다.</li>
           </ul>
         </div>
       </aside>
@@ -755,7 +755,7 @@
             <li><code>/context</code>, <code>/compact</code>, <code>/btw</code>, <code>/plan</code>, <code>/rewind</code> — 채팅창에 <code>/</code>를 입력해 주요 명령어를 바로 실행할 수 있습니다.</li>
             <li><code>@파일명</code> — 현재 Workspace의 파일을 자동완성으로 빠르게 참조할 수 있습니다.</li>
             <li><strong>Skill 메뉴</strong> — Default / Tech 카테고리별 서버 스킬을 켜거나 끄고, Skill Hub에서 공용 스킬을 받아 로컬에 설치할 수 있습니다.</li>
-            <li><strong>우측 패널</strong> — Workspace 파일 탐색(<code>gedit</code> 열기 포함)과 HSPICE Job 상태를 실시간으로 확인할 수 있습니다.</li>
+            <li><strong>우측 패널</strong> — Workspace 파일 탐색(<code>gedit</code> 열기 포함)과 Jobs 상태를 실시간으로 확인할 수 있습니다.</li>
           </ul>
         </div>
       </div>

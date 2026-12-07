@@ -57,6 +57,10 @@ class TestWebHarnessPlatform(unittest.TestCase):
         cfg = self.client.get("/api/config").json()
         self.assertEqual(cfg["agent_scheme"], "webhagent")
         self.assertEqual(cfg["server_url"], "https://webh.internal")
+        self.assertIsInstance(cfg["job_monitor_filters"], list)
+
+        from server.config import _parse_token_list
+        self.assertEqual(_parse_token_list("sim_short sim_med, sim_long"), ["sim_short", "sim_med", "sim_long"])
 
         install_sh = self.client.get("/install.sh").text
         self.assertIn("https://webh.internal", install_sh)

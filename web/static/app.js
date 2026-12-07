@@ -4315,35 +4315,102 @@
     }
   }
 
-  function detectActiveTechForExtraction() {
-    // 1) Active enabled non-Default Tech category from server skills
-    const enabledTechs = [];
-    (state.defaultSkillCategories || []).forEach((cat) => {
-      if (!cat || !cat.name || cat.name === "Default") return;
-      const catSkills = (state.defaultSkills || []).filter((s) => (s.category || "Default") === cat.name);
-      if (catSkills.some((s) => isDefaultSkillEnabled(s))) {
-        enabledTechs.push(cat.name);
-      }
-    });
-    if (enabledTechs.length > 0) return enabledTechs[0];
+  function _cleanDetectedTechToken(raw) {
+    let s = String(raw || "")
+      .replace(/[*`[\]()]/g, " ")
+      .replace(/^\s*[:\-–—|]+\s*/, "")
+      .trim();
+    if (!s) return "";
+    // Take the first meaningful token if followed by commentary (e.g. "AB08XYZ (Customer ...)")
+    const firstTok = s.split(/[\s,;/|]+/)[0].trim();
+    if (!firstTok || firstTok.length < 2 || firstTok.length > 32) return "";
+    if (/^(입력|필수|선택|미입력|미지정|미정|확인|없음|기본|구분|항목|상태|내용|설명|예시|default|none|null|n\/a|tbd|unknown|spicex|official|customer|code|version|node|tech|노드명|공정|공정명|-+)$/i.test(firstTok)) {
+      return "";
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{1,31}$/.test(firstTok)) return "";
+    return firstTok;
+  }
 
-    // 2) Match any known Tech category name appearing in current conversation or workspace path
-    const knownTechs = new Set();
-    (state.defaultSkillCategories || []).forEach((c) => {
-      if (c?.name && c.name !== "Default") knownTechs.add(c.name);
-    });
-    (state.hubCategories || []).forEach((c) => {
-      if (c?.category && c.category !== "Default") knownTechs.add(c.category);
-    });
-    if (knownTechs.size > 0) {
-      const hay = [
-        getActiveWorkspacePath(),
-        ...(state.messages || []).map((m) => (typeof m.content === "string" ? m.content : "")),
-      ].join("\n").toLowerCase();
-      for (const tech of knownTechs) {
-        if (hay.includes(tech.toLowerCase())) return tech;
+  function detectActiveTechForExtraction() {
+    const msgs = Array.isArray(state.messages) ? state.messages : [];
+    const wsPath = getActiveWorkspacePath() || "";
+    const msgTextsRev = [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const c = msgs[i]?.content;
+      if (typeof c === "string" && c.trim()) msgTextsRev.push(c);
+    }
+    const hayAll = [wsPath, ...msgTextsRev].join("\n");
+
+    // 1) Known Tech category name (from server skills/ or Skill Hub) appearing in current chat or workspace
+    const knownTechs = [];
+    const seenKnown = new Set();
+    const pushKnown = (name) => {
+      const n = String(name || "").trim();
+      if (!n || n.toLowerCase() === "default" || seenKnown.has(n.toLowerCase())) return;
+      seenKnown.add(n.toLowerCase());
+      knownTechs.push(n);
+    };
+    (state.defaultSkillCategories || []).forEach((c) => pushKnown(c?.name));
+    (state.hubCategories || []).forEach((c) => pushKnown(c?.category));
+    // Prefer longer Tech names first (e.g. AB08XYZ over AB08)
+    knownTechs.sort((a, b) => b.length - a.length);
+    const hayLower = hayAll.toLowerCase();
+    for (const tech of knownTechs) {
+      if (hayLower.includes(tech.toLowerCase())) return tech;
+    }
+
+    // 2) Explicit Tech / 노드명 in Markdown table rows or key-value lines (newest messages first)
+    const tableRowRe = /^\s*\|[^|\n]*(?:노드명|tech(?:\s*[-—]\s*노드명)?|공정명?|process(?:\s*node)?)[^|\n]*\|(.*)$/gim;
+    const kvLineRe = /(?:^|[\n,;])(?:\s*[-*•]\s*)?(?:\*\*)?(?:tech(?:\s*[-—]\s*노드명)?|노드명|공정명?|process\s*node)(?:\*\*)?\s*[:=]\s*([^\n,|;]+)/gim;
+    for (const txt of msgTextsRev) {
+      let m;
+      tableRowRe.lastIndex = 0;
+      while ((m = tableRowRe.exec(txt)) !== null) {
+        const restCells = m[1].split("|").map((c) => c.trim()).filter(Boolean);
+        for (const cell of restCells) {
+          const tok = _cleanDetectedTechToken(cell);
+          if (tok) return tok;
+        }
+      }
+      kvLineRe.lastIndex = 0;
+      while ((m = kvLineRe.exec(txt)) !== null) {
+        const tok = _cleanDetectedTechToken(m[1]);
+        if (tok) return tok;
       }
     }
+
+    // 3) Generic semiconductor process/foundry node code pattern (e.g. XX08YYY, XX14LPP, 28nm, etc.)
+    const NON_TECH_STOP = new Set([
+      "SPICE", "HSPICE", "SPICEX", "SRAM2", "BSIM4", "BSIM3", "BSIMCMG", "UTF8", "UTF16",
+      "BASE64", "SHA256", "SHA512", "MD5", "HTTP1", "HTTP2", "TLS12", "TLS13", "ES2020",
+      "SQLITE3", "PYTHON3", "LINUX64", "AMD64", "ARM64", "X86_64", "WIN32", "WIN64",
+      "KNOX", "VDD", "VSS", "VTH", "NMOS", "PMOS", "CMOS", "FINFET", "MOSFET", "GIDL",
+      "JOBID", "ERROR", "WARNING", "DEFAULT", "OFFICIAL",
+    ]);
+    const nodeCodeRe = /\b([A-Za-z]{2,4}\d{1,2}[A-Za-z]{2,6}\d?[A-Za-z]?|\d{1,2}nm[A-Za-z0-9_-]{0,12})\b/g;
+    for (const src of [...msgTextsRev, wsPath]) {
+      if (!src) continue;
+      nodeCodeRe.lastIndex = 0;
+      let m;
+      while ((m = nodeCodeRe.exec(src)) !== null) {
+        const cand = m[1];
+        if (!cand) continue;
+        const up = cand.toUpperCase();
+        if (NON_TECH_STOP.has(up)) continue;
+        if (/^(?:JOB|RUN|SIM|ERR|MSG|LOG|FIG|TAB|VER|REV|STEP|CASE|TEST|CORNER)\d+/i.test(cand)) continue;
+        return up;
+      }
+    }
+
+    // 4) Enabled non-Default Tech category from server skills
+    for (const cat of (state.defaultSkillCategories || [])) {
+      if (!cat || !cat.name || cat.name === "Default") continue;
+      const catSkills = (state.defaultSkills || []).filter((s) => (s.category || "Default") === cat.name);
+      if (catSkills.some((s) => isDefaultSkillEnabled(s))) {
+        return cat.name;
+      }
+    }
+
     return "Default";
   }
 

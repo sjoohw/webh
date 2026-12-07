@@ -763,7 +763,12 @@ async def extract_skill_from_chat(
     meta_hints: List[str] = []
     if user_title:
         meta_hints.append(f"- 지정된 Skill 제목: {user_title}")
-    meta_hints.append(f"- 대상 Tech / 카테고리: {locked_category}")
+    if locked_category != "Default":
+        meta_hints.append(f"- 대상 Tech / 카테고리: {locked_category}")
+    else:
+        meta_hints.append(
+            "- 대상 Tech / 카테고리: 대화에 특정 공정 노드/Tech명이 있으면 frontmatter의 `category:`에 그 Tech명을 정확히 기입하고, 공통 절차라면 `Default`로 기입하세요."
+        )
     if user_purpose:
         meta_hints.append(f"- Skill화 취지 및 핵심 목표: {user_purpose}")
     hint_block = "\n".join(meta_hints)
@@ -796,7 +801,7 @@ async def extract_skill_from_chat(
     title = user_title or meta.get("title") or "추출된 작업 스킬"
     slug = slugify(meta.get("name") or title)
     description = meta.get("description") or user_purpose[:160] or "대화에서 추출된 재사용 작업 절차"
-    category = locked_category
+    category = locked_category if locked_category != "Default" else normalize_category(meta.get("category") or "Default")
     tags = meta.get("tags") or []
     if category != "Default" and not any(t.lower() == category.lower() for t in tags):
         tags = [category] + list(tags)

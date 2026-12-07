@@ -517,6 +517,16 @@ html, body {
   outline: none;
 }
 .add-ws-form input:focus { border-color: var(--accent); }
+.add-ws-form input.input-error {
+  border-color: var(--signal);
+  background: var(--signal-soft);
+}
+.add-ws-error {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--signal);
+  padding: 2px 2px 0;
+}
 .add-ws-actions {
   display: flex;
   justify-content: flex-end;
@@ -1635,6 +1645,12 @@ html, body {
   font-weight: 500;
   padding: 4px 0;
 }
+.turn-continue-wrap {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .spinner {
   width: 12px;
   height: 12px;
@@ -2083,33 +2099,247 @@ html, body {
 }
 .ctx-compact-box input:focus { border-color: var(--accent); }
 
-/* Tool Trace Drawer */
+/* Help & Contact Modal */
+.help-contact-card {
+  padding: 13px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.help-contact-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.help-contact-badge {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.help-contact-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  line-height: 1.5;
+}
+.help-contact-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.help-contact-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+.help-contact-id {
+  flex: 1;
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.help-guide-section {
+  margin-top: 14px;
+}
+.help-guide-section h4 {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.help-guide-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  line-height: 1.5;
+}
+.help-guide-list code {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink);
+}
+
+/* Tool Trace Drawer (Hermes-style Compact Strip) */
 .tool-trace-wrap {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
-.tool-log {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  overflow: hidden;
-  font-size: 12px;
+.tool-trace-wrap:empty {
+  display: none;
 }
-.tool-log summary {
+.hermes-trace-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 7px 11px;
-  cursor: pointer;
+  gap: 6px;
+}
+.hermes-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
   color: var(--ink-secondary);
   font-family: var(--mono);
   font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+.hermes-pill:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--ink);
+}
+.hermes-pill.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+.hermes-pill.kind-skill {
+  border-color: rgba(37, 99, 235, 0.25);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.hermes-pill.kind-quiet {
+  background: transparent;
+  border-style: dashed;
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+.hermes-pill.kind-quiet:hover,
+.hermes-pill.kind-quiet.active {
+  border-style: solid;
+  color: var(--ink-secondary);
+  background: var(--surface-subtle);
+}
+.hermes-ico {
+  font-size: 12px;
+  line-height: 1;
+}
+.hermes-name {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.hermes-mult {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.hermes-pill.kind-skill .hermes-mult {
+  background: rgba(37, 99, 235, 0.14);
+  border-color: rgba(37, 99, 235, 0.25);
+  color: var(--accent);
+}
+.hermes-preview {
+  color: var(--ink-muted);
+  font-size: 11px;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hermes-err-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--signal-soft);
+  color: var(--signal);
+  font-size: 10px;
+  font-weight: 700;
+}
+.hermes-trace-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+.ht-item {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.ht-item summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-secondary);
   list-style: none;
   user-select: none;
 }
-.tool-log summary::-webkit-details-marker { display: none; }
-.tool-log summary:hover { background: var(--surface-subtle); }
+.ht-item summary::-webkit-details-marker { display: none; }
+.ht-item summary:hover { background: var(--surface-subtle); }
+.ht-idx {
+  color: var(--ink-muted);
+  font-weight: 600;
+}
+.ht-tool-name {
+  font-weight: 600;
+  color: var(--ink);
+}
+.ht-brief {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ht-status {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.ht-status.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.ht-status.err {
+  background: var(--signal-soft);
+  color: var(--signal);
+}
 .tool-scope-badge {
   font-size: 10px;
   font-weight: 700;

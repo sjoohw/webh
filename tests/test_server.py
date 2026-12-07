@@ -734,6 +734,30 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertIn("`TECH_A/corner-guide` [TECH_A]", sys_with_tech)
         self.assertNotIn("TECH_B/corner-guide", sys_with_tech)
 
+    def test_spice_intake_harness_in_system_prompt(self):
+        self.fake_llm.scripted_responses = [{"role": "assistant", "content": "ok"}]
+        res = self.client.post(
+            "/api/chat/turn",
+            json={"messages": [{"role": "user", "content": "Id-Vg 시뮬레이션 돌려줘"}], "harness_connected": False},
+        )
+        self.assertEqual(res.status_code, 200)
+        sys_prompt = self.fake_llm.calls[-1]["messages"][0]["content"]
+        for expected in (
+            "Reference Input",
+            ".option",
+            "노드명",
+            "Customer code",
+            "spicex",
+            "Official",
+            "소자명",
+            "Dimension",
+            "pre_layout_sw",
+            "Vdd",
+            "측정 항목",
+            "Markdown Table",
+        ):
+            self.assertIn(expected, sys_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

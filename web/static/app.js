@@ -18,6 +18,7 @@
   const STORAGE_APPROVAL_GATE = "spicemate_approval_gate_v1";
   const MAX_CONTEXT_TOKENS = 256000;
   const AUTO_COMPACT_TOKENS = 200000;
+  const MAX_LOCAL_TOOL_HOPS = 40;
   const APPROVAL_REQUIRED_TOOLS = new Set(["write_file", "run_cmd", "submit_managed_hspice_job"]);
 
   const BUILTIN_SLASH_COMMANDS = [
@@ -301,6 +302,15 @@
       showToast("KNOX ID를 입력해 주세요.");
       $("cfgKnoxId").focus();
       return;
+    }
+
+    if (defaultWs && relay.connected) {
+      const check = await verifyWorkspacePath(defaultWs, { apply: !state.sending });
+      if (!check.ok) {
+        showToast(check.message);
+        $("cfgWorkspacePath").focus();
+        return;
+      }
     }
 
     state.userConfig.knox_id = knoxId;
@@ -896,6 +906,32 @@
     }
   }
 
+  async function verifyWorkspacePath(rawPath, { apply = false } = {}) {
+    const path = String(rawPath || "").trim();
+    if (!path) {
+      return { ok: false, message: "Path를 입력해 주세요." };
+    }
+    if (!relay.connected) {
+      return { ok: false, message: "로컬 에이전트가 연결되어 있지 않아 Path를 확인할 수 없습니다." };
+    }
+    try {
+      const res = await relay.validateWorkspace(path, { apply });
+      return { ok: true, resolvedPath: res?.workspace_path || path };
+    } catch (e) {
+      const msg = String(e?.message || "");
+      if (!relay.connected || msg.includes("연결")) {
+        return { ok: false, message: "로컬 에이전트가 연결되어 있지 않아 Path를 확인할 수 없습니다." };
+      }
+      if (/not a directory/i.test(msg)) {
+        return { ok: false, message: "Path를 찾지 못했습니다. (디렉터리 경로를 입력해 주세요)" };
+      }
+      if (/permission denied|access is denied/i.test(msg)) {
+        return { ok: false, message: "Path에 접근할 수 없습니다. (권한 없음)" };
+      }
+      return { ok: false, message: "Path를 찾지 못했습니다." };
+    }
+  }
+
   function registerWorkspace(rawPath, rawName = "", activate = true) {
     const path = String(rawPath || "").trim();
     if (!path) return null;
@@ -1238,7 +1274,14 @@
       switchRightTab("files");
       return;
     }
-    // Outside current workspace: register/switch to runDir as a workspace and inspect files immediately
+    // Outside current workspace: verify before registering/switching to runDir
+    if (relay.connected) {
+      const check = await verifyWorkspacePath(cleanDir, { apply: !state.sending });
+      if (!check.ok) {
+        showToast(check.message);
+        return;
+      }
+    }
     registerWorkspace(cleanDir, basenameOfPath(cleanDir), true);
     state.fileExplorerSubPath = "";
     switchRightTab("files");
@@ -2763,6 +2806,195 @@
     const copyMsgBtn = wrap.querySelector(".copy-msg-btn");
     let streamedText = "";
 
+    // Hermes-style compact grouped tool trace state
+    const traceGroups = [];
+    const traceGroupMap = new Map();
+    let openTraceGroupKey = null;
+    let traceBarEl = null;
+    let traceDrawerEl = null;
+
+    function isQuietTraceTool(name) {
+      const n = String(name || "");
+      if (["list_dir", "read_file", "grep_file", "search_skill_hub", "get_hub_skill"].includes(n)) {
+        return true;
+      }
+      return /^(?:mcp__[^_]+__)?(?:get_|list_|search_|read_|find_|check_|inspect_|parse_|lint_|describe_|show_|stat_)/i.test(n);
+    }
+
+    function getTraceGroupSpec(toolName) {
+      const raw = String(toolName || "");
+      if (raw === "load_skill") {
+        return { key: "load_skill", icon: "📚", label: "load_skill", kind: "skill" };
+      }
+      if (raw === "run_cmd") {
+        return { key: "run_cmd", icon: "💻", label: "run_cmd", kind: "cmd" };
+      }
+      if (raw === "write_file") {
+        return { key: "write_file", icon: "✏️", label: "write_file", kind: "write" };
+      }
+      if (raw === "install_hub_skill") {
+        return { key: "install_hub_skill", icon: "🧩", label: "install_hub_skill", kind: "skill" };
+      }
+      if (isQuietTraceTool(raw)) {
+        return { key: "__quiet__", icon: "🔍", label: "탐색", kind: "quiet" };
+      }
+      const shortName = raw.replace(/^mcp__[^_]+__/, "");
+      const icon = /hspice|sim|submit|monitor|cancel|exec|run/i.test(shortName) ? "⚡" : "🔧";
+      return { key: `tool:${raw}`, icon, label: shortName, kind: "action" };
+    }
+
+    function summarizeTraceEntry(toolName, args, resultText) {
+      let hasError = false;
+      let exitCode = null;
+      let parsedRes = null;
+      try {
+        parsedRes = typeof resultText === "string" ? JSON.parse(resultText) : resultText;
+        if (parsedRes && typeof parsedRes.exit_code === "number") {
+          exitCode = parsedRes.exit_code;
+          if (exitCode !== 0 || parsedRes.cancelled || parsedRes.timed_out) hasError = true;
+        } else if (parsedRes && parsedRes.error) {
+          hasError = true;
+        }
+      } catch (_) {}
+
+      let brief = "";
+      if (toolName === "load_skill") {
+        brief = args?.slug ? (args.path ? `${args.slug}/${args.path}` : String(args.slug)) : "";
+      } else if (toolName === "run_cmd") {
+        brief = String(args?.command || "").replace(/\s+/g, " ").trim();
+      } else if (toolName === "write_file" || toolName === "read_file" || toolName === "grep_file" || toolName === "list_dir") {
+        brief = String(args?.path || ".").trim();
+      } else if (toolName === "install_hub_skill") {
+        brief = String(args?.slug || args?.title || (args?.skill_id != null ? `#${args.skill_id}` : "")).trim();
+      } else if (args && typeof args === "object") {
+        const firstVal = Object.values(args).find((v) => typeof v === "string" && v.trim());
+        if (firstVal) brief = firstVal.trim();
+      }
+      return { hasError, exitCode, parsedRes, brief };
+    }
+
+    function formatGroupPreview(group) {
+      if (group.key === "load_skill") {
+        const slugs = [...new Set(group.items.map((it) => it.brief).filter(Boolean))];
+        if (!slugs.length) return "";
+        const shown = slugs.slice(0, 2).join(", ");
+        return slugs.length > 2 ? `${shown} +${slugs.length - 2}` : shown;
+      }
+      if (group.key === "write_file") {
+        const names = [...new Set(group.items.map((it) => basenameOfPath(it.brief)).filter(Boolean))];
+        if (!names.length) return "";
+        const shown = names.slice(0, 2).join(", ");
+        return names.length > 2 ? `${shown} +${names.length - 2}` : shown;
+      }
+      if (group.key === "run_cmd") {
+        const latest = group.items[group.items.length - 1]?.brief || "";
+        if (!latest) return "";
+        const maxLen = group.items.length > 1 ? 26 : 38;
+        return latest.length > maxLen ? `${latest.slice(0, maxLen)}…` : latest;
+      }
+      if (group.key === "__quiet__") {
+        return "";
+      }
+      const latest = group.items[group.items.length - 1]?.brief || "";
+      if (!latest) return "";
+      return latest.length > 32 ? `${latest.slice(0, 32)}…` : latest;
+    }
+
+    function renderTraceDrawer() {
+      if (!traceDrawerEl) return;
+      const activeGroup = openTraceGroupKey ? traceGroupMap.get(openTraceGroupKey) : null;
+      if (!activeGroup) {
+        traceDrawerEl.classList.add("hidden");
+        traceDrawerEl.innerHTML = "";
+        return;
+      }
+      traceDrawerEl.classList.remove("hidden");
+      const rowsHtml = activeGroup.items.map((it, idx) => {
+        const num = activeGroup.items.length > 1 ? `<span class="ht-idx">#${idx + 1}</span>` : "";
+        const scopeTag = `<span class="tool-scope-badge ${it.scope}">${escapeHtml(it.scope)}</span>`;
+        const toolTag = activeGroup.key === "__quiet__"
+          ? `<span class="ht-tool-name">${escapeHtml(it.toolName)}</span>`
+          : "";
+        let statusTag = "";
+        if (it.exitCode !== null) {
+          const okCls = it.exitCode === 0 ? "ok" : "err";
+          statusTag = `<span class="ht-status ${okCls}">exit ${it.exitCode}</span>`;
+        } else if (it.hasError) {
+          statusTag = `<span class="ht-status err">error</span>`;
+        }
+        const briefText = it.toolName === "run_cmd" && it.brief ? `$ ${it.brief}` : it.brief;
+        const bodyObj = { arguments: it.args, result: it.resultText };
+        return `
+          <details class="ht-item"${activeGroup.items.length === 1 ? " open" : ""}>
+            <summary>
+              ${num}${scopeTag}${toolTag}
+              <span class="ht-brief">${escapeHtml(briefText || it.toolName)}</span>
+              ${statusTag}
+            </summary>
+            <pre class="tool-log-body">${escapeHtml(JSON.stringify(bodyObj, null, 2))}</pre>
+          </details>
+        `;
+      }).join("");
+      traceDrawerEl.innerHTML = rowsHtml;
+    }
+
+    function renderHermesTraceBar() {
+      if (!traceGroups.length) return;
+      if (!traceBarEl) {
+        traceBarEl = document.createElement("div");
+        traceBarEl.className = "hermes-trace-bar";
+        traceDrawerEl = document.createElement("div");
+        traceDrawerEl.className = "hermes-trace-drawer hidden";
+        traceWrap.appendChild(traceBarEl);
+        traceWrap.appendChild(traceDrawerEl);
+      }
+
+      // Keep quiet exploration chip unobtrusively at the right end of the strip
+      const ordered = [
+        ...traceGroups.filter((g) => g.key !== "__quiet__"),
+        ...traceGroups.filter((g) => g.key === "__quiet__"),
+      ];
+
+      traceBarEl.innerHTML = "";
+      ordered.forEach((group) => {
+        const count = group.items.length;
+        const errCount = group.items.filter((it) => it.hasError).length;
+        const preview = formatGroupPreview(group);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `hermes-pill kind-${group.kind}${openTraceGroupKey === group.key ? " active" : ""}${errCount ? " has-err" : ""}`;
+
+        let tooltip = `${group.label} (${count}회)`;
+        if (group.key === "__quiet__") {
+          const countsByName = new Map();
+          group.items.forEach((it) => countsByName.set(it.toolName, (countsByName.get(it.toolName) || 0) + 1));
+          tooltip = [...countsByName.entries()].map(([n, c]) => `${n} ×${c}`).join(", ");
+        }
+        btn.title = tooltip;
+
+        const multHtml = count > 1 ? `<span class="hermes-mult">×${count}</span>` : "";
+        const previewHtml = preview ? `<span class="hermes-preview">${escapeHtml(preview)}</span>` : "";
+        const errHtml = errCount ? `<span class="hermes-err-dot" title="오류 ${errCount}건">!</span>` : "";
+        btn.innerHTML = `
+          <span class="hermes-ico">${group.icon}</span>
+          <span class="hermes-name">${escapeHtml(group.label)}</span>
+          ${multHtml}
+          ${previewHtml}
+          ${errHtml}
+        `;
+        btn.onclick = () => {
+          openTraceGroupKey = openTraceGroupKey === group.key ? null : group.key;
+          renderHermesTraceBar();
+          renderTraceDrawer();
+        };
+        traceBarEl.appendChild(btn);
+      });
+
+      if (openTraceGroupKey) {
+        renderTraceDrawer();
+      }
+    }
+
     copyMsgBtn.onclick = async () => {
       const ok = await copyToClipboard(streamedText);
       if (ok) {
@@ -2823,33 +3055,45 @@
         scrollChatBottom();
       },
       addToolTrace(scope, toolName, args, resultText) {
-        const details = document.createElement("details");
-        details.className = "tool-log";
-        let summaryExtra = "";
-        try {
-          const parsed = typeof resultText === "string" ? JSON.parse(resultText) : resultText;
-          if (parsed && typeof parsed.exit_code === "number") {
-            summaryExtra = ` · exit ${parsed.exit_code}${parsed.cancelled ? " (중단됨)" : parsed.timed_out ? " (타임아웃)" : ""}`;
-          } else if (parsed && parsed.error) {
-            summaryExtra = ` · error`;
-          }
-        } catch (_) {}
-
-        const bodyObj = { arguments: args, result: resultText };
-        details.innerHTML = `
-          <summary>
-            ${ICONS.chevron}
-            <span class="tool-scope-badge ${scope}">${scope}</span>
-            <span>${escapeHtml(toolName)}${escapeHtml(summaryExtra)}</span>
-          </summary>
-          <pre class="tool-log-body">${escapeHtml(JSON.stringify(bodyObj, null, 2))}</pre>
-        `;
-        traceWrap.appendChild(details);
+        const spec = getTraceGroupSpec(toolName);
+        let group = traceGroupMap.get(spec.key);
+        if (!group) {
+          group = { ...spec, items: [] };
+          traceGroupMap.set(spec.key, group);
+          traceGroups.push(group);
+        }
+        const meta = summarizeTraceEntry(toolName, args, resultText);
+        group.items.push({
+          scope,
+          toolName,
+          args,
+          resultText,
+          hasError: meta.hasError,
+          exitCode: meta.exitCode,
+          brief: meta.brief,
+        });
+        renderHermesTraceBar();
         if (shouldScroll) scrollChatBottom();
       },
       resetStreamBuffer() {
         streamedText = "";
         mdBody.innerHTML = "";
+      },
+      showContinueButton(label, onContinue) {
+        const bar = document.createElement("div");
+        bar.className = "turn-continue-wrap";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-primary btn-xs";
+        btn.textContent = label || "계속 진행";
+        btn.onclick = () => {
+          if (state.sending) return;
+          bar.remove();
+          onContinue();
+        };
+        bar.appendChild(btn);
+        mdBody.appendChild(bar);
+        if (shouldScroll) scrollChatBottom();
       },
     };
   }
@@ -3034,7 +3278,10 @@
       state.activeExplicitSkill = null;
       $("activeSkillChip").classList.add("hidden");
 
-      const maxHops = 10;
+      const maxHops = MAX_LOCAL_TOOL_HOPS;
+      let lastToolSig = "";
+      let repeatToolSigCount = 0;
+      let stoppedByRepeatLoop = false;
       for (let hop = 0; hop < maxHops; hop++) {
         state.abortController = new AbortController();
         const resp = await fetch("/api/chat/stream", {
@@ -3128,6 +3375,17 @@
         if (data.appended_messages) state.messages.push(...data.appended_messages);
 
         if (turnResult.kind === "tool_calls" && data.local_tool_calls && data.local_tool_calls.length) {
+          const hopSig = data.local_tool_calls
+            .map((tc) => `${tc.function?.name || ""}:${tc.function?.arguments || "{}"}`)
+            .sort()
+            .join("||");
+          if (hopSig && hopSig === lastToolSig) {
+            repeatToolSigCount += 1;
+          } else {
+            lastToolSig = hopSig;
+            repeatToolSigCount = 1;
+          }
+
           for (const tc of data.local_tool_calls) {
             const fnName = tc.function?.name;
             let fnArgs = {};
@@ -3139,7 +3397,8 @@
             if (!approval.allowed) {
               resultContent = JSON.stringify({ error: "사용자가 해당 툴 실행을 거부했습니다." });
             } else {
-              turnView.setStatus(`로컬 에이전트 실행 중 (${fnName})...`);
+              const stepLabel = hop > 0 ? ` · ${hop + 1}/${maxHops}` : "";
+              turnView.setStatus(`로컬 에이전트 실행 중 (${fnName}${stepLabel})...`);
               try {
                 const localRes = await relay.executeLocalTool(fnName, fnArgs);
                 resultContent = JSON.stringify(localRes);
@@ -3166,6 +3425,17 @@
             });
           }
 
+          // Guard against genuine infinite loops calling the exact same tool+args repeatedly
+          if (repeatToolSigCount === 3) {
+            state.messages.push({
+              role: "user",
+              content: "[시스템 안내] 동일한 로컬 툴을 같은 인자로 3회 연속 호출했습니다. 같은 호출을 반복하지 말고, 다른 방법을 시도하거나 현재까지 확인된 결과를 사용자에게 정리해 답변해 주세요.",
+            });
+          } else if (repeatToolSigCount >= 4) {
+            stoppedByRepeatLoop = true;
+            break;
+          }
+
           // Inject any mid-flight Steer instructions immediately before the next hop!
           if (state.steerQueue.length > 0) {
             const steers = state.steerQueue.splice(0, state.steerQueue.length);
@@ -3181,6 +3451,8 @@
               session.uiTurns.push({ role: "user", text: combinedSteer, msgIndex: steerMsgIdx, isSteer: true });
               appendUserBubble(combinedSteer, true, { turnIndex: idx, isSteer: true });
             }
+            lastToolSig = "";
+            repeatToolSigCount = 0;
           }
           updateContextMeterUI();
           continue;
@@ -3193,9 +3465,14 @@
       }
 
       if (!finished) {
-        finalAssistantText = "연속 로컬 툴 호출 한도(10회)에 도달했습니다. 요청을 나누어 다시 시도해 주세요.";
+        finalAssistantText = stoppedByRepeatLoop
+          ? "동일한 로컬 툴 호출이 연속 반복되어 자동 중단했습니다. 추가 지시사항을 입력하거나 아래 **계속 진행** 버튼으로 이어서 진행할 수 있습니다."
+          : `연속 로컬 툴 호출 한도(${maxHops}회)에 도달해 잠시 멈췄습니다. 지금까지의 작업 맥락은 유지되어 있으며, 아래 **계속 진행** 버튼이나 채팅 입력으로 이어서 진행할 수 있습니다.`;
         state.messages.push({ role: "assistant", content: finalAssistantText });
         turnView.setFinalText(finalAssistantText);
+        turnView.showContinueButton("계속 진행", () => {
+          sendChat("방금 멈춘 지점부터 작업을 이어서 계속 진행해 주세요.");
+        });
       }
     } catch (e) {
       if (e.name === "AbortError") {
@@ -3890,6 +4167,12 @@
 
   // Settings / First-Use Notice Modal
   $("openSettingsBtn").onclick = () => openSettingsModal(!state.userConfig.knox_id);
+  $("openHelpBtn").onclick = () => openModal("helpModal");
+  $("copyContactKnoxBtn").onclick = async () => {
+    const knoxId = ($("contactKnoxId")?.textContent || "sjoo.hwang").trim();
+    const ok = await copyToClipboard(knoxId);
+    if (ok) showToast(`KnoxID (${knoxId}) 복사됨`);
+  };
   $("saveSettingsBtn").onclick = saveSettingsFromModal;
   $("settingsLaterBtn").onclick = () => {
     state.userConfig.onboarded = true;
@@ -3923,10 +4206,25 @@
   };
 
   // Add Workspace Form (Left Sidebar)
+  function setAddWsError(msg = "") {
+    const errEl = $("addWsError");
+    const pathEl = $("newWsPathInput");
+    if (msg) {
+      errEl.textContent = msg;
+      errEl.classList.remove("hidden");
+      pathEl.classList.add("input-error");
+    } else {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+      pathEl.classList.remove("input-error");
+    }
+  }
+
   $("toggleAddWsBtn").onclick = () => {
     const form = $("addWorkspaceForm");
     const willShow = form.classList.contains("hidden");
     form.classList.toggle("hidden", !willShow);
+    setAddWsError("");
     if (willShow) {
       if (!$("newWsPathInput").value.trim() && getActiveWorkspacePath()) {
         $("newWsPathInput").value = getActiveWorkspacePath();
@@ -3934,21 +4232,53 @@
       $("newWsPathInput").focus();
     }
   };
+  $("newWsPathInput").addEventListener("input", () => setAddWsError(""));
   $("cancelAddWsBtn").onclick = () => {
     $("addWorkspaceForm").classList.add("hidden");
     $("newWsPathInput").value = "";
     $("newWsNameInput").value = "";
+    setAddWsError("");
   };
-  $("addWorkspaceForm").addEventListener("submit", (e) => {
+  let addingWorkspace = false;
+  $("addWorkspaceForm").addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (addingWorkspace) return;
     const path = $("newWsPathInput").value.trim();
     const name = $("newWsNameInput").value.trim();
     if (!path) return;
-    registerWorkspace(path, name, true);
-    $("addWorkspaceForm").classList.add("hidden");
-    $("newWsPathInput").value = "";
-    $("newWsNameInput").value = "";
-    showToast(`Workspace '${name || basenameOfPath(path)}' 등록됨`);
+    setAddWsError("");
+
+    if (state.sending) {
+      const msg = "응답 생성 중에는 Workspace를 등록할 수 없습니다.";
+      setAddWsError(msg);
+      showToast(msg);
+      return;
+    }
+
+    const submitBtn = $("submitAddWsBtn");
+    const prevBtnText = submitBtn.textContent;
+    addingWorkspace = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = "확인 중...";
+    try {
+      const check = await verifyWorkspacePath(path, { apply: true });
+      if (!check.ok) {
+        setAddWsError(check.message);
+        showToast(check.message);
+        $("newWsPathInput").focus();
+        return;
+      }
+      registerWorkspace(path, name, true);
+      $("addWorkspaceForm").classList.add("hidden");
+      $("newWsPathInput").value = "";
+      $("newWsNameInput").value = "";
+      setAddWsError("");
+      showToast(`Workspace '${name || basenameOfPath(path)}' 등록됨`);
+    } finally {
+      addingWorkspace = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = prevBtnText;
+    }
   });
 
   $("harnessBadge").onclick = () => openModal("installModal");

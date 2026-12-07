@@ -135,7 +135,7 @@ class Settings:
         default_factory=lambda: os.getenv("SERVER_PUBLIC_URL", "").rstrip("/")
     )
     max_server_tool_hops: int = field(
-        default_factory=lambda: int(os.getenv("MAX_SERVER_TOOL_HOPS", "5"))
+        default_factory=lambda: int(os.getenv("MAX_SERVER_TOOL_HOPS", "10"))
     )
 
     # Skill ZIP package upload limits (safe defaults for ~100 users / ~10 concurrent)

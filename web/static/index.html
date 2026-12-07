@@ -60,6 +60,15 @@
           <span id="harnessStatusText">로컬 에이전트 미연결</span>
         </button>
 
+        <button id="openHelpBtn" class="btn btn-sm" title="도움말 및 담당자 문의 (Contact)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"/>
+            <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/>
+            <line x1="12" y1="17" x2="12.01" y2="17"/>
+          </svg>
+          <span>Help</span>
+        </button>
+
         <button id="themeToggleBtn" class="btn-icon" title="라이트/다크 테마 전환" aria-label="테마 전환">
           <svg id="themeIconSun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="hidden">
             <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
@@ -109,9 +118,10 @@
           <form id="addWorkspaceForm" class="add-ws-form hidden">
             <input id="newWsPathInput" type="text" class="mono-input" placeholder="/user/<계정>/project" spellcheck="false" required />
             <input id="newWsNameInput" type="text" placeholder="별칭 (선택, 비우면 폴더명)" />
+            <div id="addWsError" class="add-ws-error hidden" role="alert"></div>
             <div class="add-ws-actions">
               <button type="button" id="cancelAddWsBtn" class="btn btn-xs btn-ghost">취소</button>
-              <button type="submit" class="btn btn-xs btn-primary">등록</button>
+              <button type="submit" id="submitAddWsBtn" class="btn btn-xs btn-primary">등록</button>
             </div>
           </form>
         </div>
@@ -698,6 +708,48 @@
       </div>
       <div class="modal-footer">
         <button class="btn btn-ghost" data-close="contextModal">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Help & Contact -->
+  <div id="helpModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="helpModalTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <h2 id="helpModalTitle">Help &amp; Contact</h2>
+          <p class="modal-sub">SPICEmate 사용 안내 및 담당자 문의</p>
+        </div>
+        <button class="btn-icon modal-close" data-close="helpModal" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="help-contact-card">
+          <div class="help-contact-head">
+            <span class="help-contact-badge">CONTACT</span>
+            <strong>문의 / 기능 요청 / 버그 제보</strong>
+          </div>
+          <p class="help-contact-desc">사용 중 오류, 개선 요청, Tech별 스킬 추가 문의는 아래 Knox ID로 연락해 주세요.</p>
+          <div class="help-contact-row">
+            <span class="help-contact-label">KnoxID</span>
+            <code id="contactKnoxId" class="help-contact-id">sjoo.hwang</code>
+            <button type="button" id="copyContactKnoxBtn" class="btn btn-xs">복사</button>
+          </div>
+        </div>
+
+        <div class="help-guide-section">
+          <h4>빠른 사용 팁</h4>
+          <ul class="help-guide-list">
+            <li><code>/context</code>, <code>/compact</code>, <code>/btw</code>, <code>/plan</code>, <code>/rewind</code> — 채팅창에 <code>/</code>를 입력해 주요 명령어를 바로 실행할 수 있습니다.</li>
+            <li><code>@파일명</code> — 현재 Workspace의 파일을 자동완성으로 빠르게 참조할 수 있습니다.</li>
+            <li><strong>Skill 메뉴</strong> — Default / Tech 카테고리별 서버 스킬을 켜거나 끄고, Skill Hub에서 공용 스킬을 받아 로컬에 설치할 수 있습니다.</li>
+            <li><strong>우측 패널</strong> — Workspace 파일 탐색(<code>gedit</code> 열기 포함)과 HSPICE Job 상태를 실시간으로 확인할 수 있습니다.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="helpModal">닫기</button>
       </div>
     </div>
   </div>

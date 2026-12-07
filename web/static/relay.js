@@ -396,6 +396,35 @@ class HarnessRelay {
     return res;
   }
 
+  async validateWorkspace(path, { apply = false } = {}) {
+    const target = String(path || "").trim();
+    if (!target) {
+      throw new Error("Path를 입력해 주세요.");
+    }
+    const prevRequested = this.requestedWorkspacePath || this.workspacePath || "";
+    const res = await this.call("session.set_workspace", { workspace_path: target });
+    try {
+      await this.call("tool.list_dir", { path: "" });
+    } catch (dirErr) {
+      if (prevRequested) {
+        try {
+          await this.call("session.set_workspace", { workspace_path: prevRequested });
+        } catch (_) {}
+      }
+      throw dirErr;
+    }
+    if (apply) {
+      this.requestedWorkspacePath = target;
+      this.workspacePath = res.workspace_path || target;
+      this.workspaceWarning = "";
+    } else if (prevRequested && prevRequested !== target) {
+      try {
+        await this.call("session.set_workspace", { workspace_path: prevRequested });
+      } catch (_) {}
+    }
+    return res;
+  }
+
   async listDir(path = "") {
     return this.call("tool.list_dir", { path });
   }

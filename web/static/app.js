@@ -1556,6 +1556,34 @@
     return true;
   }
 
+  function formatMiddleEllipsisName(name, isDir = false) {
+    const raw = String(name || "");
+    const suffix = isDir ? "/" : "";
+    if (isDir) {
+      if (raw.length <= 14) {
+        return `<span class="file-name-head">${escapeHtml(raw)}/</span>`;
+      }
+      const head = raw.slice(0, -4);
+      const tail = raw.slice(-4) + suffix;
+      return `<span class="file-name-head">${escapeHtml(head)}</span><span class="file-name-tail">${escapeHtml(tail)}</span>`;
+    }
+    const dotIdx = raw.lastIndexOf(".");
+    if (dotIdx > 0 && raw.length - dotIdx <= 10) {
+      const stem = raw.slice(0, dotIdx);
+      const ext = raw.slice(dotIdx);
+      const keepEnd = stem.length > 8 ? 3 : 0;
+      const head = keepEnd ? stem.slice(0, -keepEnd) : stem;
+      const tail = keepEnd ? stem.slice(-keepEnd) + ext : ext;
+      return `<span class="file-name-head">${escapeHtml(head)}</span><span class="file-name-tail">${escapeHtml(tail)}</span>`;
+    }
+    if (raw.length > 14) {
+      const head = raw.slice(0, -4);
+      const tail = raw.slice(-4);
+      return `<span class="file-name-head">${escapeHtml(head)}</span><span class="file-name-tail">${escapeHtml(tail)}</span>`;
+    }
+    return `<span class="file-name-head">${escapeHtml(raw)}</span>`;
+  }
+
   function renderWorkspaceFileList() {
     const ul = $("workspaceFileList");
     const countEl = $("fileExplorerCount");
@@ -1618,7 +1646,7 @@
       li.className = "file-row file-row-dir";
       li.innerHTML = `
         <span class="file-row-icon">${ICONS.folder}</span>
-        <span class="file-row-name" title="${escapeHtml(d.name)}">${escapeHtml(d.name)}/</span>
+        <span class="file-row-name" title="${escapeHtml(d.name)}">${formatMiddleEllipsisName(d.name, true)}</span>
       `;
       li.onclick = () => {
         const nextSub = sub ? `${sub}/${d.name}` : d.name;
@@ -1636,7 +1664,7 @@
       li.className = "file-row";
       li.innerHTML = `
         <span class="file-row-icon">${ICONS.file}</span>
-        <span class="file-row-name" title="${escapeHtml(relPath)}">${escapeHtml(f.name)}</span>
+        <span class="file-row-name" title="${escapeHtml(relPath)}">${formatMiddleEllipsisName(f.name, false)}</span>
         <span class="file-row-size">${escapeHtml(formatBytes(f.size))}</span>
         <div class="file-row-actions">
           <button type="button" class="btn-gedit file-gedit-btn" title="gedit으로 열기">gedit</button>
@@ -3304,9 +3332,15 @@
     if (w) w.classList.add("hidden");
   }
 
+  function isChatNearBottom() {
+    const el = $("chatMessages");
+    if (!el) return true;
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+  }
+
   function scrollChatBottom() {
     const el = $("chatMessages");
-    el.scrollTop = el.scrollHeight;
+    if (el) el.scrollTop = el.scrollHeight;
   }
 
   function appendUserBubble(text, shouldScroll = true, opts = {}) {
@@ -3356,6 +3390,46 @@
     const approvalSlot = wrap.querySelector(".approval-slot");
     const copyMsgBtn = wrap.querySelector(".copy-msg-btn");
     let streamedText = "";
+    let streamRenderTimer = null;
+    let streamRenderRaf = null;
+    let plainStreamNode = null;
+    let plainAppendedLen = 0;
+
+    function cancelStreamRender() {
+      if (streamRenderTimer) {
+        clearTimeout(streamRenderTimer);
+        streamRenderTimer = null;
+      }
+      if (streamRenderRaf) {
+        cancelAnimationFrame(streamRenderRaf);
+        streamRenderRaf = null;
+      }
+    }
+
+    function flushStreamRender() {
+      streamRenderTimer = null;
+      streamRenderRaf = null;
+      const stick = isChatNearBottom();
+      // For long streaming outputs (>8KB), switch to O(1) incremental text-node appends
+      // to avoid O(N^2) Markdown re-parsing & full DOM rebuilds on low-spec/VDI browsers.
+      if (streamedText.length > 8000) {
+        if (!plainStreamNode) {
+          const pre = document.createElement("div");
+          pre.className = "streaming-plain";
+          plainStreamNode = document.createTextNode(streamedText);
+          pre.appendChild(plainStreamNode);
+          mdBody.innerHTML = "";
+          mdBody.appendChild(pre);
+          plainAppendedLen = streamedText.length;
+        } else if (streamedText.length > plainAppendedLen) {
+          plainStreamNode.appendData(streamedText.slice(plainAppendedLen));
+          plainAppendedLen = streamedText.length;
+        }
+      } else {
+        mdBody.innerHTML = renderMarkdown(streamedText);
+      }
+      if (stick) scrollChatBottom();
+    }
 
     // Hermes-style compact grouped tool trace state
     const traceGroups = [];
@@ -3571,11 +3645,24 @@
       },
       appendDelta(chunk) {
         streamedText += chunk;
-        mdBody.innerHTML = renderMarkdown(streamedText);
-        wireCopyCodeButtons(mdBody);
-        scrollChatBottom();
+        if (plainStreamNode) {
+          if (!streamRenderRaf) {
+            streamRenderRaf = requestAnimationFrame(flushStreamRender);
+          }
+          return;
+        }
+        if (!streamRenderTimer && !streamRenderRaf) {
+          const delayMs = streamedText.length > 3000 ? 150 : 90;
+          streamRenderTimer = setTimeout(() => {
+            streamRenderTimer = null;
+            streamRenderRaf = requestAnimationFrame(flushStreamRender);
+          }, delayMs);
+        }
       },
       setFinalText(text) {
+        cancelStreamRender();
+        plainStreamNode = null;
+        plainAppendedLen = 0;
         streamedText = text || "";
         statusLine.classList.add("hidden");
         approvalSlot.innerHTML = "";
@@ -3632,6 +3719,9 @@
         if (shouldScroll) scrollChatBottom();
       },
       resetStreamBuffer() {
+        cancelStreamRender();
+        plainStreamNode = null;
+        plainAppendedLen = 0;
         streamedText = "";
         mdBody.innerHTML = "";
       },

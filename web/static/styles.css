@@ -988,8 +988,20 @@ html, body {
   font-size: 11.5px;
   flex: 1;
   min-width: 0;
+  display: flex;
+  align-items: baseline;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.file-name-head {
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.file-name-tail {
+  flex: 0 0 auto;
   white-space: nowrap;
 }
 .file-row-size {
@@ -1608,6 +1620,14 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  contain: layout style;
+}
+.streaming-plain {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--ink);
 }
 .msg-user {
   align-items: flex-end;

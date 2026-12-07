@@ -77,8 +77,14 @@ class LLMClient:
             messages=messages, tools=tools, temperature=temperature, stream=False, model=model
         )
 
+        stream_timeout = httpx.Timeout(
+            connect=30.0,
+            read=max(120.0, float(self.settings.llm_timeout_sec)),
+            write=60.0,
+            pool=30.0,
+        )
         async with httpx.AsyncClient(
-            timeout=self.settings.llm_timeout_sec,
+            timeout=stream_timeout,
             verify=self.settings.llm_verify_ssl,
         ) as client:
             try:
@@ -117,8 +123,14 @@ class LLMClient:
             messages=messages, tools=tools, temperature=temperature, stream=True, model=model
         )
 
+        stream_timeout = httpx.Timeout(
+            connect=30.0,
+            read=max(120.0, float(self.settings.llm_timeout_sec)),
+            write=60.0,
+            pool=30.0,
+        )
         async with httpx.AsyncClient(
-            timeout=self.settings.llm_timeout_sec,
+            timeout=stream_timeout,
             verify=self.settings.llm_verify_ssl,
         ) as client:
             try:

@@ -386,7 +386,7 @@ class HarnessRelay {
     return 0;
   }
 
-  disconnectCleanly() {
+  disconnectCleanly(keepConnecting = false) {
     this._stopHeartbeat();
     this._cancelSchemeFallback();
     this._clearSession();
@@ -396,6 +396,7 @@ class HarnessRelay {
     } catch (_) {}
     this.ws = null;
     this.connected = false;
+    this.connecting = Boolean(keepConnecting);
     this.port = null;
     this.version = "";
     this.mcpTools = [];
@@ -407,7 +408,7 @@ class HarnessRelay {
   }
 
   async relaunchFresh(scheme, serverUrl, workspacePath = "") {
-    this.disconnectCleanly();
+    this.disconnectCleanly(true);
     return this.launchAndConnect(scheme || this._lastScheme, serverUrl || this._lastServerUrl, workspacePath, 1);
   }
 

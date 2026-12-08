@@ -94,6 +94,8 @@
     hspiceAutoPollTimer: null,
     mcpConfiguredPort: null,
     wasHarnessConnected: false,
+    agentUpdating: false,
+    agentUpdateTarget: "",
     planMode: false,
     approvalGate: true,
     sessionAutoApprove: false,
@@ -2547,7 +2549,15 @@
     const relaunchBtn = $("relaunchAgentBtn");
     const expected = state.config.agent_version || "1.5.0";
     if (agentEl) {
-      if (relay.connected) {
+      if (state.agentUpdating) {
+        const target = state.agentUpdateTarget || expected;
+        agentEl.textContent = `v${target} 업데이트 중...`;
+        if (relaunchBtn) {
+          relaunchBtn.classList.remove("hidden");
+          relaunchBtn.disabled = true;
+          relaunchBtn.textContent = "업데이트 중...";
+        }
+      } else if (relay.connected) {
         const av = relay.version || expected;
         const isOutdated = window.HarnessRelay && window.HarnessRelay.compareSemver(av, expected) < 0;
         agentEl.textContent = isOutdated
@@ -2555,12 +2565,16 @@
           : `v${av} (연결됨)`;
         if (relaunchBtn) {
           relaunchBtn.classList.remove("hidden");
+          relaunchBtn.disabled = false;
           relaunchBtn.textContent = isOutdated ? `v${expected} 적용` : "재연결";
           relaunchBtn.classList.toggle("btn-primary", isOutdated);
         }
       } else {
         agentEl.textContent = `v${expected} (미연결)`;
-        if (relaunchBtn) relaunchBtn.classList.add("hidden");
+        if (relaunchBtn) {
+          relaunchBtn.disabled = false;
+          relaunchBtn.classList.add("hidden");
+        }
       }
     }
   }
@@ -2624,6 +2638,15 @@
     badge.classList.remove("status-offline", "status-online", "status-connecting");
     const justConnected = !state.wasHarnessConnected && Boolean(info.connected);
     state.wasHarnessConnected = Boolean(info.connected);
+
+    if (state.agentUpdating) {
+      badge.classList.add("status-connecting");
+      const target = state.agentUpdateTarget || state.config.agent_version || "";
+      txt.textContent = target ? `에이전트 업데이트 중 (→ v${target})...` : "에이전트 업데이트 중...";
+      $("installBanner").classList.add("hidden");
+      renderHelpVersionInfo();
+      return;
+    }
 
     if (info.connected) {
       badge.classList.add("status-online");
@@ -8683,19 +8706,41 @@
     }
   };
 
+  function setAgentUpdatingUI(updating, targetVer = "") {
+    state.agentUpdating = Boolean(updating);
+    state.agentUpdateTarget = updating ? String(targetVer || state.config.agent_version || "") : "";
+    updateHarnessUI({
+      connected: relay.connected,
+      connecting: relay.connecting,
+      port: relay.port,
+      userId: relay.userId,
+      workspacePath: relay.workspacePath,
+      localSkills: relay.localSkills,
+      userConfig: relay.userConfig,
+    });
+  }
+
   async function relaunchLocalAgentFresh({ silent = false } = {}) {
     if (!state.config.agent_scheme || !state.config.server_url) return false;
-    if (!silent) showToast("최신 로컬 에이전트로 재연결 중...");
+    const expected = state.config.agent_version || "";
+    setAgentUpdatingUI(true, expected);
+    if (!silent) showToast(expected ? `로컬 에이전트 v${expected} 업데이트/재연결 중...` : "최신 로컬 에이전트로 재연결 중...");
     const wsPath = getActiveWorkspacePath() || state.userConfig.default_workspace || "";
-    const ok = await relay.relaunchFresh(state.config.agent_scheme, state.config.server_url, wsPath);
-    if (!silent) {
-      if (ok) {
-        showToast(`로컬 에이전트 v${relay.version || state.config.agent_version} 연결 완료`);
-      } else {
-        showToast("로컬 에이전트 재연결에 실패했습니다. 터미널/설치 상태를 확인해 주세요.", true);
+    try {
+      const ok = await relay.relaunchFresh(state.config.agent_scheme, state.config.server_url, wsPath);
+      setAgentUpdatingUI(false);
+      if (!silent) {
+        if (ok) {
+          showToast(`로컬 에이전트 v${relay.version || expected} 연결 완료`);
+        } else {
+          showToast("로컬 에이전트 재연결에 실패했습니다. 잠시 후 다시 시도해 주세요.", true);
+        }
       }
+      return ok;
+    } catch (_) {
+      setAgentUpdatingUI(false);
+      return false;
     }
-    return ok;
   }
 
   async function maybeAutoUpgradeRunningAgent(initialWsPath) {
@@ -8711,25 +8756,33 @@
     } catch (_) {}
     if (attempts >= 2) return;
 
-    // Attempt 1: immediately relaunch from disk (picks up already-downloaded binary instead of stale sessionStorage PID)
-    // Attempt 2: if disk was still old on attempt 1, wait 3.5s for background self-update download, then relaunch once more
+    const prevVer = relay.version;
     try {
       sessionStorage.setItem(guardKey, JSON.stringify({ target: expected, attempts: attempts + 1 }));
     } catch (_) {}
 
+    setAgentUpdatingUI(true, expected);
     if (attempts === 0) {
+      showToast(`로컬 에이전트 업데이트 중 (v${prevVer} → v${expected})... 잠시만 기다려 주세요.`);
       const ok = await relay.relaunchFresh(state.config.agent_scheme, state.config.server_url, initialWsPath);
       if (ok && window.HarnessRelay.compareSemver(relay.version, expected) < 0) {
-        setTimeout(() => {
+        // Fresh launch triggered background self-update download; keep "업데이트 중" indicator while downloading
+        setTimeout(async () => {
           if (relay.connected && !hasAnySessionRunning() && window.HarnessRelay.compareSemver(relay.version, expected) < 0) {
-            maybeAutoUpgradeRunningAgent(initialWsPath);
+            await maybeAutoUpgradeRunningAgent(initialWsPath);
+          } else {
+            setAgentUpdatingUI(false);
           }
         }, 3500);
-      } else if (ok) {
-        showToast(`로컬 에이전트가 v${relay.version}(으)로 자동 업데이트되었습니다.`);
+      } else {
+        setAgentUpdatingUI(false);
+        if (ok) {
+          showToast(`로컬 에이전트가 v${relay.version}(으)로 자동 업데이트되었습니다.`);
+        }
       }
     } else {
       const ok = await relay.relaunchFresh(state.config.agent_scheme, state.config.server_url, initialWsPath);
+      setAgentUpdatingUI(false);
       if (ok && window.HarnessRelay.compareSemver(relay.version, expected) >= 0) {
         showToast(`로컬 에이전트가 v${relay.version}(으)로 자동 업데이트되었습니다.`);
       }

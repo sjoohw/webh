@@ -1,9 +1,10 @@
 #!/bin/csh -f
 # SPICEmate Central FastAPI Server Launcher for Linux csh/tcsh
 # Usage:
-#   ./run_server.csh          # foreground run
-#   ./run_server.csh bg       # background run (logs to server.log, PID in server.pid)
-#   ./run_server.csh stop     # stop background server
+#   ./run_server.csh          # foreground run with auto-restart watchdog (Ctrl+C to stop)
+#   ./run_server.csh bg       # background run with auto-restart watchdog (logs to server.log, PID in server.pid)
+#   ./run_server.csh direct   # foreground run without watchdog (for debugging)
+#   ./run_server.csh stop     # stop background server/watchdog
 # Optional override:
 #   setenv PYTHON_BIN /path/to/python3 ; ./run_server.csh
 
@@ -22,6 +23,14 @@ if ( "$MODE" == "stop" ) then
         if ( "$PID" != "" ) then
             kill "$PID" >& /dev/null
             if ( $status == 0 ) then
+                echo "[SPICEmate] Stopping server/watchdog (PID $PID)..."
+                set W = 0
+                while ( $W < 10 )
+                    kill -0 "$PID" >& /dev/null
+                    if ( $status != 0 ) break
+                    sleep 1
+                    @ W = $W + 1
+                end
                 echo "[SPICEmate] Stopped server (PID $PID)"
             else
                 echo "[SPICEmate] Process $PID not running (cleaning stale server.pid)"
@@ -79,15 +88,32 @@ endif
 
 echo "[SPICEmate] Using Python: $PY_CMD"
 
+# Single-instance guard: refuse duplicate server launch on the same SQLite DB
+if ( -f "$ROOT_DIR/server.pid" ) then
+    set OLD_PID = `cat "$ROOT_DIR/server.pid"`
+    if ( "$OLD_PID" != "" ) then
+        kill -0 "$OLD_PID" >& /dev/null
+        if ( $status == 0 ) then
+            echo "[SPICEmate] Already running (PID $OLD_PID). Run './run_server.csh stop' first."
+            exit 0
+        endif
+    endif
+    rm -f "$ROOT_DIR/server.pid"
+endif
+
 if ( "$MODE" == "bg" ) then
-    nohup "$PY_CMD" -m server.run >& "$ROOT_DIR/server.log" &
+    nohup "$PY_CMD" -m server.run --watchdog >& "$ROOT_DIR/server.log" &
     set BG_PID = $!
     echo "$BG_PID" > "$ROOT_DIR/server.pid"
-    echo "[SPICEmate] Started in background (PID $BG_PID, log: $ROOT_DIR/server.log)"
+    echo "[SPICEmate] Started in background with auto-restart watchdog (PID $BG_PID, log: $ROOT_DIR/server.log)"
     exit 0
 endif
 
-"$PY_CMD" -m server.run
+if ( "$MODE" == "direct" ) then
+    "$PY_CMD" -m server.run
+else
+    "$PY_CMD" -m server.run --watchdog
+endif
 set RC = $status
 if ( $RC != 0 ) then
     echo "[ERROR] Server exited with code $RC. Install deps: $PY_CMD -m pip install -r requirements.txt"

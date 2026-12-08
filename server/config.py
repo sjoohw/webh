@@ -194,6 +194,14 @@ class Settings:
             os.getenv("DB_PATH", str(Path(__file__).resolve().parent.parent / "data" / "skill_hub.db"))
         )
     )
+    # SQLite journal mode: AUTO (uses DELETE on NFS, WAL on local disk), WAL, or DELETE
+    sqlite_journal_mode: str = field(
+        default_factory=lambda: os.getenv("SQLITE_JOURNAL_MODE", "AUTO").strip().upper() or "AUTO"
+    )
+    # Daily automatic SQLite hot backups retained in <db_dir>/backups/ (0 = disable)
+    db_backup_keep_days: int = field(
+        default_factory=lambda: _parse_positive_int(os.getenv("DB_BACKUP_KEEP_DAYS"), 7, min_val=0, max_val=90)
+    )
     default_skills_dir: Path = field(
         default_factory=lambda: Path(
             os.getenv("SERVER_SKILLS_DIR")

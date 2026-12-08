@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 import time
@@ -23,25 +25,31 @@ STATIC_DIR = BASE_DIR / "web" / "static"
 SCRIPTS_DIR = BASE_DIR / "harness" / "scripts"
 
 
+def _trim_oversized_server_log(log_path: Path, max_bytes: int = 20 * 1024 * 1024) -> None:
+    """Keep unattended server.log bounded even when redirected via nohup >& server.log."""
+    try:
+        if not log_path.is_file():
+            return
+        st = log_path.stat()
+        if st.st_size <= max_bytes:
+            return
+        keep_tail = 512 * 1024
+        with log_path.open("rb") as f:
+            f.seek(max(0, st.st_size - keep_tail))
+            tail = f.read()
+        with log_path.open("r+b") as f:
+            f.seek(0)
+            f.write(b"[SPICEmate] --- auto-trimmed server.log (>20MB) ---\n")
+            f.write(tail)
+            f.truncate()
+    except OSError:
+        pass
+
+
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     cfg = settings or get_settings()
+    started_monotonic = time.monotonic()
 
-    @asynccontextmanager
-    async def lifespan(app_inst: FastAPI):
-        try:
-            yield
-        finally:
-            llm_inst = getattr(app_inst.state, "llm", None)
-            if llm_inst is not None and hasattr(llm_inst, "aclose"):
-                await llm_inst.aclose()
-
-    app = FastAPI(title=cfg.app_title, version=cfg.agent_version, lifespan=lifespan)
-
-    app.state.settings = cfg
-    app.state.db = SkillDB(cfg.db_path)
-    app.state.llm = LLMClient(cfg)
-    app.state.rate_limiter = SlidingWindowLimiter()
-    app.state.chat_runs = ChatRunManager()
     # In-memory active browser presence: client_id -> (user_key, last_seen_monotonic)
     presence: Dict[str, Tuple[str, float]] = {}
     presence_ttl_sec = 75.0
@@ -55,6 +63,45 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             oldest = sorted(presence.items(), key=lambda kv: kv[1][1])
             for cid, _ in oldest[: len(presence) - 5000]:
                 presence.pop(cid, None)
+
+    @asynccontextmanager
+    async def lifespan(app_inst: FastAPI):
+        # Run initial daily backup & periodic self-healing maintenance in background
+        async def _maintenance_loop() -> None:
+            while True:
+                try:
+                    _prune_presence()
+                    app_inst.state.chat_runs._prune()
+                    if cfg.db_backup_keep_days > 0:
+                        await asyncio.to_thread(
+                            app_inst.state.db.backup_daily,
+                            keep_days=cfg.db_backup_keep_days,
+                        )
+                    await asyncio.to_thread(_trim_oversized_server_log, BASE_DIR / "server.log")
+                except Exception:
+                    pass
+                await asyncio.sleep(300)
+
+        maint_task = asyncio.create_task(_maintenance_loop())
+        try:
+            yield
+        finally:
+            maint_task.cancel()
+            try:
+                await maint_task
+            except asyncio.CancelledError:
+                pass
+            llm_inst = getattr(app_inst.state, "llm", None)
+            if llm_inst is not None and hasattr(llm_inst, "aclose"):
+                await llm_inst.aclose()
+
+    app = FastAPI(title=cfg.app_title, version=cfg.agent_version, lifespan=lifespan)
+
+    app.state.settings = cfg
+    app.state.db = SkillDB(cfg.db_path, journal_mode=cfg.sqlite_journal_mode)
+    app.state.llm = LLMClient(cfg)
+    app.state.rate_limiter = SlidingWindowLimiter()
+    app.state.chat_runs = ChatRunManager()
 
     @app.middleware("http")
     async def add_csp_headers(request: Request, call_next):
@@ -311,10 +358,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "web_ui_version": cfg.web_ui_version,
             "git_commit": cfg.git_commit,
             "scheme": cfg.agent_scheme,
+            "uptime_sec": int(max(0, time.monotonic() - started_monotonic)),
             "online_users": len(online_user_keys),
             "online_tabs": len(presence),
             "active_runs": app.state.chat_runs.active_count(),
             "active_users": app.state.chat_runs.active_users_count(),
+            "db_journal_mode": app.state.db.journal_mode,
+            "db_is_nfs": app.state.db.is_nfs,
+            "last_backup_at": app.state.db.last_backup_at,
         }
 
     @app.get("/api/config")

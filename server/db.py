@@ -7,7 +7,9 @@ automatically probes FTS5 and json_each availability and falls back cleanly.
 from __future__ import annotations
 
 import base64
+from datetime import date, datetime
 import json
+import os
 import re
 import sqlite3
 import time
@@ -18,9 +20,8 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 
 CORE_SCHEMA_SQL = """
-PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
+PRAGMA busy_timeout = 10000;
 
 CREATE TABLE IF NOT EXISTS skills (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -279,10 +280,44 @@ def score_text_against_terms(
     return score, matched
 
 
+_NETWORK_FS_TYPES = frozenset({
+    "nfs", "nfs4", "autofs", "cifs", "smb", "smb3", "gpfs", "lustre", "ceph", "fuse.sshfs", "glusterfs",
+})
+
+
+def is_network_filesystem(target_path: Path) -> bool:
+    """Detect whether target_path resides on NFS/network storage (Linux /proc/mounts)."""
+    mounts_file = Path("/proc/mounts")
+    if not mounts_file.is_file():
+        return False
+    try:
+        resolved = str(Path(target_path).resolve())
+        best_mp = ""
+        best_fstype = ""
+        for line in mounts_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            mp = parts[1].replace("\\040", " ")
+            fstype = parts[2].lower()
+            if resolved == mp or resolved.startswith(mp.rstrip("/") + "/") or mp == "/":
+                if len(mp) > len(best_mp):
+                    best_mp = mp
+                    best_fstype = fstype
+        return best_fstype in _NETWORK_FS_TYPES
+    except OSError:
+        return False
+
+
 class SkillDB:
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, *, journal_mode: str = "AUTO"):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._requested_journal_mode = str(journal_mode or "AUTO").strip().upper()
+        self.is_nfs = is_network_filesystem(self.db_path)
+        self.journal_mode = "DELETE"
+        self.last_backup_at: Optional[str] = None
+        self.last_backup_error: str = ""
         self._has_fts5 = False
         self._has_json1 = False
         self._pair_last_write: Dict[Tuple[str, str], float] = {}
@@ -294,12 +329,12 @@ class SkillDB:
     def connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(
             str(self.db_path),
-            timeout=10.0,
+            timeout=15.0,
             isolation_level=None if immediate else "",
         )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA busy_timeout = 10000;")
         try:
             if immediate:
                 conn.execute("BEGIN IMMEDIATE")
@@ -311,8 +346,80 @@ class SkillDB:
         finally:
             conn.close()
 
+    def _configure_journal_mode(self, conn: sqlite3.Connection) -> None:
+        want = self._requested_journal_mode
+        if want not in ("WAL", "DELETE"):
+            # AUTO: avoid WAL (-shm mmap lock issues) on NFS; use WAL on local disk
+            want = "DELETE" if self.is_nfs else "WAL"
+        try:
+            row = conn.execute(f"PRAGMA journal_mode = {want};").fetchone()
+            actual = str(row[0]).upper() if row and row[0] else want
+        except sqlite3.OperationalError:
+            try:
+                row = conn.execute("PRAGMA journal_mode = DELETE;").fetchone()
+                actual = str(row[0]).upper() if row and row[0] else "DELETE"
+            except sqlite3.OperationalError:
+                actual = "DELETE"
+        self.journal_mode = actual
+        try:
+            conn.execute("PRAGMA synchronous = NORMAL;")
+        except sqlite3.OperationalError:
+            pass
+
+    def backup_daily(self, *, keep_days: int = 7, force: bool = False) -> Optional[Path]:
+        """Perform an online SQLite hot backup into <db_dir>/backups/ and rotate old files."""
+        if keep_days <= 0 or not self.db_path.is_file():
+            return None
+        backup_dir = self.db_path.parent / "backups"
+        today_str = date.today().isoformat()
+        target = backup_dir / f"{self.db_path.stem}_{today_str}.db"
+        if target.is_file() and not force:
+            if not self.last_backup_at:
+                self.last_backup_at = today_str
+            return target
+        tmp_path = backup_dir / f".{target.name}.tmp"
+        try:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(backup_dir, 0o700)
+            except OSError:
+                pass
+            src = sqlite3.connect(str(self.db_path), timeout=15.0)
+            dst = sqlite3.connect(str(tmp_path), timeout=15.0)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, target)
+            self.last_backup_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self.last_backup_error = ""
+
+            # Rotate old backups, keeping newest `keep_days`
+            pattern = f"{self.db_path.stem}_*.db"
+            existing = sorted(backup_dir.glob(pattern), key=lambda p: p.name, reverse=True)
+            for old_file in existing[keep_days:]:
+                try:
+                    old_file.unlink()
+                except OSError:
+                    pass
+            return target
+        except Exception as exc:
+            self.last_backup_error = str(exc)
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            return None
+
     def _init_schema(self) -> None:
         with self.connect() as conn:
+            self._configure_journal_mode(conn)
             conn.executescript(CORE_SCHEMA_SQL)
             # Auto-migrate older SQLite DBs cleanly
             skill_cols = {r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()}

@@ -2246,6 +2246,60 @@ class TestWebHarnessPlatform(unittest.TestCase):
             ["first-skill", "second-skill"],
         )
 
+    def test_unattended_ops_backup_rotation_journal_mode_and_log_guards(self):
+        import logging
+        from server.main import _trim_oversized_server_log
+        from server.run import _QuietPollingAccessFilter
+
+        # 1) Explicit DELETE journal mode (NFS-safe) + daily online hot backup & rotation
+        db_file = Path(self.tmpdir.name) / "nfs_safe.db"
+        cfg = Settings(
+            db_path=db_file,
+            llm_base_url="http://mock-llm.local/v1",
+            llm_model="mock-model",
+            agent_scheme="myagent",
+            sqlite_journal_mode="DELETE",
+            db_backup_keep_days=2,
+        )
+        app = create_app(cfg)
+        self.assertEqual(app.state.db.journal_mode, "DELETE")
+
+        # Seed fake older backups to verify rotation keeps only newest 2
+        bdir = db_file.parent / "backups"
+        bdir.mkdir(parents=True, exist_ok=True)
+        for old_day in ("2026-01-01", "2026-01-02", "2026-01-03"):
+            (bdir / f"nfs_safe_{old_day}.db").write_bytes(b"old")
+
+        bk_path = app.state.db.backup_daily(keep_days=2, force=True)
+        self.assertIsNotNone(bk_path)
+        self.assertTrue(bk_path.is_file())
+        remaining = sorted(p.name for p in bdir.glob("nfs_safe_*.db"))
+        self.assertEqual(len(remaining), 2)
+        self.assertIn(bk_path.name, remaining)
+
+        # /api/health reports journal mode, uptime, and last_backup_at
+        client = TestClient(app)
+        h = client.get("/api/health").json()
+        self.assertEqual(h["db_journal_mode"], "DELETE")
+        self.assertIn("uptime_sec", h)
+        self.assertTrue(bool(h["last_backup_at"]))
+
+        # 2) Oversized log auto-trim keeps tail cleanly in place
+        big_log = Path(self.tmpdir.name) / "server.log"
+        big_log.write_bytes(b"A" * 2048 + b"TAIL_MARKER\n")
+        _trim_oversized_server_log(big_log, max_bytes=1024)
+        trimmed = big_log.read_bytes()
+        self.assertIn(b"auto-trimmed server.log", trimmed)
+        self.assertIn(b"TAIL_MARKER", trimmed)
+
+        # 3) Access log filter suppresses noisy 200 /api/presence & /api/health, preserves errors & chat
+        flt = _QuietPollingAccessFilter()
+        mk = lambda m: logging.LogRecord("uvicorn.access", logging.INFO, "", 0, m, (), None)
+        self.assertFalse(flt.filter(mk('127.0.0.1 - "POST /api/presence HTTP/1.1" 200')))
+        self.assertFalse(flt.filter(mk('127.0.0.1 - "GET /api/health HTTP/1.1" 200')))
+        self.assertTrue(flt.filter(mk('127.0.0.1 - "POST /api/presence HTTP/1.1" 404')))
+        self.assertTrue(flt.filter(mk('127.0.0.1 - "POST /api/chat/runs HTTP/1.1" 200')))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1007,18 +1007,99 @@
     container.appendChild(wrap);
   }
 
-  // ---- Theme ----
+  // ---- Theme Picker (Basic · Office · Retro, Pure CSS) ----
+  const THEME_CATALOG = [
+    { id: "light",    group: "Basic",  name: "라이트",      sub: "아카이벌 페이퍼",   tone: "light", bg: "#f5f4ef", b1: "#171716", b2: "#ffffff", dot: "#0d6e6e" },
+    { id: "dark",     group: "Basic",  name: "다크",        sub: "옵시디언 카본",     tone: "dark",  bg: "#121314", b1: "#2bb5a8", b2: "#222428", dot: "#2bb5a8" },
+    { id: "grid",     group: "Office", name: "공학노트",    sub: "모눈종이·청사진",   tone: "light", bg: "#faf8f0", b1: "#1e3a8a", b2: "#ffffff", dot: "#1d4ed8" },
+    { id: "waveform", group: "Office", name: "파형 뷰어",   sub: "오실로스코프 다크", tone: "dark",  bg: "#060a12", b1: "#facc15", b2: "#0c1322", dot: "#22d3ee" },
+    { id: "excel",    group: "Office", name: "엑셀 시트",   sub: "스프레드시트 모드", tone: "light", bg: "#ffffff", b1: "#217346", b2: "#e6f4ec", dot: "#217346" },
+    { id: "hwp",      group: "Office", name: "한글 문서",   sub: "A4 보고서 모드",    tone: "light", bg: "#e5e9f0", b1: "#2b6cb0", b2: "#ffffff", dot: "#2b6cb0" },
+    { id: "kakao",    group: "Retro",  name: "카카오톡",    sub: "노랑 말풍선",       tone: "light", bg: "#b2c7d9", b1: "#fee500", b2: "#ffffff", dot: "#fee500" },
+    { id: "nateon",   group: "Retro",  name: "네이트온",    sub: "레드 클래식",       tone: "light", bg: "#ecebe6", b1: "#d93829", b2: "#ffffff", dot: "#d93829" },
+    { id: "buddy",    group: "Retro",  name: "버디버디",    sub: "2000s 스카이블루",  tone: "light", bg: "#d6eeff", b1: "#2ca0f6", b2: "#ff9d1a", dot: "#35a8ff" },
+    { id: "cyworld",  group: "Retro",  name: "싸이월드",    sub: "미니홈피 점선",     tone: "light", bg: "#edeae4", b1: "#ff6b00", b2: "#ffffff", dot: "#ff6b00" },
+    { id: "win98",    group: "Retro",  name: "Win98",       sub: "윈도우98 입체창",   tone: "light", bg: "#c0c0c0", b1: "#000080", b2: "#ffffff", dot: "#1084d0" },
+    { id: "hitel",    group: "Retro",  name: "PC통신 블루", sub: "하이텔·이야기5.3",  tone: "dark",  bg: "#0000aa", b1: "#ffff55", b2: "#00aaaa", dot: "#55ffff" },
+  ];
+
+  function getThemeMeta(themeId) {
+    return THEME_CATALOG.find((t) => t.id === themeId) || THEME_CATALOG[0];
+  }
+
+  function toggleThemePopover(forceOpen = null) {
+    const pop = $("themePopover");
+    const btn = $("themeToggleBtn");
+    if (!pop || !btn) return;
+    const willOpen = forceOpen !== null ? Boolean(forceOpen) : pop.classList.contains("hidden");
+    pop.classList.toggle("hidden", !willOpen);
+    btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+  }
+
+  function renderThemePopover() {
+    const pop = $("themePopover");
+    if (!pop) return;
+    const activeId = document.documentElement.dataset.theme || "light";
+    pop.innerHTML = "";
+    const groups = [...new Set(THEME_CATALOG.map((t) => t.group))];
+    groups.forEach((groupName) => {
+      const heading = document.createElement("div");
+      heading.className = "theme-pop-group-title";
+      heading.textContent = groupName;
+      pop.appendChild(heading);
+
+      const grid = document.createElement("div");
+      grid.className = "theme-card-grid";
+      THEME_CATALOG.filter((t) => t.group === groupName).forEach((t) => {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = `theme-card${t.id === activeId ? " is-active" : ""}`;
+        card.dataset.themeId = t.id;
+        card.setAttribute("role", "menuitemradio");
+        card.setAttribute("aria-checked", t.id === activeId ? "true" : "false");
+        card.innerHTML = `
+          <span class="theme-mini-preview" style="background:${t.bg}">
+            <span class="theme-mini-b1" style="background:${t.b1}"></span>
+            <span class="theme-mini-b2" style="background:${t.b2}"></span>
+          </span>
+          <span>
+            <span class="theme-card-name">${escapeHtml(t.name)}</span>
+            <span class="theme-card-sub">${escapeHtml(t.sub)}</span>
+          </span>
+        `;
+        card.onclick = () => {
+          applyTheme(t.id);
+          toggleThemePopover(false);
+        };
+        grid.appendChild(card);
+      });
+      pop.appendChild(grid);
+    });
+  }
+
   function applyTheme(theme) {
-    const isDark = theme === "dark";
-    document.documentElement.dataset.theme = isDark ? "dark" : "light";
-    $("themeIconSun").classList.toggle("hidden", !isDark);
-    $("themeIconMoon").classList.toggle("hidden", isDark);
-    try { localStorage.setItem(STORAGE_THEME, isDark ? "dark" : "light"); } catch (_) {}
+    const meta = getThemeMeta(theme);
+    document.documentElement.dataset.theme = meta.id;
+    document.documentElement.dataset.themeTone = meta.tone;
+    const labelEl = $("themeToggleLabel");
+    const dotEl = $("themeToggleDot");
+    if (labelEl) labelEl.textContent = meta.name;
+    if (dotEl) dotEl.style.background = meta.dot;
+    const pop = $("themePopover");
+    if (pop) {
+      pop.querySelectorAll(".theme-card").forEach((el) => {
+        const active = el.dataset.themeId === meta.id;
+        el.classList.toggle("is-active", active);
+        el.setAttribute("aria-checked", active ? "true" : "false");
+      });
+    }
+    try { localStorage.setItem(STORAGE_THEME, meta.id); } catch (_) {}
   }
 
   function initTheme() {
     let saved = "light";
     try { saved = localStorage.getItem(STORAGE_THEME) || "light"; } catch (_) {}
+    renderThemePopover();
     applyTheme(saved);
   }
 
@@ -2349,7 +2430,7 @@
   function renderHelpVersionInfo() {
     const webEl = $("helpWebUiVersion");
     if (webEl) {
-      const wv = state.config.web_ui_version || "1.8.0";
+      const wv = state.config.web_ui_version || "1.9.0";
       const sha = state.config.git_commit ? ` (${state.config.git_commit})` : "";
       webEl.textContent = `v${wv}${sha}`;
     }
@@ -7678,10 +7759,19 @@
   });
 
   $("notifyToggleBtn").onclick = toggleJobNotifications;
-  $("themeToggleBtn").onclick = () => {
-    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-    applyTheme(next);
+  $("themeToggleBtn").onclick = (e) => {
+    e.stopPropagation();
+    toggleThemePopover();
   };
+  document.addEventListener("click", (e) => {
+    const wrap = $("themePickerWrap");
+    if (wrap && !wrap.contains(e.target)) {
+      toggleThemePopover(false);
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") toggleThemePopover(false);
+  });
 
   // Topbar Logo -> Home & Left/Right Sidebar toggles
   $("brandHomeBtn").onclick = goToHomeScreen;

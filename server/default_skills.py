@@ -26,6 +26,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from server.response_styles import is_response_style_managed_slug
+
 DEFAULT_CATEGORY = "Default"
 _IGNORED_ROOT_FILES = {"readme.md"}
 _IGNORED_DIRS = {".git", "__pycache__", "__MACOSX"}
@@ -311,7 +313,11 @@ def list_default_skill_catalog(base_dir: Path) -> Tuple[List[Dict[str, Any]], Li
             discovered_categories[DEFAULT_CATEGORY] = True
 
     skills = sorted(
-        by_key.values(),
+        (
+            sk
+            for sk in by_key.values()
+            if not (sk["default_enabled"] and is_response_style_managed_slug(sk["slug"]))
+        ),
         key=lambda x: (0 if x["default_enabled"] else 1, x["category"].lower(), x["name"].lower()),
     )
 

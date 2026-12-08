@@ -1855,6 +1855,107 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual(sim_other_tech.status_code, 200)
         self.assertEqual(sim_other_tech.json()["items"], [])
 
+        # 7) Registered skill related/similar discovery (GET /api/skills/{id}/related)
+        s_snm_b = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "carol", "X-Knox-Id": "carol.park"},
+            json={
+                "slug": "tech-b-sram-snm",
+                "title": "SRAM 6T Butterfly Curve SNM 측정",
+                "description": "TECH_B 6T bitcell read/hold SNM butterfly curve 측정 가이드",
+                "category": "TECH_B",
+                "tags": ["sram", "snm", "butterfly"],
+                "content_md": "# TECH_B SRAM SNM\nButterfly curve sweep",
+            },
+        ).json()
+        rel_res = self.client.get(f"/api/skills/{s_snm['id']}/related?limit=3")
+        self.assertEqual(rel_res.status_code, 200)
+        rel_items = rel_res.json()["items"]
+        self.assertGreaterEqual(len(rel_items), 1)
+        self.assertEqual(rel_items[0]["id"], s_snm_b["id"])
+        self.assertFalse(any(it["id"] == s_snm["id"] for it in rel_items))
+        self.assertEqual(self.client.get("/api/skills/999999/related").status_code, 404)
+
+    def test_response_style_modes_and_fluent_korean_conflict_suppression(self):
+        # Create a temporary fluent-korean default skill to verify conflict suppression
+        skills_dir = Path(self.tmpdir.name) / "style_skills"
+        (skills_dir / "Default").mkdir(parents=True, exist_ok=True)
+        (skills_dir / "Default" / "fluent-korean.md").write_text(
+            "---\nname: fluent-korean\ntitle: Fluent Korean\ndescription: 자연스러운 한국어\n---\n유창하게 설명하세요.\n",
+            encoding="utf-8",
+        )
+        cfg = Settings(
+            db_path=Path(self.tmpdir.name) / "style_test.db",
+            llm_base_url="http://mock-llm.local/v1",
+            llm_model="mock-model",
+            agent_scheme="myagent",
+            default_skills_dir=skills_dir,
+        )
+        app = create_app(cfg)
+        fake = FakeLLMClient()
+        app.state.llm = fake
+        client = TestClient(app)
+
+        # 0) fluent-korean is hidden from GET /api/skills/defaults (managed exclusively by Settings -> Response Style)
+        defaults_res = client.get("/api/skills/defaults")
+        self.assertEqual(defaults_res.status_code, 200)
+        default_slugs = [sk["slug"] for sk in defaults_res.json()["items"]]
+        self.assertNotIn("fluent-korean", default_slugs)
+
+        # 1) fluent (default): uses server's custom fluent-korean.md body directly in system prompt, NOT in skill list
+        fake.scripted_responses = [{"role": "assistant", "content": "ok"}]
+        res_f = client.post(
+            "/api/chat/turn",
+            json={"messages": [{"role": "user", "content": "결과 설명해줘"}], "response_style": "fluent"},
+        )
+        self.assertEqual(res_f.status_code, 200)
+        sys_f = fake.calls[-1]["messages"][0]["content"]
+        self.assertNotIn("`fluent-korean`", sys_f)
+        self.assertIn("응답 스타일: 유창", sys_f)
+        self.assertIn("유창하게 설명하세요.", sys_f)
+
+        # 2) concise: ignores fluent-korean.md and injects Key Message Korean rules
+        fake.scripted_responses = [{"role": "assistant", "content": "ok"}]
+        res_c = client.post(
+            "/api/chat/turn",
+            json={"messages": [{"role": "user", "content": "결과 설명해줘"}], "response_style": "concise"},
+        )
+        self.assertEqual(res_c.status_code, 200)
+        sys_c = fake.calls[-1]["messages"][0]["content"]
+        self.assertNotIn("`fluent-korean`", sys_c)
+        self.assertNotIn("유창하게 설명하세요.", sys_c)
+        self.assertIn("응답 스타일: 용건만", sys_c)
+        self.assertIn("BLUF", sys_c)
+
+        # 3) caveman: suppresses fluent-korean (including local copy) + injects Korean telegraphic caveman rules
+        fake.scripted_responses = [{"role": "assistant", "content": "ok"}]
+        res_v = client.post(
+            "/api/chat/turn",
+            json={
+                "messages": [{"role": "user", "content": "결과 설명해줘"}],
+                "response_style": "caveman",
+                "local_skills": [
+                    {"slug": "fluent-korean", "title": "Fluent Korean", "description": "local fluent"},
+                    {"slug": "my-spice", "title": "My SPICE", "description": "spice guide"},
+                ],
+            },
+        )
+        self.assertEqual(res_v.status_code, 200)
+        sys_v = fake.calls[-1]["messages"][0]["content"]
+        self.assertNotIn("`fluent-korean`", sys_v)
+        self.assertIn("`my-spice`", sys_v)
+        self.assertIn("응답 스타일: 단어만", sys_v)
+        self.assertIn("한국어 전보체", sys_v)
+
+        # 4) /api/chat/btw also respects response_style
+        fake.scripted_responses = [{"role": "assistant", "content": "짧은 답"}]
+        res_btw = client.post(
+            "/api/chat/btw",
+            json={"messages": [], "question": "gmin 기본값?", "response_style": "caveman"},
+        )
+        self.assertEqual(res_btw.status_code, 200)
+        self.assertIn("응답 스타일: 단어만", fake.calls[-1]["messages"][0]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

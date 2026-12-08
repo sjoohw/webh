@@ -1032,6 +1032,36 @@ class SkillDB:
             min_score=3.0,
         )
 
+    def find_related_skills(
+        self,
+        skill_id: int,
+        *,
+        limit: int = 3,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Find related/similar Hub skills for an existing skill (prefers same Tech, also shows cross-Tech)."""
+        item = self.get_skill(skill_id)
+        if not item:
+            return None
+        tag_str = " ".join(str(t) for t in (item.get("tags") or []) if str(t).strip())
+        combined = "\n".join(
+            part
+            for part in (
+                item.get("title") or "",
+                item.get("title") or "",
+                tag_str,
+                item.get("description") or "",
+                (item.get("content_md") or "")[:1000],
+            )
+            if part and str(part).strip()
+        )
+        return self.recommend_skills(
+            combined,
+            limit=limit,
+            exclude_id=skill_id,
+            prefer_category=item.get("category") or "",
+            min_score=2.5,
+        )
+
     def toggle_like(
         self,
         skill_id: int,

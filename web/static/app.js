@@ -20,6 +20,7 @@
   const STORAGE_LOCAL_SKILL_CATS = "spicemate_local_skill_cats_v1";
   const STORAGE_LOCAL_SKILL_VERS = "spicemate_local_skill_vers_v1";
   const STORAGE_THOUGHT_MODE = "spicemate_thought_mode_v1";
+  const STORAGE_RESPONSE_STYLE = "spicemate_response_style_v1";
   const STORAGE_NOTIFY = "spicemate_job_notify_v1";
   const STORAGE_WATCHED_JOB_ALERTS = "spicemate_watched_job_alerts_v1";
   const STORAGE_ACTIVE_RUN = "spicemate_active_run_v1";
@@ -27,6 +28,11 @@
     off: "중간 사고 흐름을 표시하지 않고 최종 답변과 툴 칩만 간결하게 보여줍니다.",
     summary: "각 단계의 핵심 1줄과 호출 툴을 타임라인으로 표시하며, 클릭 시 원문을 펼칠 수 있습니다. (최종 답변 시 자동 접힘)",
     full: "모든 단계의 사고 과정(Chain of Thought)을 한 패널에 모아 표시하며, 최종 답변 시 자동으로 접힙니다.",
+  };
+  const RESPONSE_STYLE_DESCS = {
+    fluent: "유창 (Fluent Korean): 자연스러운 한국어 문장으로 배경·원인·해결 절차를 구조화해 설명합니다.",
+    concise: "용건만 (Key Message): 인사·서론·부연 설명을 생략하고 결론과 핵심 조치만 개조식으로 전달합니다. (예: 원인: sim.lis:45 수렴 실패 / 조치: .option gear 추가)",
+    caveman: "단어만 (Caveman · 한국어 전보체): 조사·문장 종결을 제거하고 키워드·화살표 중심으로 초압축 출력합니다. 코드·경로·수치는 100% 보존. (예: sim.lis:45 timestep 에러 → .option gear 추가)",
   };
   const MAX_CONTEXT_TOKENS = 256000;
   const AUTO_COMPACT_TOKENS = 200000;
@@ -102,6 +108,8 @@
     autoCompact: true,
     thoughtMode: "summary",
     pendingSettingsThoughtMode: "summary",
+    responseStyle: "fluent",
+    pendingSettingsResponseStyle: "fluent",
     notifyEnabled: false,
     baseDocumentTitle: "SPICEmate for DVC/SRAM2",
     editingQueueItem: null,
@@ -412,6 +420,46 @@
     if (desc) desc.textContent = THOUGHT_MODE_DESCS[norm] || THOUGHT_MODE_DESCS.summary;
   }
 
+  function normalizeResponseStyle(raw) {
+    const v = String(raw || "").trim().toLowerCase();
+    if (v === "fluent" || v === "concise" || v === "caveman") return v;
+    return "fluent";
+  }
+
+  function loadResponseStyle() {
+    try {
+      const saved = localStorage.getItem(STORAGE_RESPONSE_STYLE);
+      state.responseStyle = saved ? normalizeResponseStyle(saved) : "fluent";
+    } catch (_) {
+      state.responseStyle = "fluent";
+    }
+    state.pendingSettingsResponseStyle = state.responseStyle;
+  }
+
+  function setResponseStyle(style, persist = true) {
+    const norm = normalizeResponseStyle(style);
+    state.responseStyle = norm;
+    state.pendingSettingsResponseStyle = norm;
+    if (persist) {
+      try { localStorage.setItem(STORAGE_RESPONSE_STYLE, norm); } catch (_) {}
+    }
+  }
+
+  function renderSettingsResponseStyleUI(style) {
+    const norm = normalizeResponseStyle(style);
+    state.pendingSettingsResponseStyle = norm;
+    const seg = $("cfgResponseStyleSeg");
+    if (seg) {
+      seg.querySelectorAll(".thought-seg-btn").forEach((btn) => {
+        const active = btn.dataset.responseStyle === norm;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-checked", active ? "true" : "false");
+      });
+    }
+    const desc = $("cfgResponseStyleDesc");
+    if (desc) desc.textContent = RESPONSE_STYLE_DESCS[norm] || RESPONSE_STYLE_DESCS.fluent;
+  }
+
   function splitInlineThinkTags(rawText) {
     const text = String(rawText || "");
     if (!text.includes("<think>")) return { thinkText: "", cleanText: text };
@@ -495,6 +543,7 @@
     $("firstUseNoticeBox").classList.toggle("hidden", !isFirstUse);
     $("cfgKnoxId").value = state.userConfig.knox_id || "";
     renderSettingsThoughtModeUI(state.thoughtMode);
+    renderSettingsResponseStyleUI(state.responseStyle);
     $("settingsInstallSection").classList.toggle("hidden", relay.connected);
     $("settingsConnectStatus").textContent = relay.connected
       ? `연결됨 (${relay.userId})`
@@ -521,6 +570,7 @@
     saveUserConfigLocal();
     sendPresencePing();
     setThoughtMode(state.pendingSettingsThoughtMode, true);
+    setResponseStyle(state.pendingSettingsResponseStyle, true);
 
     if (relay.connected) {
       try {
@@ -825,6 +875,11 @@
     if (bar) {
       bar.classList.add("hidden");
       bar.innerHTML = "";
+    }
+    const relBox = $("previewRelatedSkills");
+    if (relBox) {
+      relBox.classList.add("hidden");
+      relBox.innerHTML = "";
     }
     $("previewEditHubBtn")?.classList.add("hidden");
     $("previewDeleteHubBtn")?.classList.add("hidden");
@@ -2538,6 +2593,11 @@
         bar.classList.add("hidden");
         bar.innerHTML = "";
       }
+      const relBox = $("previewRelatedSkills");
+      if (relBox) {
+        relBox.classList.add("hidden");
+        relBox.innerHTML = "";
+      }
       openModal("previewModal");
     } catch (e) {
       showToast(`파일 열기 실패: ${e.message}`);
@@ -4086,6 +4146,7 @@
           mcp_tools: relay.mcpTools,
           harness_connected: relay.connected,
           plan_mode: state.planMode,
+          response_style: state.responseStyle,
         }),
       });
       if (!res.ok) throw new Error("컨텍스트 조회 실패");
@@ -4172,6 +4233,7 @@
           focus: focus || "",
           knox_id: state.userConfig.knox_id || "",
           model: $("modelSelect") ? $("modelSelect").value : "",
+          response_style: state.responseStyle,
         }),
       };
       if (opts.signal) fetchOpts.signal = opts.signal;
@@ -4247,6 +4309,7 @@
           user_id: relay.userId,
           knox_id: state.userConfig.knox_id || "",
           model: $("modelSelect") ? $("modelSelect").value : "",
+          response_style: state.responseStyle,
         }),
       });
       if (!res.ok) {
@@ -6390,6 +6453,7 @@
               explicit_skill: activeExplicit,
               harness_connected: relay.connected,
               plan_mode: state.planMode,
+              response_style: state.responseStyle,
             }),
           });
           activeExplicit = null;
@@ -8365,6 +8429,65 @@
     }
   }
 
+  let previewRelatedSeq = 0;
+
+  async function loadPreviewRelatedSkills(skillId) {
+    const box = $("previewRelatedSkills");
+    if (!box) return;
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    if (!skillId) return;
+
+    const reqId = ++previewRelatedSeq;
+    try {
+      const res = await fetch(`/api/skills/${skillId}/related?limit=3`, { headers: apiHeaders() });
+      if (!res.ok || reqId !== previewRelatedSeq) return;
+      const data = await res.json();
+      if (reqId !== previewRelatedSeq) return;
+      if (!state.previewSkill || state.previewSkill.id !== skillId) return;
+      const items = Array.isArray(data?.items) ? data.items : [];
+      if (!items.length) return;
+
+      box.innerHTML = `
+        <div class="preview-related-head">연관 · 유사 스킬 (${items.length})</div>
+        <div class="preview-related-list"></div>
+      `;
+      const listEl = box.querySelector(".preview-related-list");
+      items.forEach((it) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "preview-related-item";
+        const catName = it.category || "Default";
+        const useTxt = Number(it.use_count || 0) > 0 ? ` · 사용 ${it.use_count}회` : "";
+        const matchTxt = Array.isArray(it.matched_terms) && it.matched_terms.length
+          ? ` · 매칭: ${it.matched_terms.slice(0, 3).join(", ")}`
+          : "";
+        btn.innerHTML = `
+          <div class="preview-related-main">
+            <div class="preview-related-title">
+              <span class="cat-badge${catName === "Default" ? " is-default" : ""}">${escapeHtml(catName)}</span>
+              <span>${escapeHtml(it.title)}</span>
+              <span class="ver-badge">v${escapeHtml(normalizeVersionClient(it.version || "1.0"))}</span>
+            </div>
+            <div class="preview-related-meta">@${escapeHtml(it.author || "?")} · 좋아요 ${Number(it.like_count || 0)}${escapeHtml(useTxt)}${escapeHtml(matchTxt)}</div>
+          </div>
+          <span class="preview-related-arrow" aria-hidden="true">→</span>
+        `;
+        btn.onclick = async () => {
+          try {
+            const r = await fetch(`/api/skills/${it.id}`, { headers: apiHeaders() });
+            if (r.ok) {
+              const full = await r.json();
+              openPreviewModal(full);
+            }
+          } catch (_) {}
+        };
+        listEl.appendChild(btn);
+      });
+      box.classList.remove("hidden");
+    } catch (_) {}
+  }
+
   function openPreviewModal(sk) {
     state.previewSkill = sk;
     const files = Array.isArray(sk.files) ? sk.files : [];
@@ -8409,6 +8532,16 @@
     updatePreviewInstallButton(sk);
     $("previewUseInChatBtn").classList.toggle("hidden", !sk.isLocal && !sk.isDefault);
     $("previewDownloadMdBtn").textContent = !sk.isLocal && !sk.isDefault && hasFiles ? ".zip 패키지 다운로드" : ".md 파일 다운로드";
+    if (!sk.isLocal && !sk.isDefault && sk.id) {
+      loadPreviewRelatedSkills(sk.id);
+    } else {
+      previewRelatedSeq++;
+      const relBox = $("previewRelatedSkills");
+      if (relBox) {
+        relBox.classList.add("hidden");
+        relBox.innerHTML = "";
+      }
+    }
 
     const bar = $("previewFilesBar");
     if (bar) {
@@ -8622,6 +8755,9 @@
   $("saveSettingsBtn").onclick = saveSettingsFromModal;
   document.querySelectorAll("#cfgThoughtModeSeg .thought-seg-btn").forEach((btn) => {
     btn.onclick = () => renderSettingsThoughtModeUI(btn.dataset.thoughtMode);
+  });
+  document.querySelectorAll("#cfgResponseStyleSeg .thought-seg-btn").forEach((btn) => {
+    btn.onclick = () => renderSettingsResponseStyleUI(btn.dataset.responseStyle);
   });
   $("settingsLaterBtn").onclick = () => {
     state.userConfig.onboarded = true;
@@ -9185,6 +9321,7 @@
     loadDisabledDefaultSkills();
     loadPowerPreferences();
     loadThoughtMode();
+  loadResponseStyle();
     loadJobNotifications();
     loadWatchedJobAlerts();
     loadWorkspacesState();

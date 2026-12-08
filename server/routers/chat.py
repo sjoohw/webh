@@ -14,6 +14,11 @@ from server.config import Settings
 from server.db import SkillDB, extract_query_terms, score_text_against_terms
 from server.default_skills import list_default_skills, read_default_skill
 from server.llm import LLMClient, LLMClientError
+from server.response_styles import (
+    get_response_style_prompt,
+    normalize_response_style,
+    should_suppress_default_skill_for_style,
+)
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -358,6 +363,7 @@ class ChatTurnRequest(BaseModel):
     user_id: str = ""
     knox_id: str = ""
     model: str = ""
+    response_style: str = "fluent"
     local_skills: List[LocalSkillMeta] = Field(default_factory=list)
     disabled_default_skills: List[str] = Field(default_factory=list)
     enabled_default_skills: Optional[List[str]] = None
@@ -365,6 +371,7 @@ class ChatTurnRequest(BaseModel):
     explicit_skill: Optional[ExplicitSkillPayload] = None
     harness_connected: bool = False
     plan_mode: bool = False
+    response_style: str = "fluent"
 
 
 class CompactRequest(BaseModel):
@@ -372,6 +379,7 @@ class CompactRequest(BaseModel):
     focus: str = ""
     knox_id: str = ""
     model: str = ""
+    response_style: str = "fluent"
 
 
 class BtwRequest(BaseModel):
@@ -381,6 +389,7 @@ class BtwRequest(BaseModel):
     user_id: str = ""
     knox_id: str = ""
     model: str = ""
+    response_style: str = "fluent"
 
 
 def _estimate_tokens_str(text: str) -> int:
@@ -445,13 +454,16 @@ def _resolve_active_default_skills(
     """Return enabled server skills (Default + selected Tech categories) minus local overrides."""
     local_slugs = {sk.slug.strip() for sk in (payload.local_skills or []) if sk.slug.strip()}
     all_skills = list_default_skills(settings.default_skills_dir)
+    style = normalize_response_style(payload.response_style)
 
     if payload.enabled_default_skills is not None:
         enabled_set = {str(s).strip() for s in payload.enabled_default_skills if str(s).strip()}
         return [
             sk
             for sk in all_skills
-            if sk["slug"] in enabled_set and sk["slug"] not in local_slugs
+            if sk["slug"] in enabled_set
+            and sk["slug"] not in local_slugs
+            and not should_suppress_default_skill_for_style(sk["slug"], style)
         ]
 
     # Backward-compatible default: enable all default_enabled=True skills (Default/) minus disabled_default_skills
@@ -459,7 +471,10 @@ def _resolve_active_default_skills(
     return [
         sk
         for sk in all_skills
-        if sk.get("default_enabled", True) and sk["slug"] not in disabled and sk["slug"] not in local_slugs
+        if sk.get("default_enabled", True)
+        and sk["slug"] not in disabled
+        and sk["slug"] not in local_slugs
+        and not should_suppress_default_skill_for_style(sk["slug"], style)
     ]
 
 
@@ -563,6 +578,7 @@ def _build_system_prompt(
     knox_id: str = "",
     active_defaults: Optional[List[Dict[str, Any]]] = None,
     db: Optional[SkillDB] = None,
+    default_skills_dir: Optional[Any] = None,
 ) -> str:
     lines = [
         "당신은 DVC/SRAM2 HSPICE 및 사내 엔지니어링 워크플로우를 지원하는 LLM 에이전트입니다.",
@@ -642,31 +658,37 @@ def _build_system_prompt(
             )
 
     if payload.local_skills:
+        style = normalize_response_style(payload.response_style)
+        filtered_locals = [
+            sk for sk in payload.local_skills
+            if not should_suppress_default_skill_for_style(sk.slug, style)
+        ]
         shown_locals, omitted_locals = _select_skills_with_cap(
-            list(payload.local_skills),
+            filtered_locals,
             query_terms,
             cap=MAX_INLINE_SKILLS,
             getter=lambda sk: (sk.title or sk.slug, sk.description or "", "", []),
         )
-        lines.append("\n## 사용자 PC에 설치된 로컬 스킬 목록 (Progressive Disclosure)")
-        lines.append(
-            "아래 스킬 중 현재 작업과 관련이 있으면 스스로 `load_skill(slug)` 툴을 호출해 본문을 읽고 절차를 따르세요:"
-        )
-        for sk in shown_locals:
-            visible_skill_slugs.add(str(sk.slug or "").strip().lower())
-            desc = sk.description or sk.title
-            if sk.files:
-                preview_files = ", ".join(sk.files[:6])
-                more = f" 외 {len(sk.files) - 6}개" if len(sk.files) > 6 else ""
-                lines.append(
-                    f"- `{sk.slug}`: {desc} (부속 파일: {preview_files}{more} — `load_skill(slug, path)`로 읽기 가능)"
-                )
-            else:
-                lines.append(f"- `{sk.slug}`: {desc}")
-        if omitted_locals > 0:
+        if shown_locals:
+            lines.append("\n## 사용자 PC에 설치된 로컬 스킬 목록 (Progressive Disclosure)")
             lines.append(
-                f"*(로컬 스킬 총 {len(payload.local_skills)}개 중 현재 질문과 관련성 높은 상위 {len(shown_locals)}개만 표시되었습니다.)*"
+                "아래 스킬 중 현재 작업과 관련이 있으면 스스로 `load_skill(slug)` 툴을 호출해 본문을 읽고 절차를 따르세요:"
             )
+            for sk in shown_locals:
+                visible_skill_slugs.add(str(sk.slug or "").strip().lower())
+                desc = sk.description or sk.title
+                if sk.files:
+                    preview_files = ", ".join(sk.files[:6])
+                    more = f" 외 {len(sk.files) - 6}개" if len(sk.files) > 6 else ""
+                    lines.append(
+                        f"- `{sk.slug}`: {desc} (부속 파일: {preview_files}{more} — `load_skill(slug, path)`로 읽기 가능)"
+                    )
+                else:
+                    lines.append(f"- `{sk.slug}`: {desc}")
+            if omitted_locals > 0:
+                lines.append(
+                    f"*(로컬 스킬 총 {len(filtered_locals)}개 중 현재 질문과 관련성 높은 상위 {len(shown_locals)}개만 표시되었습니다.)*"
+                )
 
     if db is not None and latest_user_query and query_terms:
         try:
@@ -718,6 +740,10 @@ def _build_system_prompt(
             "- 읽기/검색 툴(read_file, grep_file, list_dir, PDK/ModelGuide 조회 등)만 활용해 현황을 분석하고,\n"
             "- 수정할 파일·옵션·실행할 코너/검증 단계를 번호 매긴 명확한 실행 계획으로 제시해 사용자 승인을 받으세요."
         )
+
+    style_prompt = get_response_style_prompt(payload.response_style, default_skills_dir=default_skills_dir)
+    if style_prompt:
+        lines.append("\n" + style_prompt)
 
     return "\n".join(lines)
 
@@ -870,7 +896,13 @@ def chat_context_info(
     db: SkillDB = request.app.state.db
     knox_id = (payload.knox_id or x_knox_id or "").strip()
     active_defaults = _resolve_active_default_skills(settings, payload)
-    sys_prompt = _build_system_prompt(payload, knox_id, active_defaults=active_defaults, db=db)
+    sys_prompt = _build_system_prompt(
+        payload,
+        knox_id,
+        active_defaults=active_defaults,
+        db=db,
+        default_skills_dir=settings.default_skills_dir,
+    )
     active_tools = _build_active_tools(payload, active_defaults=active_defaults)
     return _compute_context_breakdown(sys_prompt, active_tools, payload.messages)
 
@@ -970,7 +1002,8 @@ async def chat_btw(
     btw_sys = (
         "당신은 SPICEmate의 사이드 질문(/btw) 도우미입니다.\n"
         "사용자가 메인 작업을 방해하지 않고 잠시 궁금한 점을 물었습니다.\n"
-        "툴 실행 없이 현재까지의 대화 맥락과 전문 지식만으로 핵심만 간결하고 명확하게 답변하세요."
+        "툴 실행 없이 현재까지의 대화 맥락과 전문 지식만으로 핵심만 간결하고 명확하게 답변하세요.\n\n"
+        + get_response_style_prompt(payload.response_style, default_skills_dir=request.app.state.settings.default_skills_dir)
     )
     # Only pass text turns (strip tool_calls/tool noise to keep /btw fast and clean)
     clean_history: List[Dict[str, Any]] = []
@@ -1026,7 +1059,13 @@ async def chat_turn(
 
     system_msg = {
         "role": "system",
-        "content": _build_system_prompt(payload, knox_id, active_defaults=active_defaults, db=db),
+        "content": _build_system_prompt(
+            payload,
+            knox_id,
+            active_defaults=active_defaults,
+            db=db,
+            default_skills_dir=settings.default_skills_dir,
+        ),
     }
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
 
@@ -1134,7 +1173,13 @@ async def chat_stream(
 
     system_msg = {
         "role": "system",
-        "content": _build_system_prompt(payload, knox_id, active_defaults=active_defaults, db=db),
+        "content": _build_system_prompt(
+            payload,
+            knox_id,
+            active_defaults=active_defaults,
+            db=db,
+            default_skills_dir=settings.default_skills_dir,
+        ),
     }
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
 
@@ -1325,7 +1370,13 @@ async def _execute_background_chat_hop(
 
     system_msg = {
         "role": "system",
-        "content": _build_system_prompt(payload, knox_id, active_defaults=active_defaults, db=db),
+        "content": _build_system_prompt(
+            payload,
+            knox_id,
+            active_defaults=active_defaults,
+            db=db,
+            default_skills_dir=settings.default_skills_dir,
+        ),
     }
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
     active_tools = _build_active_tools(payload, active_defaults=active_defaults)

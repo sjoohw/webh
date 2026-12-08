@@ -2507,6 +2507,70 @@ html, body {
   flex-shrink: 0;
 }
 
+/* Related / Similar Skills section inside Skill Preview Modal */
+.preview-related-box {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.preview-related-head {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--ink-muted);
+  margin-bottom: 8px;
+}
+.preview-related-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.preview-related-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.preview-related-item:hover {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.preview-related-main {
+  min-width: 0;
+  flex: 1;
+}
+.preview-related-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.preview-related-meta {
+  font-size: 11px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.preview-related-arrow {
+  font-size: 12px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
 /* Tool Trace Drawer (Hermes-style Compact Strip) */
 .thought-panel-wrap {
   display: flex;

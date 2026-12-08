@@ -856,6 +856,24 @@ def download_skill_package(
     )
 
 
+@router.get("/{skill_id}/related")
+def get_related_skills(
+    request: Request,
+    skill_id: int,
+    limit: int = Query(default=3, ge=1, le=8),
+    x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Return related/similar skills in Skill Hub for an existing skill (on-demand for preview modal)."""
+    db = _get_db(request)
+    settings = _get_settings(request)
+    items = db.find_related_skills(skill_id, limit=limit)
+    if items is None:
+        raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
+    _annotate_permissions(items, settings, x_agent_user, x_knox_id)
+    return {"items": items, "count": len(items)}
+
+
 @router.post("/{skill_id}/use")
 def record_skill_use(
     request: Request,

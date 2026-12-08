@@ -483,8 +483,21 @@
           </div>
         </div>
 
-        <div id="settingsInstallSection" class="install-step">
+        <div class="install-step">
           <span class="step-num">03</span>
+          <div class="step-body">
+            <div class="step-title">응답 스타일 (Response Style)</div>
+            <div id="cfgResponseStyleSeg" class="thought-mode-seg" role="radiogroup" aria-label="응답 스타일">
+              <button type="button" class="thought-seg-btn active" data-response-style="fluent">유창</button>
+              <button type="button" class="thought-seg-btn" data-response-style="concise">용건만</button>
+              <button type="button" class="thought-seg-btn" data-response-style="caveman">단어만</button>
+            </div>
+            <div id="cfgResponseStyleDesc" class="field-hint">자연스럽고 명확한 한국어 문장(기존 fluent-korean)으로 배경·원인·절차를 설명합니다.</div>
+          </div>
+        </div>
+
+        <div id="settingsInstallSection" class="install-step">
+          <span class="step-num">04</span>
           <div class="step-body">
             <div class="step-title">로컬 에이전트 1회 설치 (<code>sudo</code> 불필요)</div>
             <div class="code-copy-box">
@@ -755,6 +768,7 @@
           <img id="previewImageEl" class="preview-image-el" alt="이미지 미리보기" />
         </div>
         <pre id="previewContent" class="preview-pre"></pre>
+        <div id="previewRelatedSkills" class="preview-related-box hidden"></div>
       </div>
       <div class="modal-footer">
         <button id="previewEditHubBtn" class="btn hidden">수정</button>

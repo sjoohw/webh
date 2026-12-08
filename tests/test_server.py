@@ -764,6 +764,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
         ):
             self.assertIn(expected, sys_prompt)
         self.assertNotIn("pre_layout_sw", sys_prompt)
+        self.assertIn("Markdown 이미지 문법", sys_prompt)
 
     def test_skill_hub_category_crud_filter_and_migration(self):
         # 1) Create skills across Default, TECH_A, TECH_B
@@ -1258,8 +1259,8 @@ class TestWebHarnessPlatform(unittest.TestCase):
         # 1) /api/health and /api/config expose web_ui_version and git_commit
         health = self.client.get("/api/health").json()
         cfg = self.client.get("/api/config").json()
-        self.assertEqual(health["web_ui_version"], "1.6.2")
-        self.assertEqual(cfg["web_ui_version"], "1.6.2")
+        self.assertEqual(health["web_ui_version"], "1.6.3")
+        self.assertEqual(cfg["web_ui_version"], "1.6.3")
         self.assertIn("git_commit", health)
         self.assertIn("git_commit", cfg)
 

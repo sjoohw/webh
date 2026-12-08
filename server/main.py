@@ -40,7 +40,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "script-src 'self'; "
             "style-src 'self' 'unsafe-inline'; "
             "connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:*; "
-            "img-src 'self' data:;"
+            "img-src 'self' data: blob:;"
         )
         if request.url.path == "/" or request.url.path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-cache, must-revalidate"

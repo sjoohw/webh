@@ -33,6 +33,7 @@ class HarnessRelay {
     this._schemeFallbackTimer = null;
     this._reconnecting = false;
     this._wsOpening = false;
+    this._imageCache = new Map();
     this._storageKey = "spicemate_relay_session_v1";
 
     if (typeof document !== "undefined" && document.addEventListener) {
@@ -522,6 +523,118 @@ class HarnessRelay {
       }
       throw err;
     }
+  }
+
+  static imageMimeForPath(rawPath) {
+    const clean = String(rawPath || "").trim().split(/[?#]/)[0].toLowerCase();
+    if (clean.endsWith(".png")) return "image/png";
+    if (clean.endsWith(".jpg") || clean.endsWith(".jpeg")) return "image/jpeg";
+    if (clean.endsWith(".gif")) return "image/gif";
+    if (clean.endsWith(".webp")) return "image/webp";
+    if (clean.endsWith(".svg")) return "image/svg+xml";
+    return "";
+  }
+
+  normalizeWorkspaceImagePath(rawPath) {
+    let p = String(rawPath || "").trim().replace(/^['"`]|['"`]$/g, "");
+    p = p.replace(/^file:\/\//i, "").split(/[?#]/)[0].trim();
+    if (!p || /[\x00-\x1f]/.test(p)) {
+      throw new Error("유효하지 않은 이미지 경로입니다.");
+    }
+    const mime = HarnessRelay.imageMimeForPath(p);
+    if (!mime) {
+      throw new Error("지원하지 않는 이미지 형식입니다 (.png, .jpg, .gif, .webp, .svg 지원).");
+    }
+    p = p.replace(/\\/g, "/");
+    if (p.startsWith("/")) {
+      const ws = String(this.workspacePath || "").replace(/\\/g, "/").replace(/\/+$/, "");
+      if (ws && p.startsWith(`${ws}/`)) {
+        p = p.slice(ws.length + 1);
+      } else {
+        throw new Error("Workspace 외부 이미지 경로는 보안상 표시할 수 없습니다.");
+      }
+    }
+    p = p.replace(/^\.\//, "");
+    if (!p || p.startsWith("/") || /(^|\/)\.\.(\/|$)/.test(p)) {
+      throw new Error("허용되지 않는 상대 경로입니다.");
+    }
+    return { relPath: p, mime };
+  }
+
+  async readWorkspaceImage(rawPath, { forceRefresh = false } = {}) {
+    if (!this.connected) {
+      throw new Error("로컬 에이전트가 연결되어 있지 않습니다.");
+    }
+    const { relPath, mime } = this.normalizeWorkspaceImagePath(rawPath);
+    const cacheKey = `${this.workspacePath || ""}::${relPath}`;
+    if (!forceRefresh && this._imageCache.has(cacheKey)) {
+      return this._imageCache.get(cacheKey);
+    }
+
+    let result;
+    if (mime === "image/svg+xml") {
+      const res = await this.readFile(relPath, { full: true });
+      const rawSvg = String(res?.content || "");
+      if (!rawSvg.trim()) throw new Error("SVG 파일이 비어 있습니다.");
+      const safeSvg = rawSvg.replace(/<script[\s\S]*?<\/script>/gi, "");
+      result = {
+        dataUrl: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(safeSvg)}`,
+        size: Number(res?.size) || rawSvg.length,
+        mime,
+        path: relPath,
+      };
+    } else {
+      const CHUNK = 180000; // Multiple of 3 -> zero mid-stream base64 padding
+      const MAX_BYTES = 5 * 1024 * 1024;
+      const safeQuoted = `'${relPath.replace(/'/g, "'\\''")}'`;
+      const cmd0 =
+        `P=${safeQuoted}; [ -f "$P" ] || exit 44; ` +
+        `RP=$(readlink -f -- "$P" 2>/dev/null || true); WD=$(pwd -P); ` +
+        `if [ -n "$RP" ]; then case "$RP" in "$WD"/*) ;; *) exit 43;; esac; fi; ` +
+        `S=$(stat -c %s -- "$P" 2>/dev/null || wc -c < "$P" | tr -d ' '); ` +
+        `[ "$S" -gt 0 ] || exit 46; [ "$S" -le ${MAX_BYTES} ] || exit 45; ` +
+        `printf '__IMG_START__%s:' "$S"; ` +
+        `tail -c +1 -- "$P" | head -c ${CHUNK} | base64 | tr -d '\\r\\n'; ` +
+        `printf '__IMG_END__\\n'`;
+      const r0 = await this.call("tool.run_cmd", { command: cmd0, timeout_sec: 15 });
+      if (r0?.exit_code === 44) throw new Error("이미지 파일을 찾을 수 없습니다.");
+      if (r0?.exit_code === 43) throw new Error("Workspace 외부 심볼릭 링크는 보안상 차단되었습니다.");
+      if (r0?.exit_code === 45) throw new Error("이미지 크기가 5MB를 초과합니다.");
+      if (r0?.exit_code === 46) throw new Error("이미지 파일이 비어 있습니다.");
+      if (r0?.exit_code !== 0) {
+        throw new Error((r0?.stderr || `이미지 읽기 실패 (exit ${r0?.exit_code})`).trim());
+      }
+      const m0 = String(r0?.stdout || "").match(/__IMG_START__(\d+):([A-Za-z0-9+/=]*)__IMG_END__/);
+      if (!m0) throw new Error("이미지 인코딩 결과를 해석하지 못했습니다.");
+      const totalSize = Number(m0[1]) || 0;
+      const b64Parts = [m0[2]];
+
+      for (let offset = CHUNK; offset < totalSize; offset += CHUNK) {
+        const cmdN =
+          `P=${safeQuoted}; printf '__IMG_START__'; ` +
+          `tail -c +${offset + 1} -- "$P" | head -c ${CHUNK} | base64 | tr -d '\\r\\n'; ` +
+          `printf '__IMG_END__\\n'`;
+        const rN = await this.call("tool.run_cmd", { command: cmdN, timeout_sec: 15 });
+        if (rN?.exit_code !== 0) throw new Error("이미지 청크 읽기에 실패했습니다.");
+        const mN = String(rN?.stdout || "").match(/__IMG_START__([A-Za-z0-9+/=]*)__IMG_END__/);
+        if (!mN) throw new Error("이미지 청크 데이터를 해석하지 못했습니다.");
+        b64Parts.push(mN[1]);
+      }
+
+      result = {
+        dataUrl: `data:${mime};base64,${b64Parts.join("")}`,
+        size: totalSize,
+        mime,
+        path: relPath,
+      };
+    }
+
+    if (this._imageCache.size >= 30) {
+      const oldestKey = this._imageCache.keys().next().value;
+      if (oldestKey !== undefined) this._imageCache.delete(oldestKey);
+    }
+    this._imageCache.set(cacheKey, result);
+    return result;
   }
 
   async getUserConfig() {

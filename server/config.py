@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-WEB_UI_VERSION = "1.6.2"
+WEB_UI_VERSION = "1.6.3"
 
 
 def _parse_positive_int(raw: Optional[str], default: int, *, min_val: int = 1, max_val: int = 500) -> int:

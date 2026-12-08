@@ -523,12 +523,65 @@
   }
 
   // ---- Zero-Dependency Rich Markdown Renderer ----
+  function isSafeDataImageUrl(src) {
+    return /^data:image\/(?:png|jpeg|jpg|gif|webp|svg\+xml);(?:base64,[A-Za-z0-9+/=\s]+|charset=utf-8,[^"<>]+)$/i.test(
+      String(src || "").trim()
+    );
+  }
+
+  function buildChatImageCardHtml(alt, rawSrc) {
+    const src = String(rawSrc || "").trim();
+    const label = String(alt || "").trim() || basenameOfPath(src) || "Plot";
+    if (isSafeDataImageUrl(src)) {
+      return (
+        `<figure class="chat-img-card is-loaded" data-img-alt="${escapeHtml(label)}">` +
+          `<div class="chat-img-stage"><img class="chat-img-el" src="${escapeHtml(src)}" alt="${escapeHtml(label)}" /></div>` +
+          `<figcaption class="chat-img-caption">` +
+            `<span class="chat-img-title" title="${escapeHtml(label)}">${escapeHtml(label)}</span>` +
+            `<span class="chat-img-actions">` +
+              `<button type="button" class="btn btn-xs chat-img-zoom">확대</button>` +
+              `<button type="button" class="btn btn-xs chat-img-dl">다운로드</button>` +
+            `</span>` +
+          `</figcaption>` +
+        `</figure>`
+      );
+    }
+    const isExternal = /^https?:\/\//i.test(src);
+    const mime = !isExternal && window.HarnessRelay ? window.HarnessRelay.imageMimeForPath(src) : "";
+    if (mime) {
+      return (
+        `<figure class="chat-img-card is-loading" data-img-src="${escapeHtml(src)}" data-img-alt="${escapeHtml(label)}">` +
+          `<div class="chat-img-stage"><span class="chat-img-loading"><span class="spinner"></span><span>이미지 불러오는 중 (${escapeHtml(basenameOfPath(src))})...</span></span></div>` +
+          `<figcaption class="chat-img-caption">` +
+            `<span class="chat-img-title" title="${escapeHtml(src)}">${escapeHtml(label)}${label !== src ? ` · ${escapeHtml(src)}` : ""}</span>` +
+            `<span class="chat-img-actions">` +
+              `<button type="button" class="btn btn-xs chat-img-refresh" title="디스크에서 이미지 다시 불러오기">새로고침</button>` +
+              `<button type="button" class="btn btn-xs chat-img-zoom hidden">확대</button>` +
+              `<button type="button" class="btn btn-xs chat-img-dl hidden">다운로드</button>` +
+            `</span>` +
+          `</figcaption>` +
+        `</figure>`
+      );
+    }
+    return `<code>${escapeHtml(`![${label}](${src})`)}</code>`;
+  }
+
   function renderInlineMd(raw) {
-    let s = escapeHtml(raw);
-    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    const tokens = [];
+    const saveTok = (html) => {
+      const id = tokens.length;
+      tokens.push(html);
+      return `\uE000${id}\uE001`;
+    };
+    let src = String(raw || "");
+    // Extract Markdown images ![alt](src) first so underscores/asterisks inside paths are never mangled
+    src = src.replace(/!\[([^\]]*)\]\(([^)\n]+)\)/g, (_, alt, url) => saveTok(buildChatImageCardHtml(alt, url)));
+    // Extract inline code before escaping/formatting
+    src = src.replace(/`([^`]+)`/g, (_, code) => saveTok(`<code>${escapeHtml(code)}</code>`));
+    let s = escapeHtml(src);
     s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
-    return s;
+    return s.replace(/\uE000(\d+)\uE001/g, (m, idx) => tokens[Number(idx)] ?? m);
   }
 
   function renderMarkdown(text) {
@@ -695,6 +748,215 @@
         }
       };
     });
+    hydrateChatImages(container);
+  }
+
+  function downloadDataUrlFile(filename, dataUrl) {
+    const a = document.createElement("a");
+    a.href = dataUrl;
+    a.download = filename || "plot.png";
+    a.click();
+  }
+
+  function openImagePreviewModal({ title = "", path = "", dataUrl = "", size = 0 }) {
+    const base = basenameOfPath(path || title || "plot.png");
+    state.previewSkill = {
+      slug: base,
+      title: title || base,
+      relPath: path || "",
+      dataUrl,
+      isImage: true,
+    };
+    $("previewTitle").textContent = title || base;
+    $("previewMeta").textContent = `${path || base}${size ? ` · ${formatBytes(size)}` : ""}`;
+    const imgWrap = $("previewImageWrap");
+    const imgEl = $("previewImageEl");
+    if (imgEl) {
+      imgEl.src = dataUrl;
+      imgEl.alt = title || base;
+    }
+    if (imgWrap) imgWrap.classList.remove("hidden");
+    $("previewContent").classList.add("hidden");
+    $("previewContent").textContent = "";
+    const warnEl = $("previewSecurityWarn");
+    if (warnEl) warnEl.classList.add("hidden");
+    const bar = $("previewFilesBar");
+    if (bar) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+    }
+    $("previewEditHubBtn")?.classList.add("hidden");
+    $("previewDeleteHubBtn")?.classList.add("hidden");
+    $("previewOpenGeditBtn").classList.add("hidden");
+    $("previewInstallLocalBtn").classList.add("hidden");
+    $("previewUseInChatBtn").classList.add("hidden");
+    $("previewDownloadMdBtn").textContent = "이미지 다운로드";
+    openModal("previewModal");
+  }
+
+  function wireLoadedImageCard(card, { title, path, dataUrl, size }) {
+    const stage = card.querySelector(".chat-img-stage");
+    if (!stage) return;
+    card.classList.remove("is-loading", "is-error");
+    card.classList.add("is-loaded");
+    const img = document.createElement("img");
+    img.className = "chat-img-el";
+    img.src = dataUrl;
+    img.alt = title || basenameOfPath(path || "plot");
+    img.title = "클릭하여 크게 보기";
+    img.onclick = () => openImagePreviewModal({ title: img.alt, path, dataUrl, size });
+    stage.innerHTML = "";
+    stage.appendChild(img);
+
+    const zoomBtn = card.querySelector(".chat-img-zoom");
+    if (zoomBtn) {
+      zoomBtn.classList.remove("hidden");
+      zoomBtn.onclick = () => openImagePreviewModal({ title: img.alt, path, dataUrl, size });
+    }
+    const dlBtn = card.querySelector(".chat-img-dl");
+    if (dlBtn) {
+      dlBtn.classList.remove("hidden");
+      dlBtn.onclick = () => downloadDataUrlFile(basenameOfPath(path || "plot.png"), dataUrl);
+    }
+  }
+
+  async function loadImageIntoCard(card, forceRefresh = false) {
+    const src = card.dataset.imgSrc || "";
+    const alt = card.dataset.imgAlt || basenameOfPath(src);
+    const stage = card.querySelector(".chat-img-stage");
+    if (!src || !stage) return;
+    if (!relay.connected) {
+      card.classList.remove("is-loading");
+      card.classList.add("is-error");
+      stage.innerHTML = `<span class="chat-img-error">로컬 에이전트 연결 시 이미지(${escapeHtml(basenameOfPath(src))})를 표시합니다.</span>`;
+      return;
+    }
+    card.classList.remove("is-error");
+    card.classList.add("is-loading");
+    stage.innerHTML = `<span class="chat-img-loading"><span class="spinner"></span><span>이미지 불러오는 중 (${escapeHtml(basenameOfPath(src))})...</span></span>`;
+    try {
+      const res = await relay.readWorkspaceImage(src, { forceRefresh });
+      wireLoadedImageCard(card, { title: alt, path: res.path || src, dataUrl: res.dataUrl, size: res.size });
+    } catch (e) {
+      card.classList.remove("is-loading");
+      card.classList.add("is-error");
+      stage.innerHTML =
+        `<span class="chat-img-error">이미지를 불러올 수 없습니다 (${escapeHtml(src)}): ${escapeHtml(e.message)} ` +
+        `<button type="button" class="btn btn-xs chat-img-retry">다시 시도</button></span>`;
+      const retryBtn = stage.querySelector(".chat-img-retry");
+      if (retryBtn) retryBtn.onclick = () => loadImageIntoCard(card, true);
+    }
+  }
+
+  function hydrateChatImages(container, { forceRefresh = false } = {}) {
+    if (!container) return;
+    container.querySelectorAll(".chat-img-card").forEach((card) => {
+      const src = card.dataset.imgSrc;
+      if (!src) {
+        // Inline data: URI image
+        if (card.dataset.imgWired) return;
+        card.dataset.imgWired = "1";
+        const img = card.querySelector(".chat-img-el");
+        if (!img) return;
+        const alt = card.dataset.imgAlt || img.alt || "plot.png";
+        const openFn = () => openImagePreviewModal({ title: alt, path: alt, dataUrl: img.src });
+        img.onclick = openFn;
+        const zoomBtn = card.querySelector(".chat-img-zoom");
+        if (zoomBtn) zoomBtn.onclick = openFn;
+        const dlBtn = card.querySelector(".chat-img-dl");
+        if (dlBtn) dlBtn.onclick = () => downloadDataUrlFile(alt.endsWith(".png") || alt.endsWith(".svg") ? alt : `${alt}.png`, img.src);
+        return;
+      }
+      const refBtn = card.querySelector(".chat-img-refresh");
+      if (refBtn && !refBtn.dataset.wired) {
+        refBtn.dataset.wired = "1";
+        refBtn.onclick = () => loadImageIntoCard(card, true);
+      }
+      if (!card.dataset.imgWired || forceRefresh) {
+        card.dataset.imgWired = "1";
+        loadImageIntoCard(card, forceRefresh);
+      }
+    });
+  }
+
+  function extractCandidatePlotPaths(text, traces = []) {
+    const alreadyEmbedded = new Set();
+    const imgMdRe = /!\[[^\]]*\]\(([^)\n]+)\)/g;
+    let m;
+    while ((m = imgMdRe.exec(String(text || ""))) !== null) {
+      const p = String(m[1] || "").trim().replace(/^\.\//, "");
+      if (p) alreadyEmbedded.add(p.toLowerCase());
+    }
+
+    const sources = [String(text || "")];
+    for (const tr of Array.isArray(traces) ? traces : []) {
+      if (!tr) continue;
+      if (tr.arguments?.path) sources.push(String(tr.arguments.path));
+      if (tr.arguments?.command) sources.push(String(tr.arguments.command));
+      if (tr.result) sources.push(String(tr.result));
+    }
+
+    const pathRe = /(?:^|[\s'"`(,:])((?:\/?[A-Za-z0-9가-힣_.+-]+(?:\/[A-Za-z0-9가-힣_.+-]+)*)\.(?:png|jpe?g|gif|webp|svg))(?=$|[\s'"`),:;])/gi;
+    const candidates = [];
+    const seen = new Set();
+    for (const src of sources) {
+      pathRe.lastIndex = 0;
+      let match;
+      while ((match = pathRe.exec(src)) !== null) {
+        const raw = String(match[1] || "").trim().replace(/^\.\//, "");
+        if (!raw || /^https?:\/\//i.test(raw)) continue;
+        let normalized = raw;
+        if (normalized.startsWith("/")) {
+          const ws = String(relay.workspacePath || "").replace(/\\/g, "/").replace(/\/+$/, "");
+          if (ws && normalized.startsWith(`${ws}/`)) {
+            normalized = normalized.slice(ws.length + 1);
+          } else {
+            continue;
+          }
+        }
+        const key = normalized.toLowerCase();
+        if (alreadyEmbedded.has(key) || seen.has(key)) continue;
+        seen.add(key);
+        candidates.push(normalized);
+        if (candidates.length >= 6) return candidates;
+      }
+    }
+    return candidates;
+  }
+
+  async function attachAutoDetectedPlots(container, text, traces = [], { forceRefresh = false } = {}) {
+    if (!container || !relay.connected) return;
+    const candidates = extractCandidatePlotPaths(text, traces);
+    if (!candidates.length) return;
+    const found = [];
+    for (const p of candidates) {
+      try {
+        const res = await relay.readWorkspaceImage(p, { forceRefresh });
+        if (res && res.dataUrl) found.push(res);
+      } catch (_) {
+        // Ignore non-existent filenames mentioned in prose
+      }
+    }
+    if (!found.length) return;
+    container.querySelector(".chat-auto-plots")?.remove();
+    const wrap = document.createElement("div");
+    wrap.className = "chat-auto-plots";
+    wrap.innerHTML = `<div class="chat-auto-plots-head">생성된 플롯 / 이미지 (${found.length})</div>`;
+    found.forEach((res) => {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = buildChatImageCardHtml(basenameOfPath(res.path), res.path);
+      const card = tpl.content.firstElementChild;
+      if (!card) return;
+      card.dataset.imgWired = "1";
+      wireLoadedImageCard(card, { title: basenameOfPath(res.path), path: res.path, dataUrl: res.dataUrl, size: res.size });
+      const refBtn = card.querySelector(".chat-img-refresh");
+      if (refBtn) {
+        refBtn.dataset.wired = "1";
+        refBtn.onclick = () => loadImageIntoCard(card, true);
+      }
+      wrap.appendChild(card);
+    });
+    container.appendChild(wrap);
   }
 
   // ---- Theme ----
@@ -1028,7 +1290,7 @@
         (turn.traces || []).forEach((tr) => {
           view.addToolTrace(tr.scope, tr.tool, tr.arguments || {}, tr.result || "");
         });
-        view.setFinalText(turn.text || "");
+        view.setFinalText(turn.text || "", turn.traces || [], { forceRefreshImages: false });
       }
     });
     scrollChatBottom();
@@ -1942,6 +2204,16 @@
 
   async function previewWorkspaceFile(relPath) {
     try {
+      if (window.HarnessRelay && window.HarnessRelay.imageMimeForPath(relPath)) {
+        const imgRes = await relay.readWorkspaceImage(relPath, { forceRefresh: true });
+        openImagePreviewModal({
+          title: basenameOfPath(relPath),
+          path: imgRes.path || relPath,
+          dataUrl: imgRes.dataUrl,
+          size: imgRes.size,
+        });
+        return;
+      }
       const res = await relay.readFile(relPath, { full: true });
       state.previewSkill = {
         slug: basenameOfPath(relPath),
@@ -1950,9 +2222,13 @@
         content_md: res.content || "",
         isWorkspaceFile: true,
       };
+      $("previewImageWrap")?.classList.add("hidden");
+      $("previewContent").classList.remove("hidden");
       $("previewTitle").textContent = basenameOfPath(relPath);
       $("previewMeta").textContent = `${relPath} · ${formatBytes(res.size)}${res.truncated ? " (일부 생략됨)" : ""}`;
       $("previewContent").textContent = res.content || "(빈 파일)";
+      $("previewEditHubBtn")?.classList.add("hidden");
+      $("previewDeleteHubBtn")?.classList.add("hidden");
       $("previewOpenGeditBtn").classList.remove("hidden");
       $("previewInstallLocalBtn").classList.add("hidden");
       $("previewUseInChatBtn").classList.add("hidden");
@@ -1980,7 +2256,7 @@
   function renderHelpVersionInfo() {
     const webEl = $("helpWebUiVersion");
     if (webEl) {
-      const wv = state.config.web_ui_version || "1.6.2";
+      const wv = state.config.web_ui_version || "1.6.3";
       const sha = state.config.git_commit ? ` (${state.config.git_commit})` : "";
       webEl.textContent = `v${wv}${sha}`;
     }
@@ -2080,6 +2356,7 @@
         syncLocalMCPServers();
         loadHubSkills();
         loadTop5();
+        hydrateChatImages($("chatMessages"), { forceRefresh: false });
         if (state.rightSidebarOpen) {
           if (state.rightTab === "hspice") {
             pollHspiceJobs(true);
@@ -4257,7 +4534,7 @@
           }, delayMs);
         }
       },
-      setFinalText(text) {
+      setFinalText(text, traces = [], opts = {}) {
         cancelStreamRender();
         cancelThoughtRender();
         plainStreamNode = null;
@@ -4274,12 +4551,17 @@
           thoughtCollapsed = true;
         }
         renderThoughtPanel();
-        streamedText = cleanText || (text ? "" : "") || "";
+        streamedText = cleanText || "";
         if (!streamedText && text && !thinkText) streamedText = text;
         statusLine.classList.add("hidden");
         approvalSlot.innerHTML = "";
         mdBody.innerHTML = renderMarkdown(streamedText || "(빈 응답)");
+        const forceRefresh = Boolean(opts.forceRefreshImages);
         wireCopyCodeButtons(mdBody);
+        if (forceRefresh) {
+          hydrateChatImages(mdBody, { forceRefresh: true });
+        }
+        attachAutoDetectedPlots(mdBody, streamedText, traces, { forceRefresh });
         if (streamedText) copyMsgBtn.classList.remove("hidden");
         if (shouldScroll) scrollChatBottom();
       },
@@ -5014,7 +5296,7 @@
         }
 
         finalAssistantText = data.assistant_message?.content || "(빈 응답)";
-        turnView.setFinalText(finalAssistantText);
+        turnView.setFinalText(finalAssistantText, collectedTraces, { forceRefreshImages: true });
         finished = true;
         break;
       }
@@ -6141,6 +6423,8 @@
     const verText = `v${normalizeVersionClient(sk.version || "1.0")}`;
     const coAuthors = Array.isArray(sk.co_authors) ? sk.co_authors.filter(Boolean) : [];
     const coAuthorMeta = coAuthors.length ? ` · 공동저자 @${coAuthors.join(", @")}` : "";
+    $("previewImageWrap")?.classList.add("hidden");
+    $("previewContent").classList.remove("hidden");
     $("previewTitle").textContent = sk.title || sk.slug;
     $("previewMeta").textContent = sk.isDefault
       ? `서버 제공 스킬 [${sk.category || "Default"}] · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
@@ -6745,6 +7029,10 @@
   $("previewDownloadMdBtn").onclick = () => {
     const sk = state.previewSkill;
     if (!sk) return;
+    if (sk.isImage && sk.dataUrl) {
+      downloadDataUrlFile(sk.slug || "plot.png", sk.dataUrl);
+      return;
+    }
     if (sk.isWorkspaceFile) {
       downloadTextFile(sk.slug || "file.txt", sk.content_md || "");
       return;

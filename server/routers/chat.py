@@ -447,6 +447,7 @@ def _build_system_prompt(
         f"- 현재 작업 경로(Workspace): {payload.workspace_path or '미지정'}",
         "- 파일 읽기/쓰기 및 명령 실행은 반드시 로컬 툴(read_file, write_file, list_dir, run_cmd)을 통해 사용자 PC에서 수행합니다.",
         "- 서로 독립적인 여러 파일 읽기(read_file/grep_file/list_dir)나 독립적인 다수 시뮬레이션 제출은 한 턴에 여러 툴을 동시에 호출하면 로컬에서 병렬로 빠르게 처리됩니다.",
+        "- 파이썬(matplotlib 등)으로 그래프·플롯 이미지를 생성한 경우, Workspace 내부에 .png(또는 .svg) 파일로 저장하고 응답 본문에 Markdown 이미지 문법(예: `![그래프 제목](상대경로.png)`)으로 포함해 주세요. 웹 UI가 해당 이미지를 채팅창에 바로 렌더링합니다.",
         "- 사내 공용 Skill Hub 탐색 요청이 오면 search_skill_hub, get_hub_skill 툴을 사용해 정확한 ID·제목·작성자·좋아요 수를 안내하고, 사용자가 설치를 원하면 install_hub_skill(skill_id) 툴로 즉시 로컬에 설치해 주세요.",
         "",
         "## SPICE 작업 기본 하네스 (사전 필수 정보 확인)",

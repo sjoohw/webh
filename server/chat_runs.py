@@ -84,6 +84,14 @@ class ChatRunManager:
             for r in finished_sorted[: max(0, len(self._runs) - self.max_runs)]:
                 self._runs.pop(r.run_id, None)
 
+    def active_count(self) -> int:
+        self._prune()
+        return sum(1 for r in self._runs.values() if not r.done)
+
+    def active_users_count(self) -> int:
+        self._prune()
+        return len({r.owner_key for r in self._runs.values() if not r.done and r.owner_key})
+
     def create_run(
         self,
         *,

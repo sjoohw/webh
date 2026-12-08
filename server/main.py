@@ -62,6 +62,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "web_ui_version": cfg.web_ui_version,
             "git_commit": cfg.git_commit,
             "scheme": cfg.agent_scheme,
+            "active_runs": app.state.chat_runs.active_count(),
+            "active_users": app.state.chat_runs.active_users_count(),
         }
 
     @app.get("/api/config")

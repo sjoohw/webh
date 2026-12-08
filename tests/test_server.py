@@ -1263,6 +1263,9 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual(cfg["web_ui_version"], "1.9.0")
         self.assertIn("git_commit", health)
         self.assertIn("git_commit", cfg)
+        self.assertIsInstance(health["active_runs"], int)
+        self.assertIsInstance(health["active_users"], int)
+        self.assertEqual(health["active_runs"], 0)
 
         # 2) Create skill with default version 1.0 and 1 companion file
         created_res = self.client.post(

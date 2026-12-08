@@ -1652,6 +1652,9 @@ html, body {
   margin: auto;
   padding: 20px 4px;
 }
+.hitel-ascii-hero {
+  display: none;
+}
 .welcome-eyebrow {
   font-family: var(--mono);
   font-size: 11px;
@@ -5478,6 +5481,130 @@ html, body {
 }
 [data-theme="hitel"] .theme-card.is-active .theme-card-sub {
   color: #000066;
+}
+/* PC통신 블루 전용 ASCII BBS 메인 화면 */
+[data-theme="hitel"] .chat-welcome {
+  max-width: 700px;
+  padding: 18px 20px;
+  background: #000080;
+  border: 3px double #55ffff;
+  box-shadow: 6px 6px 0 #000000;
+}
+[data-theme="hitel"] .hitel-ascii-hero {
+  display: block;
+  margin-bottom: 14px;
+  border: 1px solid #55ffff;
+  background: #000055;
+}
+[data-theme="hitel"] .hitel-ascii-art {
+  margin: 0;
+  padding: 12px 14px 10px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.18;
+  color: #55ffff;
+  text-shadow: 0 0 4px rgba(85, 255, 255, 0.45);
+  overflow-x: auto;
+  text-align: center;
+}
+[data-theme="hitel"] .hitel-bbs-status {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  background: #00aaaa;
+  color: #000000;
+  font-size: 11.5px;
+  font-weight: 800;
+  border-top: 1px solid #55ffff;
+  text-shadow: none;
+}
+[data-theme="hitel"] .welcome-eyebrow {
+  display: none;
+}
+[data-theme="hitel"] .welcome-title {
+  font-size: 15.5px;
+  line-height: 1.55;
+  color: #ffff55;
+  margin: 0 0 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed #55ffff;
+}
+[data-theme="hitel"] .welcome-title::before {
+  content: "◈ 안내 ◈ ";
+  color: #55ffff;
+}
+[data-theme="hitel"] .welcome-desc {
+  font-size: 12.5px;
+  color: #ffffff;
+  margin: 0 0 14px;
+}
+[data-theme="hitel"] .welcome-desc::before {
+  content: "  * ";
+  color: #55ff55;
+}
+[data-theme="hitel"] .starter-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  counter-reset: bbs-menu;
+}
+[data-theme="hitel"] .starter-card {
+  counter-increment: bbs-menu;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  background: #000066;
+  border: 1px solid #55ffff;
+  border-radius: 0;
+  box-shadow: 3px 3px 0 #000000;
+  transform: none;
+}
+[data-theme="hitel"] .starter-card::before {
+  content: counter(bbs-menu) ".";
+  color: #ffff55;
+  font-weight: 800;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+[data-theme="hitel"] .starter-tag {
+  color: #55ff55;
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+[data-theme="hitel"] .starter-tag::before { content: "["; }
+[data-theme="hitel"] .starter-tag::after { content: "]"; }
+[data-theme="hitel"] .starter-text {
+  color: #ffffff;
+  font-size: 12.5px;
+}
+[data-theme="hitel"] .starter-card:hover {
+  background: #00aaaa;
+  border-color: #ffffff;
+  transform: none;
+  box-shadow: 3px 3px 0 #000000;
+}
+[data-theme="hitel"] .starter-card:hover::before,
+[data-theme="hitel"] .starter-card:hover .starter-tag,
+[data-theme="hitel"] .starter-card:hover .starter-text {
+  color: #000000;
+  text-shadow: none;
+}
+[data-theme="hitel"] .starter-grid::after {
+  content: "선택할 번호를 클릭하거나 아래 GO> 입력창에 명령을 입력하세요 _";
+  display: block;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid #3377cc;
+  font-size: 12px;
+  color: #ffff55;
+  animation: hitelCursorBlink 1.2s steps(2, start) infinite;
+}
+@keyframes hitelCursorBlink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.72; }
 }
 .sess-run-dot {
   width: 5px;

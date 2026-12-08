@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS skills (
     co_authors        TEXT NOT NULL DEFAULT '[]',
     security_warnings TEXT NOT NULL DEFAULT '[]',
     like_count        INTEGER NOT NULL DEFAULT 0,
+    use_count         INTEGER NOT NULL DEFAULT 0,
+    last_used_at      DATETIME DEFAULT NULL,
     created_at        DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at        DATETIME DEFAULT CURRENT_TIMESTAMP
 );
@@ -165,6 +167,101 @@ def _escape_like(val: str) -> str:
     return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+_QUERY_STOPWORDS = frozenset({
+    # Korean conversational / helper fillers
+    "안녕", "안녕하세요", "고마워", "감사", "감사합니다", "부탁", "부탁해", "부탁합니다",
+    "해줘", "해주세요", "알려줘", "알려주세요", "보여줘", "설명해줘", "정리해줘",
+    "확인해줘", "찾아줘", "만들어줘", "작성해줘", "어떻게", "무엇", "관련", "대한",
+    "있는지", "있어", "있나요", "없어", "그냥", "지금", "여기", "이거", "저거", "이것",
+    "좀", "한번", "다시", "계속", "먼저", "다음", "현재", "파일", "내용", "결과",
+    "스킬", "작업", "문제", "진행", "사용", "방법", "기준", "기본", "요약",
+    # English common stopwords
+    "the", "and", "for", "with", "that", "this", "from", "have", "what", "how",
+    "can", "you", "please", "help", "show", "tell", "make", "create", "check",
+    "about", "into", "when", "where", "which", "your", "file", "skill", "skills",
+    "default", "using", "used", "need", "want", "find",
+})
+
+_KO_PARTICLE_SUFFIXES = (
+    "에서는", "으로는", "에게는", "에서도", "으로서", "으로써",
+    "에서", "으로", "에게", "까지", "부터", "처럼", "보다", "하고", "이랑", "라는",
+    "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도", "만",
+)
+
+_TOKEN_EXTRACT_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._+-]{1,40}|[가-힣]{2,20}")
+
+
+def extract_query_terms(text: str, max_terms: int = 12) -> List[str]:
+    """Extract informative Korean/English/SPICE tokens for FTS5 and lightweight routing."""
+    if not text:
+        return []
+    raw_tokens = _TOKEN_EXTRACT_RE.findall(str(text))
+    terms: List[str] = []
+    seen: set = set()
+    for raw in raw_tokens:
+        tok = raw.strip("._+-").lower()
+        if len(tok) < 2:
+            continue
+        # Light Korean particle stripping (e.g. "수렴오류를" -> "수렴오류")
+        if re.fullmatch(r"[가-힣]+", tok) and len(tok) >= 3:
+            for suf in _KO_PARTICLE_SUFFIXES:
+                if tok.endswith(suf) and len(tok) - len(suf) >= 2:
+                    tok = tok[: -len(suf)]
+                    break
+        if len(tok) < 2 or tok in _QUERY_STOPWORDS or tok.isdigit():
+            continue
+        if tok in seen:
+            continue
+        seen.add(tok)
+        terms.append(tok)
+        if len(terms) >= max_terms:
+            break
+    return terms
+
+
+def score_text_against_terms(
+    terms: List[str],
+    *,
+    title: str = "",
+    description: str = "",
+    tags: Optional[List[str]] = None,
+    category: str = "",
+    content_md: str = "",
+) -> Tuple[float, List[str]]:
+    """Compute weighted keyword overlap score and matched terms (case-insensitive)."""
+    if not terms:
+        return 0.0, []
+    t_low = (title or "").lower()
+    d_low = (description or "").lower()
+    c_low = (category or "").lower()
+    tag_list = [str(x).lower() for x in (tags or []) if str(x).strip()]
+    tag_blob = " ".join(tag_list)
+    body_low = (content_md or "")[:8000].lower()
+
+    score = 0.0
+    matched: List[str] = []
+    for term in terms:
+        hit = False
+        if term in t_low:
+            score += 4.0
+            hit = True
+        if any(term == tg or term in tg for tg in tag_list) or term in tag_blob:
+            score += 3.0
+            hit = True
+        if c_low and c_low != "default" and (term == c_low or term in c_low):
+            score += 2.5
+            hit = True
+        if term in d_low:
+            score += 2.2
+            hit = True
+        if body_low and term in body_low:
+            score += 1.0
+            hit = True
+        if hit:
+            matched.append(term)
+    return score, matched
+
+
 class SkillDB:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
@@ -206,6 +303,8 @@ class SkillDB:
                 ("author_knox_id", "TEXT NOT NULL DEFAULT ''"),
                 ("co_authors", "TEXT NOT NULL DEFAULT '[]'"),
                 ("security_warnings", "TEXT NOT NULL DEFAULT '[]'"),
+                ("use_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_used_at", "DATETIME DEFAULT NULL"),
             ):
                 if col_name not in skill_cols:
                     conn.execute(f"ALTER TABLE skills ADD COLUMN {col_name} {col_def}")
@@ -278,6 +377,8 @@ class SkillDB:
             "co_authors": co_authors,
             "security_warnings": warnings,
             "like_count": row["like_count"],
+            "use_count": int(row["use_count"] or 0) if "use_count" in keys else 0,
+            "last_used_at": row["last_used_at"] if "last_used_at" in keys else None,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -702,11 +803,12 @@ class SkillDB:
         user_id: Optional[str] = None,
         knox_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        order_clause = (
-            "s.like_count DESC, s.created_at DESC, s.id DESC"
-            if sort == "popular"
-            else "s.created_at DESC, s.id DESC"
-        )
+        if sort == "popular":
+            order_clause = "s.like_count DESC, s.use_count DESC, s.created_at DESC, s.id DESC"
+        elif sort == "used":
+            order_clause = "s.use_count DESC, s.like_count DESC, s.updated_at DESC, s.id DESC"
+        else:
+            order_clause = "s.created_at DESC, s.id DESC"
         clean_tag = (tag or "").strip()
         clean_category = (category or "").strip()
         sql_limit = limit if (not clean_tag or self._has_json1) else max(limit * 3, 200)
@@ -773,6 +875,162 @@ class SkillDB:
         knox_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         return self.list_skills(sort="popular", limit=5, user_id=user_id, knox_id=knox_id)
+
+    def record_skill_use(self, skill_id: int) -> Optional[int]:
+        """Increment use_count and touch last_used_at when a Hub skill is actually loaded or installed."""
+        with self.connect(immediate=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE skills
+                SET use_count = COALESCE(use_count, 0) + 1,
+                    last_used_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (skill_id,),
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT use_count FROM skills WHERE id = ?", (skill_id,)).fetchone()
+            return int(row["use_count"]) if row else None
+
+    def recommend_skills(
+        self,
+        query_text: str,
+        *,
+        limit: int = 4,
+        exclude_slugs: Optional[set] = None,
+        exclude_id: Optional[int] = None,
+        prefer_category: str = "",
+        only_category: str = "",
+        min_score: float = 2.0,
+    ) -> List[Dict[str, Any]]:
+        """Fast Pre-turn / Similarity matcher using SQLite FTS5 BM25 + weighted keyword scoring."""
+        terms = extract_query_terms(query_text, max_terms=12)
+        if not terms:
+            return []
+
+        excluded = {str(s).strip().lower() for s in (exclude_slugs or set()) if str(s).strip()}
+        pref_cat = (prefer_category or "").strip().lower()
+        strict_cat = (only_category or "").strip().lower()
+        cand_rows: List[sqlite3.Row] = []
+
+        with self.connect() as conn:
+            if self._has_fts5:
+                fts_terms = [re.sub(r'["\'*():^]', "", t) for t in terms]
+                fts_expr = " OR ".join(f'"{t}"*' for t in fts_terms if t)
+                if fts_expr:
+                    try:
+                        sql = """
+                            SELECT s.*
+                            FROM skills s
+                            JOIN skills_fts f ON s.id = f.rowid
+                            WHERE skills_fts MATCH ?
+                        """
+                        params: List[Any] = [fts_expr]
+                        if strict_cat:
+                            sql += " AND lower(s.category) = ?"
+                            params.append(strict_cat)
+                        sql += " ORDER BY bm25(skills_fts, 4.0, 2.5, 3.0, 1.0) ASC LIMIT 30"
+                        cand_rows = conn.execute(sql, params).fetchall()
+                    except sqlite3.OperationalError:
+                        cand_rows = []
+
+            if not cand_rows:
+                # Fallback for Korean partial compounds or non-FTS5 RHEL 8 builds
+                like_conds: List[str] = []
+                params = []
+                for t in terms[:8]:
+                    pat = f"%{_escape_like(t)}%"
+                    like_conds.append(
+                        "(lower(s.title) LIKE ? ESCAPE '\\' "
+                        "OR lower(s.description) LIKE ? ESCAPE '\\' "
+                        "OR lower(s.tags) LIKE ? ESCAPE '\\' "
+                        "OR lower(s.category) LIKE ? ESCAPE '\\' "
+                        "OR lower(s.content_md) LIKE ? ESCAPE '\\')"
+                    )
+                    params.extend([pat, pat, pat, pat, pat])
+                if like_conds:
+                    sql = f"SELECT s.* FROM skills s WHERE ({' OR '.join(like_conds)})"
+                    if strict_cat:
+                        sql += " AND lower(s.category) = ?"
+                        params.append(strict_cat)
+                    sql += " LIMIT 40"
+                    cand_rows = conn.execute(sql, params).fetchall()
+
+        scored: List[Tuple[float, Dict[str, Any]]] = []
+        for row in cand_rows:
+            if exclude_id is not None and int(row["id"]) == int(exclude_id):
+                continue
+            slug = str(row["slug"] or "")
+            if slug.lower() in excluded:
+                continue
+            item = self._row_to_dict(row)
+            if strict_cat and item["category"].lower() != strict_cat:
+                continue
+            text_score, matched = score_text_against_terms(
+                terms,
+                title=item["title"],
+                description=item["description"],
+                tags=item["tags"],
+                category=item["category"],
+                content_md=item["content_md"],
+            )
+            if text_score < min_score or not matched:
+                continue
+            # Modest quality boost (only for actually matched skills)
+            quality_boost = min(int(item.get("like_count") or 0), 20) * 0.08 + min(int(item.get("use_count") or 0), 50) * 0.04
+            cat_boost = 1.2 if (pref_cat and pref_cat != "default" and item["category"].lower() == pref_cat) else 0.0
+            total_score = round(text_score + quality_boost + cat_boost, 2)
+            scored.append(
+                (
+                    total_score,
+                    {
+                        "id": item["id"],
+                        "slug": item["slug"],
+                        "title": item["title"],
+                        "category": item["category"],
+                        "version": item["version"],
+                        "description": item["description"],
+                        "tags": item["tags"],
+                        "author": item["author"],
+                        "author_os_user": item.get("author_os_user", ""),
+                        "co_authors": item.get("co_authors", []),
+                        "like_count": item["like_count"],
+                        "use_count": item["use_count"],
+                        "last_used_at": item["last_used_at"],
+                        "matched_terms": matched[:5],
+                        "score": total_score,
+                    },
+                )
+            )
+
+        scored.sort(key=lambda pair: (-pair[0], -pair[1]["use_count"], -pair[1]["like_count"], -pair[1]["id"]))
+        return [entry for _, entry in scored[:limit]]
+
+    def find_similar_skills(
+        self,
+        *,
+        title: str = "",
+        description: str = "",
+        tags: Optional[List[str]] = None,
+        content_md: str = "",
+        category: str = "",
+        exclude_id: Optional[int] = None,
+        limit: int = 3,
+    ) -> List[Dict[str, Any]]:
+        """Find existing Hub skills similar to a draft within the SAME category/Tech only."""
+        tag_str = " ".join(str(t) for t in (tags or []) if str(t).strip())
+        combined = "\n".join(
+            part for part in (title, title, tag_str, description, (content_md or "")[:1000]) if part and str(part).strip()
+        )
+        strict_cat = normalize_category(category)
+        return self.recommend_skills(
+            combined,
+            limit=limit,
+            exclude_id=exclude_id,
+            only_category=strict_cat,
+            min_score=3.0,
+        )
 
     def toggle_like(
         self,

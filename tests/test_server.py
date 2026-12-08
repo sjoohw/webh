@@ -1696,6 +1696,165 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertIn('LOCAL_ENV_SCRIPT="/opt/lsf/conf/profile.lsf"', l_res.text)
         self.assertIn("bjobs", l_res.text)
 
+    def test_skill_auto_routing_usage_ranking_catalog_cap_and_similarity(self):
+        # 1) Seed 2 Hub skills
+        s_conv = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "alice", "X-Knox-Id": "alice.kim"},
+            json={
+                "slug": "hspice-timestep-fix",
+                "title": "HSPICE Transient Timestep 수렴 오류 해결",
+                "description": "timestep too small 수렴 실패 시 .option GEAR 및 GMIN 조정 절차",
+                "category": "Default",
+                "tags": ["hspice", "timestep", "convergence"],
+                "content_md": "# Timestep Fix\nUse .option method=gear gmin=1e-11",
+            },
+        ).json()
+        s_snm = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "bob", "X-Knox-Id": "bob.lee"},
+            json={
+                "slug": "sram-butterfly-snm",
+                "title": "SRAM 6T Butterfly Curve SNM 측정",
+                "description": "6T bitcell read/hold SNM butterfly curve 측정 및 플롯 가이드",
+                "category": "TECH_A",
+                "tags": ["sram", "snm", "butterfly"],
+                "content_md": "# SRAM SNM\nMeasure static noise margin via DC sweep",
+            },
+        ).json()
+
+        # 2) Pre-turn auto-routing injects matching Hub skill hint (and skips irrelevant chit-chat)
+        self.fake_llm.scripted_responses = [
+            {"role": "assistant", "content": "ok"},
+            {"role": "assistant", "content": "hi"},
+        ]
+        r_match = self.client.post(
+            "/api/chat/turn",
+            json={"messages": [{"role": "user", "content": "HSPICE transient에서 timestep too small 수렴 오류가 나요"}]},
+        )
+        self.assertEqual(r_match.status_code, 200)
+        sys_prompt_match = self.fake_llm.calls[-1]["messages"][0]["content"]
+        self.assertIn("Skill Hub 추천 (Auto-Routing", sys_prompt_match)
+        self.assertIn(f"[id={s_conv['id']}]", sys_prompt_match)
+        self.assertNotIn(f"[id={s_snm['id']}]", sys_prompt_match)
+
+        # Irrelevant greeting -> NO Auto-Routing noise
+        r_greet = self.client.post(
+            "/api/chat/turn",
+            json={"messages": [{"role": "user", "content": "안녕하세요 고마워요"}]},
+        )
+        self.assertEqual(r_greet.status_code, 200)
+        sys_prompt_greet = self.fake_llm.calls[-1]["messages"][0]["content"]
+        self.assertNotIn("Skill Hub 추천 (Auto-Routing", sys_prompt_greet)
+
+        # 3) Already-installed local skill with same slug is excluded from Auto-Routing duplicates
+        self.fake_llm.scripted_responses = [{"role": "assistant", "content": "ok"}]
+        self.client.post(
+            "/api/chat/turn",
+            json={
+                "messages": [{"role": "user", "content": "timestep too small 해결해줘"}],
+                "local_skills": [
+                    {"slug": "hspice-timestep-fix", "title": "Timestep Fix", "description": "local copy"}
+                ],
+            },
+        )
+        sys_prompt_dedup = self.fake_llm.calls[-1]["messages"][0]["content"]
+        self.assertNotIn(f"[id={s_conv['id']}]", sys_prompt_dedup)
+
+        # 4) Catalog cap (>25 local skills): prioritizes query-matching local skill into top 25 + overflow note
+        many_locals = [
+            {"slug": f"misc-skill-{i:02d}", "title": f"Misc Skill {i:02d}", "description": "일반 절차"}
+            for i in range(29)
+        ] + [
+            {"slug": "deep-snm-target", "title": "Butterfly SNM Target", "description": "SRAM SNM 전용 분석"}
+        ]
+        self.fake_llm.scripted_responses = [{"role": "assistant", "content": "ok"}]
+        self.client.post(
+            "/api/chat/turn",
+            json={
+                "messages": [{"role": "user", "content": "SRAM butterfly SNM 측정해줘"}],
+                "local_skills": many_locals,
+            },
+        )
+        sys_prompt_cap = self.fake_llm.calls[-1]["messages"][0]["content"]
+        self.assertIn("`deep-snm-target`", sys_prompt_cap)
+        self.assertIn("로컬 스킬 총 30개 중", sys_prompt_cap)
+
+        # 5) Usage tracking: POST /use + LLM get_hub_skill increment use_count & sort=used orders properly
+        u1 = self.client.post(f"/api/skills/{s_snm['id']}/use")
+        self.assertEqual(u1.status_code, 200)
+        self.assertEqual(u1.json()["use_count"], 1)
+        u2 = self.client.post(f"/api/skills/{s_snm['id']}/use")
+        self.assertEqual(u2.json()["use_count"], 2)
+
+        # LLM calling get_hub_skill also increments use_count automatically
+        self.fake_llm.scripted_responses = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_use_1",
+                        "type": "function",
+                        "function": {"name": "get_hub_skill", "arguments": json.dumps({"skill_id": s_conv["id"]})},
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "적용 완료"},
+        ]
+        self.client.post(
+            "/api/chat/turn",
+            json={"messages": [{"role": "user", "content": "timestep 스킬 읽어줘"}]},
+        )
+        used_list = self.client.get("/api/skills?sort=used").json()["items"]
+        self.assertEqual(used_list[0]["id"], s_snm["id"])
+        self.assertEqual(used_list[0]["use_count"], 2)
+        self.assertEqual(used_list[1]["id"], s_conv["id"])
+        self.assertEqual(used_list[1]["use_count"], 1)
+
+        # 6) Similarity / duplicate guard endpoint (POST /api/skills/similar)
+        sim_res = self.client.post(
+            "/api/skills/similar",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "title": "HSPICE timestep 수렴 에러 정리",
+                "description": "transient timestep too small 해결법",
+                "tags": ["hspice", "timestep"],
+                "category": "Default",
+            },
+        )
+        self.assertEqual(sim_res.status_code, 200)
+        sim_items = sim_res.json()["items"]
+        self.assertGreaterEqual(len(sim_items), 1)
+        self.assertEqual(sim_items[0]["id"], s_conv["id"])
+        self.assertTrue(sim_items[0]["can_edit"])
+
+        # exclude_id suppresses self-match
+        sim_excl = self.client.post(
+            "/api/skills/similar",
+            json={
+                "title": "HSPICE timestep 수렴 에러 정리",
+                "tags": ["hspice", "timestep"],
+                "category": "Default",
+                "exclude_id": s_conv["id"],
+            },
+        )
+        self.assertEqual(sim_excl.status_code, 200)
+        self.assertFalse(any(it["id"] == s_conv["id"] for it in sim_excl.json()["items"]))
+
+        # Different Tech category -> zero cross-Tech false-positive warnings!
+        sim_other_tech = self.client.post(
+            "/api/skills/similar",
+            json={
+                "title": "SRAM 6T Butterfly Curve SNM 측정",
+                "description": "6T bitcell read/hold SNM butterfly curve 측정 및 플롯 가이드",
+                "tags": ["sram", "snm", "butterfly"],
+                "category": "TECH_B",
+            },
+        )
+        self.assertEqual(sim_other_tech.status_code, 200)
+        self.assertEqual(sim_other_tech.json()["items"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

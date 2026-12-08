@@ -230,6 +230,16 @@ class ParseMdRequest(BaseModel):
     content_md: str = Field(..., min_length=1)
 
 
+class SimilarSkillsRequest(BaseModel):
+    title: str = ""
+    description: str = ""
+    tags: List[str] = Field(default_factory=list)
+    content_md: str = ""
+    category: str = ""
+    exclude_id: Optional[int] = None
+    limit: int = Field(default=3, ge=1, le=10)
+
+
 def _get_db(request: Request) -> SkillDB:
     return request.app.state.db
 
@@ -429,7 +439,7 @@ def list_skills(
     x_agent_user: Optional[str] = Header(default=None),
     x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    sort_mode = "popular" if sort == "popular" else "recent"
+    sort_mode = sort if sort in ("popular", "used", "recent") else "recent"
     db = _get_db(request)
     settings = _get_settings(request)
     items = db.list_skills(
@@ -474,6 +484,29 @@ def get_skill_categories(
 ) -> Dict[str, Any]:
     db = _get_db(request)
     return {"items": db.list_categories(limit=limit)}
+
+
+@router.post("/similar")
+def find_similar_skills(
+    request: Request,
+    payload: SimilarSkillsRequest,
+    x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Return existing Skill Hub entries similar to a draft before publishing (duplicate guard)."""
+    db = _get_db(request)
+    settings = _get_settings(request)
+    items = db.find_similar_skills(
+        title=payload.title,
+        description=payload.description,
+        tags=payload.tags,
+        content_md=payload.content_md,
+        category=payload.category,
+        exclude_id=payload.exclude_id,
+        limit=payload.limit,
+    )
+    _annotate_permissions(items, settings, x_agent_user, x_knox_id)
+    return {"items": items, "count": len(items)}
 
 
 @router.get("/defaults")
@@ -821,6 +854,19 @@ def download_skill_package(
             "Content-Disposition": f'attachment; filename="{ascii_name}.zip"; filename*=UTF-8\'\'{utf8_name}'
         },
     )
+
+
+@router.post("/{skill_id}/use")
+def record_skill_use(
+    request: Request,
+    skill_id: int,
+) -> Dict[str, Any]:
+    """Record a skill load/install usage event for usage-weighted ranking."""
+    db = _get_db(request)
+    new_count = db.record_skill_use(skill_id)
+    if new_count is None:
+        raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
+    return {"skill_id": skill_id, "use_count": new_count}
 
 
 @router.post("/{skill_id}/like")

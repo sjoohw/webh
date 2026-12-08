@@ -336,6 +336,7 @@
 
               <div class="segmented" role="group" aria-label="정렬 기준">
                 <button class="seg-btn active" data-sort="popular">인기순</button>
+                <button class="seg-btn" data-sort="used">많이 사용순</button>
                 <button class="seg-btn" data-sort="recent">최신순</button>
               </div>
 
@@ -657,6 +658,7 @@
             <span class="field-hint">선택 사항 · <code>.zip</code>을 올리거나 예제 코드(<code>.py</code>, <code>.sp</code>, <code>.sh</code> 등)를 추가할 수 있습니다. (ZIP 최대 2MB / 해제 총 5MB / 최대 50개)</span>
           </div>
         </div>
+        <div id="skSimilarBox" class="similar-skills-box hidden" role="status"></div>
         <div class="share-options">
           <label class="checkbox-label">
             <input id="skSaveLocal" type="checkbox" checked />
@@ -923,6 +925,7 @@
           </label>
           <div id="hubUploadMetaBox" class="hub-upload-meta hidden"></div>
           <div id="hubUploadUpdateBanner" class="hub-upload-update-banner hidden"></div>
+          <div id="hubUploadSimilarBox" class="similar-skills-box hidden" role="status"></div>
           <label class="form-row">
             <span>제목 (Title) <span class="req-mark">*</span></span>
             <input id="hubUploadTitle" type="text" placeholder="Skill Hub에 표시될 스킬 제목" maxlength="160" required />

@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from server.chat_runs import ChatRunManager
 from server.config import Settings
-from server.db import SkillDB
+from server.db import SkillDB, extract_query_terms, score_text_against_terms
 from server.default_skills import list_default_skills, read_default_skill
 from server.llm import LLMClient, LLMClientError
 
@@ -37,6 +37,9 @@ BROWSER_UI_TOOL_NAMES = {
 # Hardcoded context window & auto-compact thresholds
 MAX_CONTEXT_TOKENS = 256_000
 AUTO_COMPACT_TOKENS = 200_000
+# Progressive-disclosure catalog cap before switching to relevance-filtered subset
+MAX_INLINE_SKILLS = 25
+MAX_AUTO_ROUTED_HUB_SKILLS = 4
 
 # Mutating / execution tools excluded when Plan Mode is active
 PLAN_MODE_BLOCKED_EXACT = {
@@ -512,10 +515,54 @@ def _user_llm_headers(llm: Any, knox_id: str) -> Optional[Dict[str, str]]:
     return {"X-Knox-Id": knox_id} if knox_id else None
 
 
+def _extract_latest_user_query(messages: List[Dict[str, Any]]) -> str:
+    """Return the latest non-empty user turn text (stripped of noise) for Pre-turn skill routing."""
+    for m in reversed(messages or []):
+        if m.get("role") != "user":
+            continue
+        content = m.get("content")
+        if isinstance(content, str) and content.strip():
+            return content.strip()[:2000]
+        if isinstance(content, list):
+            parts = [
+                str(p.get("text", "")).strip()
+                for p in content
+                if isinstance(p, dict) and p.get("type") == "text" and p.get("text")
+            ]
+            joined = "\n".join(parts).strip()
+            if joined:
+                return joined[:2000]
+    return ""
+
+
+def _select_skills_with_cap(
+    items: List[Any],
+    query_terms: List[str],
+    *,
+    cap: int = MAX_INLINE_SKILLS,
+    getter: Callable[[Any], Tuple[str, str, str, List[str]]],
+) -> Tuple[List[Any], int]:
+    """Keep all items when <= cap; otherwise prioritize query-relevant skills up to cap."""
+    total = len(items)
+    if total <= cap:
+        return items, 0
+    if not query_terms:
+        return items[:cap], total - cap
+    scored: List[Tuple[float, int, Any]] = []
+    for idx, it in enumerate(items):
+        title, desc, cat, tags = getter(it)
+        sc, _ = score_text_against_terms(query_terms, title=title, description=desc, category=cat, tags=tags)
+        scored.append((sc, idx, it))
+    scored.sort(key=lambda tup: (-tup[0], tup[1]))
+    chosen = [tup[2] for tup in scored[:cap]]
+    return chosen, total - len(chosen)
+
+
 def _build_system_prompt(
     payload: ChatTurnRequest,
     knox_id: str = "",
     active_defaults: Optional[List[Dict[str, Any]]] = None,
+    db: Optional[SkillDB] = None,
 ) -> str:
     lines = [
         "당신은 DVC/SRAM2 HSPICE 및 사내 엔지니어링 워크플로우를 지원하는 LLM 에이전트입니다.",
@@ -554,12 +601,30 @@ def _build_system_prompt(
         "4. `Library path`, `Version`이 미언급된 경우, 표와 안내 문구에 각각 **`spicex` 경로 사용**, **Customer code 없이 `spicex` 기준 `eng`가 붙지 않은 최신 Official 버전 사용**임을 명시적으로 통보하세요. (모든 필수 항목이 갖춰져 바로 작업을 시작할 때도 미언급 기본값 적용 사항은 반드시 통보하세요.)",
     ]
 
+    latest_user_query = _extract_latest_user_query(payload.messages)
+    query_terms = extract_query_terms(latest_user_query, max_terms=12)
+    visible_skill_slugs: set = set()
+    if payload.explicit_skill and payload.explicit_skill.slug:
+        visible_skill_slugs.add(payload.explicit_skill.slug.strip().lower())
+
     if active_defaults:
+        shown_defaults, omitted_defaults = _select_skills_with_cap(
+            active_defaults,
+            query_terms,
+            cap=MAX_INLINE_SKILLS,
+            getter=lambda sk: (
+                sk.get("title") or sk.get("slug") or "",
+                sk.get("description") or "",
+                sk.get("category") or "Default",
+                sk.get("tags") or [],
+            ),
+        )
         lines.append("\n## 서버 제공 스킬 (카테고리별 활성화 · Progressive Disclosure)")
         lines.append(
             "아래 활성화된 스킬 중 현재 작업과 관련이 있으면 스스로 `load_skill(slug)` 툴을 호출해 본문을 읽고 절차를 따르세요:"
         )
-        for sk in active_defaults:
+        for sk in shown_defaults:
+            visible_skill_slugs.add(str(sk.get("slug") or "").strip().lower())
             desc = sk.get("description") or sk.get("title") or sk["slug"]
             cat = sk.get("category") or "Default"
             fpaths = [f["path"] for f in (sk.get("files") or []) if isinstance(f, dict) and f.get("path")]
@@ -571,13 +636,24 @@ def _build_system_prompt(
                 )
             else:
                 lines.append(f"- `{sk['slug']}` [{cat}]: {desc}")
+        if omitted_defaults > 0:
+            lines.append(
+                f"*(활성 서버 스킬 총 {len(active_defaults)}개 중 현재 질문과 관련성 높은 상위 {len(shown_defaults)}개만 표시되었습니다.)*"
+            )
 
     if payload.local_skills:
+        shown_locals, omitted_locals = _select_skills_with_cap(
+            list(payload.local_skills),
+            query_terms,
+            cap=MAX_INLINE_SKILLS,
+            getter=lambda sk: (sk.title or sk.slug, sk.description or "", "", []),
+        )
         lines.append("\n## 사용자 PC에 설치된 로컬 스킬 목록 (Progressive Disclosure)")
         lines.append(
             "아래 스킬 중 현재 작업과 관련이 있으면 스스로 `load_skill(slug)` 툴을 호출해 본문을 읽고 절차를 따르세요:"
         )
-        for sk in payload.local_skills:
+        for sk in shown_locals:
+            visible_skill_slugs.add(str(sk.slug or "").strip().lower())
             desc = sk.description or sk.title
             if sk.files:
                 preview_files = ", ".join(sk.files[:6])
@@ -587,6 +663,36 @@ def _build_system_prompt(
                 )
             else:
                 lines.append(f"- `{sk.slug}`: {desc}")
+        if omitted_locals > 0:
+            lines.append(
+                f"*(로컬 스킬 총 {len(payload.local_skills)}개 중 현재 질문과 관련성 높은 상위 {len(shown_locals)}개만 표시되었습니다.)*"
+            )
+
+    if db is not None and latest_user_query and query_terms:
+        try:
+            recommended = db.recommend_skills(
+                latest_user_query,
+                limit=MAX_AUTO_ROUTED_HUB_SKILLS,
+                exclude_slugs=visible_skill_slugs,
+            )
+        except Exception:
+            recommended = []
+        if recommended:
+            lines.append("\n## 현재 질문과 관련성이 높은 Skill Hub 추천 (Auto-Routing · Progressive Disclosure)")
+            lines.append(
+                "아래 Skill Hub 스킬이 현재 질문 키워드와 자동 매칭되었습니다. 작업에 실제로 도움이 될 때만 `get_hub_skill(skill_id)`로 본문을 읽어 참고하세요 (관련이 약하면 무시해도 됩니다):"
+            )
+            for r in recommended:
+                meta_parts = [f"v{r.get('version', '1.0')}"]
+                if r.get("like_count"):
+                    meta_parts.append(f"좋아요 {r['like_count']}")
+                if r.get("use_count"):
+                    meta_parts.append(f"사용 {r['use_count']}회")
+                if r.get("matched_terms"):
+                    meta_parts.append(f"매칭: {', '.join(r['matched_terms'][:4])}")
+                lines.append(
+                    f"- [id={r['id']}] `{r['slug']}` [{r.get('category', 'Default')}] {r['title']}: {r['description']} ({' · '.join(meta_parts)})"
+                )
 
     if payload.mcp_tools:
         servers = sorted({t.server for t in payload.mcp_tools if t.server})
@@ -647,10 +753,12 @@ def _execute_server_tool(
                 "slug": it["slug"],
                 "title": it["title"],
                 "category": it.get("category", "Default"),
+                "version": it.get("version", "1.0"),
                 "description": it["description"],
                 "tags": it["tags"],
                 "author": it["author"],
                 "like_count": it["like_count"],
+                "use_count": it.get("use_count", 0),
             }
             for it in items
         ]
@@ -664,6 +772,12 @@ def _execute_server_tool(
         item = db.get_skill(skill_id)
         if not item:
             return json.dumps({"error": f"skill_id={skill_id} 스킬을 찾을 수 없습니다."}, ensure_ascii=False)
+        try:
+            new_use = db.record_skill_use(skill_id)
+            if new_use is not None:
+                item["use_count"] = new_use
+        except Exception:
+            pass
         return json.dumps(item, ensure_ascii=False)
 
     return json.dumps({"error": f"알 수 없는 서버 툴: {name}"}, ensure_ascii=False)
@@ -707,6 +821,10 @@ def _partition_tool_calls(
                     (tc, json.dumps({"error": f"skill_id={skill_id} 스킬을 Hub에서 찾을 수 없습니다."}, ensure_ascii=False))
                 )
                 continue
+            try:
+                db.record_skill_use(skill_id)
+            except Exception:
+                pass
             # Forward resolved skill payload (including companion files) to browser so harness saves via skill.save
             local_calls.append(
                 {
@@ -749,9 +867,10 @@ def chat_context_info(
 ) -> Dict[str, Any]:
     """Return estimated token breakdown for /context inspection and auto-compact decision."""
     settings = request.app.state.settings
+    db: SkillDB = request.app.state.db
     knox_id = (payload.knox_id or x_knox_id or "").strip()
     active_defaults = _resolve_active_default_skills(settings, payload)
-    sys_prompt = _build_system_prompt(payload, knox_id, active_defaults=active_defaults)
+    sys_prompt = _build_system_prompt(payload, knox_id, active_defaults=active_defaults, db=db)
     active_tools = _build_active_tools(payload, active_defaults=active_defaults)
     return _compute_context_breakdown(sys_prompt, active_tools, payload.messages)
 
@@ -907,7 +1026,7 @@ async def chat_turn(
 
     system_msg = {
         "role": "system",
-        "content": _build_system_prompt(payload, knox_id, active_defaults=active_defaults),
+        "content": _build_system_prompt(payload, knox_id, active_defaults=active_defaults, db=db),
     }
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
 
@@ -1015,7 +1134,7 @@ async def chat_stream(
 
     system_msg = {
         "role": "system",
-        "content": _build_system_prompt(payload, knox_id, active_defaults=active_defaults),
+        "content": _build_system_prompt(payload, knox_id, active_defaults=active_defaults, db=db),
     }
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
 
@@ -1206,7 +1325,7 @@ async def _execute_background_chat_hop(
 
     system_msg = {
         "role": "system",
-        "content": _build_system_prompt(payload, knox_id, active_defaults=active_defaults),
+        "content": _build_system_prompt(payload, knox_id, active_defaults=active_defaults, db=db),
     }
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
     active_tools = _build_active_tools(payload, active_defaults=active_defaults)

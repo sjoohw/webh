@@ -3638,6 +3638,8 @@
       const catBadge = `<button type="button" class="cat-badge${catName === "Default" ? " is-default" : ""}" data-cat="${escapeHtml(catName)}" title="카테고리 필터">${escapeHtml(catName)}</button>`;
       const hubVer = normalizeVersionClient(sk.version || "1.0");
       const verBadge = `<span class="ver-badge">v${escapeHtml(hubVer)}</span>`;
+      const useCount = Number(sk.use_count || 0);
+      const useBadge = useCount > 0 ? `<span class="use-badge" title="LLM 로드 · 설치 누적 ${useCount}회">사용 ${useCount}</span>` : "";
       const pkgBadge = sk.file_count > 0 ? `<span class="file-badge">ZIP · +${sk.file_count} 파일</span>` : "";
       const warns = Array.isArray(sk.security_warnings) ? sk.security_warnings : [];
       const warnBadge = warns.length
@@ -3669,6 +3671,7 @@
               ${catBadge}
               <span class="skill-slug-sub">/${escapeHtml(sk.slug)}</span>
               ${verBadge}
+              ${useBadge}
               ${pkgBadge}
               ${warnBadge}
             </div>
@@ -3838,6 +3841,21 @@
     }
   }
 
+  function recordHubSkillUse(skillId) {
+    if (!skillId) return;
+    fetch(`/api/skills/${skillId}/use`, {
+      method: "POST",
+      headers: apiHeaders(),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!data || typeof data.use_count !== "number") return;
+        const hit = (state.hubSkills || []).find((s) => s.id === skillId);
+        if (hit) hit.use_count = data.use_count;
+      })
+      .catch(() => {});
+  }
+
   async function installHubSkillToLocal(sk) {
     const hasFiles = (sk.file_count || 0) > 0;
     const hubVer = normalizeVersionClient(sk.version || "1.0");
@@ -3865,6 +3883,7 @@
           setLocalSkillCategory(targetSlug, full.category || sk.category || "Default");
           setLocalSkillVersion(targetSlug, finalVer);
           await relay.saveLocalSkill(targetSlug, full.content_md, filesPayload);
+          recordHubSkillUse(sk.id);
           renderDefaultSkills();
           renderHubCards();
           renderTop5();
@@ -3881,6 +3900,7 @@
         setLocalSkillCategory(targetSlug, sk.category || "Default");
         setLocalSkillVersion(targetSlug, hubVer);
         await relay.saveLocalSkill(targetSlug, sk.content_md);
+        recordHubSkillUse(sk.id);
         renderDefaultSkills();
         renderHubCards();
         renderTop5();
@@ -7371,6 +7391,168 @@
     });
   }
 
+  let similarCheckSeq = 0;
+  let skSimilarTimer = null;
+  let hubUploadSimilarTimer = null;
+
+  function clearSimilarBox(boxId) {
+    const el = $(boxId);
+    if (!el) return;
+    el.classList.add("hidden");
+    el.innerHTML = "";
+  }
+
+  async function checkSimilarHubSkills(boxId, draft, { onSelectUpdate = null } = {}) {
+    const box = $(boxId);
+    if (!box) return;
+    const title = String(draft?.title || "").trim();
+    const description = String(draft?.description || "").trim();
+    const tags = Array.isArray(draft?.tags) ? draft.tags : [];
+    const content_md = String(draft?.content_md || "").slice(0, 1200);
+    const category = String(draft?.category || "").trim();
+    if (!title && !description && !tags.length) {
+      clearSimilarBox(boxId);
+      return;
+    }
+
+    const reqId = ++similarCheckSeq;
+    try {
+      const res = await fetch("/api/skills/similar", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          title,
+          description,
+          tags,
+          content_md,
+          category,
+          exclude_id: draft?.exclude_id || null,
+          limit: 3,
+        }),
+      });
+      if (!res.ok || reqId !== similarCheckSeq) return;
+      const data = await res.json();
+      if (reqId !== similarCheckSeq) return;
+      const items = Array.isArray(data?.items) ? data.items : [];
+      if (!items.length) {
+        clearSimilarBox(boxId);
+        return;
+      }
+
+      const catLabel = category || "Default";
+      box.innerHTML = `
+        <div class="similar-skills-head">⚠ 같은 카테고리 [${escapeHtml(catLabel)}]에 유사한 기존 스킬이 ${items.length}개 있습니다 (참고용 · 그대로 저장 가능)</div>
+        <ul class="similar-skills-list"></ul>
+      `;
+      const ul = box.querySelector(".similar-skills-list");
+      items.forEach((it) => {
+        const li = document.createElement("li");
+        li.className = "similar-skill-row";
+        const useTxt = Number(it.use_count || 0) > 0 ? ` · 사용 ${it.use_count}회` : "";
+        const matchTxt = Array.isArray(it.matched_terms) && it.matched_terms.length
+          ? ` · 매칭: ${it.matched_terms.slice(0, 3).join(", ")}`
+          : "";
+        li.innerHTML = `
+          <div class="similar-skill-info">
+            <div class="similar-skill-title" title="${escapeHtml(it.title)}">[${escapeHtml(it.category || "Default")}] ${escapeHtml(it.title)} <span class="ver-badge">v${escapeHtml(normalizeVersionClient(it.version || "1.0"))}</span></div>
+            <div class="similar-skill-meta">@${escapeHtml(it.author || "?")} · 좋아요 ${Number(it.like_count || 0)}${escapeHtml(useTxt)}${escapeHtml(matchTxt)}</div>
+          </div>
+          <div class="similar-skill-actions">
+            <button type="button" class="btn btn-xs sim-preview-btn">미리보기</button>
+            ${(it.can_edit || it.can_delete) && onSelectUpdate ? `<button type="button" class="btn btn-xs btn-primary sim-update-btn">이 스킬 업데이트</button>` : ""}
+          </div>
+        `;
+        li.querySelector(".sim-preview-btn").onclick = async () => {
+          try {
+            const r = await fetch(`/api/skills/${it.id}`, { headers: apiHeaders() });
+            if (r.ok) {
+              const full = await r.json();
+              openPreviewModal(full);
+            }
+          } catch (_) {}
+        };
+        const updBtn = li.querySelector(".sim-update-btn");
+        if (updBtn && onSelectUpdate) {
+          updBtn.onclick = async () => {
+            try {
+              const r = await fetch(`/api/skills/${it.id}`, { headers: apiHeaders() });
+              if (r.ok) {
+                const full = await r.json();
+                onSelectUpdate(full);
+              }
+            } catch (_) {}
+          };
+        }
+        ul.appendChild(li);
+      });
+      box.classList.remove("hidden");
+    } catch (_) {}
+  }
+
+  function scheduleEditorSimilarCheck() {
+    clearTimeout(skSimilarTimer);
+    if (state.editingHubSkillId) {
+      clearSimilarBox("skSimilarBox");
+      return;
+    }
+    skSimilarTimer = setTimeout(() => {
+      checkSimilarHubSkills(
+        "skSimilarBox",
+        {
+          title: $("skTitle")?.value || "",
+          description: $("skDesc")?.value || "",
+          category: $("skCategory")?.value || "",
+          tags: ($("skTags")?.value || "").split(",").map((s) => s.trim()).filter(Boolean),
+          content_md: $("skContent")?.value || "",
+        },
+        {
+          onSelectUpdate: (full) => {
+            openHubSkillEditor(full);
+            showToast(`기존 '${full.title}' 스킬 수정 모드로 전환했습니다.`);
+          },
+        }
+      );
+    }, 320);
+  }
+
+  function scheduleHubUploadSimilarCheck() {
+    clearTimeout(hubUploadSimilarTimer);
+    if (matchedHubSkillForUpload || !selectedUploadLocalSkill) {
+      clearSimilarBox("hubUploadSimilarBox");
+      return;
+    }
+    hubUploadSimilarTimer = setTimeout(() => {
+      if (matchedHubSkillForUpload || !selectedUploadLocalSkill) return;
+      checkSimilarHubSkills(
+        "hubUploadSimilarBox",
+        {
+          title: $("hubUploadTitle")?.value || selectedUploadLocalSkill.title || "",
+          description: selectedUploadLocalSkill.description || "",
+          category: selectedUploadLocalSkill.category || "",
+          tags: ($("hubUploadTags")?.value || "").split(",").map((s) => s.trim()).filter(Boolean),
+          content_md: selectedUploadLocalSkill.content_md || "",
+        },
+        {
+          onSelectUpdate: (full) => {
+            matchedHubSkillForUpload = full;
+            const updateBanner = $("hubUploadUpdateBanner");
+            const submitBtn = $("submitHubUploadBtn");
+            const curHubVer = normalizeVersionClient(full.version || "1.0");
+            const nextHubVer = bumpVersionClient(curHubVer);
+            if (updateBanner) {
+              updateBanner.innerHTML =
+                `🔄 기존 스킬 <strong>${escapeHtml(full.title)}</strong> (<code>/${escapeHtml(full.slug)}</code> · ` +
+                `현재 <strong>v${escapeHtml(curHubVer)}</strong> → 업데이트 시 <strong>v${escapeHtml(nextHubVer)}</strong>) 대상으로 전환되었습니다.`;
+              updateBanner.classList.remove("hidden");
+            }
+            if (submitBtn) submitBtn.textContent = `Skill Hub 업데이트 (v${nextHubVer})`;
+            clearSimilarBox("hubUploadSimilarBox");
+          },
+        }
+      );
+    }, 320);
+  }
+
   function openSkillEditor(data = {}, titleText = "스킬 편집 & 저장") {
     const isHubEdit = Boolean(data.isHubEdit && data.id);
     state.editingHubSkillId = isHubEdit ? data.id : null;
@@ -7411,7 +7593,11 @@
         }))
       : [];
     renderEditorFiles();
+    clearSimilarBox("skSimilarBox");
     openModal("skillModal");
+    if (!isHubEdit) {
+      scheduleEditorSimilarCheck();
+    }
   }
 
   async function addExtraFilesToEditor(fileList) {
@@ -7515,6 +7701,7 @@
       updateBanner.classList.add("hidden");
       updateBanner.innerHTML = "";
     }
+    clearSimilarBox("hubUploadSimilarBox");
     if (coInput) {
       coInput.value = "";
       coInput.readOnly = false;
@@ -7589,6 +7776,9 @@
           `현재 <strong>v${escapeHtml(curHubVer)}</strong> → 업데이트 시 <strong>v${escapeHtml(nextHubVer)}</strong> 자동 반영 · 부속 파일 포함)`;
         updateBanner.classList.remove("hidden");
         if (submitBtn) submitBtn.textContent = `Skill Hub 업데이트 (v${nextHubVer})`;
+        clearSimilarBox("hubUploadSimilarBox");
+      } else {
+        scheduleHubUploadSimilarCheck();
       }
     } catch (e) {
       metaBox.classList.add("hidden");
@@ -7616,6 +7806,7 @@
       updateBanner.classList.add("hidden");
       updateBanner.innerHTML = "";
     }
+    clearSimilarBox("hubUploadSimilarBox");
     submitBtn.textContent = "Skill Hub에 올리기";
     selectedUploadLocalSkill = null;
     matchedHubSkillForUpload = null;
@@ -8184,11 +8375,12 @@
     $("previewImageWrap")?.classList.add("hidden");
     $("previewContent").classList.remove("hidden");
     $("previewTitle").textContent = sk.title || sk.slug;
+    const useMeta = Number(sk.use_count || 0) > 0 ? ` · 사용 ${sk.use_count}회` : "";
     $("previewMeta").textContent = sk.isDefault
       ? `서버 제공 스킬 [${sk.category || "Default"}] · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
       : sk.isLocal
         ? `로컬 스킬 [${sk.category || "Default"}] · ${verText} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
-        : `[${sk.category || "Default"}] · ${verText} · 등록자 @${sk.author}${coAuthorMeta} · 좋아요 ${sk.like_count} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`;
+        : `[${sk.category || "Default"}] · ${verText} · 등록자 @${sk.author}${coAuthorMeta} · 좋아요 ${sk.like_count}${useMeta} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`;
     $("previewContent").textContent = sk.content_md || "";
     const warnEl = $("previewSecurityWarn");
     const warns = Array.isArray(sk.security_warnings) ? sk.security_warnings : [];
@@ -8549,6 +8741,11 @@
   $("saveSkillBtn").onclick = saveSkillFromModal;
   $("newSkillBtn").onclick = openUploadHubSkillModal;
   $("hubUploadSkillSelect").onchange = (e) => loadSelectedLocalSkillForHubUpload(e.target.value);
+  $("hubUploadTitle")?.addEventListener("input", scheduleHubUploadSimilarCheck);
+  $("hubUploadTags")?.addEventListener("input", scheduleHubUploadSimilarCheck);
+  ["skTitle", "skDesc", "skCategory", "skTags"].forEach((id) => {
+    $(id)?.addEventListener("input", scheduleEditorSimilarCheck);
+  });
   $("uploadHubSkillForm").addEventListener("submit", submitLocalSkillToHub);
   $("skLoadZipBtn").onclick = () => $("skZipLoadInput").click();
   $("skZipLoadInput").onchange = (e) => {

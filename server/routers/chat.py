@@ -959,6 +959,8 @@ async def chat_stream(
                     ):
                         if ev.get("type") == "delta":
                             yield _sse("delta", {"content": ev.get("content", "")})
+                        elif ev.get("type") == "reasoning":
+                            yield _sse("reasoning", {"content": ev.get("content", "")})
                         elif ev.get("type") == "status":
                             yield _sse("status", {"stage": "thinking", "label": ev.get("label", "사내 LLM 추론 중...")})
                         elif ev.get("type") == "usage":
@@ -972,6 +974,9 @@ async def chat_stream(
                         extra_headers=extra_headers,
                         model_id=payload.model,
                     )
+                    reasoning_full = assistant_msg.get("reasoning_content") or assistant_msg.get("reasoning")
+                    if reasoning_full:
+                        yield _sse("reasoning", {"content": reasoning_full})
                     if assistant_msg.get("content"):
                         yield _sse("delta", {"content": assistant_msg["content"]})
             except LLMClientError as exc:
@@ -1056,6 +1061,19 @@ async def chat_stream(
                 )
                 return
 
+            server_tool_names = [
+                (tc.get("function") or {}).get("name", "")
+                for tc in server_calls
+                if (tc.get("function") or {}).get("name")
+            ]
+            yield _sse(
+                "step_end",
+                {
+                    "tools": server_tool_names,
+                    "narration": (assistant_msg.get("content") or "").strip(),
+                },
+            )
+
         yield _sse(
             "done",
             {
@@ -1130,6 +1148,8 @@ async def _execute_background_chat_hop(
                 ):
                     if ev.get("type") == "delta":
                         await emit("delta", {"content": ev.get("content", "")})
+                    elif ev.get("type") == "reasoning":
+                        await emit("reasoning", {"content": ev.get("content", "")})
                     elif ev.get("type") == "status":
                         await emit("status", {"stage": "thinking", "label": ev.get("label", "사내 LLM 추론 중...")})
                     elif ev.get("type") == "usage":
@@ -1143,6 +1163,9 @@ async def _execute_background_chat_hop(
                     extra_headers=extra_headers,
                     model_id=payload.model,
                 )
+                reasoning_full = assistant_msg.get("reasoning_content") or assistant_msg.get("reasoning")
+                if reasoning_full:
+                    await emit("reasoning", {"content": reasoning_full})
                 if assistant_msg.get("content"):
                     await emit("delta", {"content": assistant_msg["content"]})
         except LLMClientError as exc:
@@ -1226,6 +1249,19 @@ async def _execute_background_chat_hop(
                 },
             )
             return
+
+        server_tool_names = [
+            (tc.get("function") or {}).get("name", "")
+            for tc in server_calls
+            if (tc.get("function") or {}).get("name")
+        ]
+        await emit(
+            "step_end",
+            {
+                "tools": server_tool_names,
+                "narration": (assistant_msg.get("content") or "").strip(),
+            },
+        )
 
     await emit(
         "done",

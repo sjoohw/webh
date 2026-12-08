@@ -156,6 +156,9 @@ class LLMClient:
                         if not choices:
                             raise LLMClientError("LLM 응답에 choices가 비어 있습니다.")
                         msg = choices[0].get("message", {})
+                        reasoning_full = msg.get("reasoning_content") or msg.get("reasoning")
+                        if reasoning_full:
+                            yield {"type": "reasoning", "content": reasoning_full}
                         if msg.get("content"):
                             yield {"type": "delta", "content": msg["content"]}
                         if isinstance(data.get("usage"), dict):
@@ -190,15 +193,17 @@ class LLMClient:
                         delta = choices[0].get("delta") or {}
 
                         text_delta = delta.get("content")
-                        if text_delta:
-                            content_parts.append(text_delta)
-                            last_keepalive = time.monotonic()
-                            yield {"type": "delta", "content": text_delta}
-                        elif delta.get("reasoning_content") or delta.get("reasoning"):
+                        reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning")
+                        if reasoning_delta:
+                            yield {"type": "reasoning", "content": reasoning_delta}
                             now = time.monotonic()
                             if now - last_keepalive >= 2.0:
                                 last_keepalive = now
                                 yield {"type": "status", "label": "사내 LLM 심층 추론 중..."}
+                        if text_delta:
+                            content_parts.append(text_delta)
+                            last_keepalive = time.monotonic()
+                            yield {"type": "delta", "content": text_delta}
 
                         for tc_delta in delta.get("tool_calls") or []:
                             idx = int(tc_delta.get("index", 0))

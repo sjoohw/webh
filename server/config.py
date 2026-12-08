@@ -9,7 +9,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-WEB_UI_VERSION = "1.6.1"
+WEB_UI_VERSION = "1.6.2"
+
+
+def _parse_positive_int(raw: Optional[str], default: int, *, min_val: int = 1, max_val: int = 500) -> int:
+    try:
+        val = int(str(raw or "").strip())
+    except (TypeError, ValueError):
+        return default
+    return max(min_val, min(max_val, val))
 
 
 def _detect_git_short_sha() -> str:
@@ -187,7 +195,10 @@ class Settings:
         default_factory=lambda: os.getenv("SERVER_PUBLIC_URL", "").rstrip("/")
     )
     max_server_tool_hops: int = field(
-        default_factory=lambda: int(os.getenv("MAX_SERVER_TOOL_HOPS", "10"))
+        default_factory=lambda: _parse_positive_int(os.getenv("MAX_SERVER_TOOL_HOPS"), 10, min_val=1, max_val=200)
+    )
+    max_local_tool_hops: int = field(
+        default_factory=lambda: _parse_positive_int(os.getenv("MAX_LOCAL_TOOL_HOPS"), 40, min_val=1, max_val=500)
     )
 
     # Skill ZIP package upload limits (safe defaults for ~100 users / ~10 concurrent)

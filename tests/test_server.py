@@ -58,6 +58,8 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual(cfg["agent_scheme"], "webhagent")
         self.assertEqual(cfg["server_url"], "https://webh.internal")
         self.assertIsInstance(cfg["job_monitor_filters"], list)
+        self.assertEqual(cfg["max_local_tool_hops"], 40)
+        self.assertEqual(cfg["max_server_tool_hops"], 10)
 
         from server.config import _parse_token_list
         self.assertEqual(_parse_token_list("sim_short sim_med, sim_long"), ["sim_short", "sim_med", "sim_long"])
@@ -1256,8 +1258,8 @@ class TestWebHarnessPlatform(unittest.TestCase):
         # 1) /api/health and /api/config expose web_ui_version and git_commit
         health = self.client.get("/api/health").json()
         cfg = self.client.get("/api/config").json()
-        self.assertEqual(health["web_ui_version"], "1.6.1")
-        self.assertEqual(cfg["web_ui_version"], "1.6.1")
+        self.assertEqual(health["web_ui_version"], "1.6.2")
+        self.assertEqual(cfg["web_ui_version"], "1.6.2")
         self.assertIn("git_commit", health)
         self.assertIn("git_commit", cfg)
 
@@ -1492,6 +1494,74 @@ class TestWebHarnessPlatform(unittest.TestCase):
             ).status_code,
             200,
         )
+
+    def test_reasoning_and_step_end_sse_events(self):
+        # Step 1: reasoning + server tool call (search_skill_hub), Step 2: reasoning + final answer
+        self.fake_llm.scripted_responses = [
+            {
+                "role": "assistant",
+                "reasoning_content": "먼저 Skill Hub에서 관련 수렴 가이드를 찾아보겠습니다.",
+                "content": "관련 스킬을 검색하겠습니다.",
+                "tool_calls": [
+                    {
+                        "id": "call_cot_1",
+                        "type": "function",
+                        "function": {"name": "search_skill_hub", "arguments": json.dumps({"query": "convergence"})},
+                    }
+                ],
+            },
+            {
+                "role": "assistant",
+                "reasoning_content": "검색 결과를 확인했으니 최종 가이드를 정리합니다.",
+                "content": "최종 답변입니다.",
+            },
+        ]
+
+        # 1) Background resumable run (/api/chat/runs) emits reasoning + step_end + done
+        create_res = self.client.post(
+            "/api/chat/runs",
+            headers={"X-Knox-Id": "alice.kim"},
+            json={
+                "messages": [{"role": "user", "content": "수렴 가이드 알려줘"}],
+                "knox_id": "alice.kim",
+                "harness_connected": False,
+            },
+        )
+        self.assertEqual(create_res.status_code, 200)
+        run_id = create_res.json()["run_id"]
+        ev_res = self.client.get(
+            f"/api/chat/runs/{run_id}/events?after=0",
+            headers={"X-Knox-Id": "alice.kim"},
+        )
+        self.assertEqual(ev_res.status_code, 200)
+        self.assertIn("event: reasoning", ev_res.text)
+        self.assertIn("먼저 Skill Hub에서 관련 수렴 가이드를 찾아보겠습니다.", ev_res.text)
+        self.assertIn("event: step_end", ev_res.text)
+        self.assertIn("search_skill_hub", ev_res.text)
+        self.assertIn("event: done", ev_res.text)
+        self.assertIn("최종 답변입니다.", ev_res.text)
+
+        # 2) Direct /api/chat/stream also emits reasoning event
+        self.fake_llm.scripted_responses = [
+            {
+                "role": "assistant",
+                "reasoning_content": "직접 스트림 사고 과정입니다.",
+                "content": "직접 스트림 최종 답변입니다.",
+            }
+        ]
+        stream_res = self.client.post(
+            "/api/chat/stream",
+            headers={"X-Knox-Id": "alice.kim"},
+            json={
+                "messages": [{"role": "user", "content": "테스트"}],
+                "knox_id": "alice.kim",
+                "harness_connected": False,
+            },
+        )
+        self.assertEqual(stream_res.status_code, 200)
+        self.assertIn("event: reasoning", stream_res.text)
+        self.assertIn("직접 스트림 사고 과정입니다.", stream_res.text)
+        self.assertIn("직접 스트림 최종 답변입니다.", stream_res.text)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,13 @@
   const STORAGE_SCHEDULER_JOBS = "spicemate_scheduler_jobs_v1";
   const STORAGE_LOCAL_SKILL_CATS = "spicemate_local_skill_cats_v1";
   const STORAGE_LOCAL_SKILL_VERS = "spicemate_local_skill_vers_v1";
+  const STORAGE_THOUGHT_MODE = "spicemate_thought_mode_v1";
   const STORAGE_ACTIVE_RUN = "spicemate_active_run_v1";
+  const THOUGHT_MODE_DESCS = {
+    off: "중간 사고 흐름을 표시하지 않고 최종 답변과 툴 칩만 간결하게 보여줍니다.",
+    summary: "각 단계의 핵심 1줄과 호출 툴을 타임라인으로 표시하며, 클릭 시 원문을 펼칠 수 있습니다. (최종 답변 시 자동 접힘)",
+    full: "모든 단계의 사고 과정(Chain of Thought)을 한 패널에 모아 표시하며, 최종 답변 시 자동으로 접힙니다.",
+  };
   const MAX_CONTEXT_TOKENS = 256000;
   const AUTO_COMPACT_TOKENS = 200000;
   const MAX_LOCAL_TOOL_HOPS = 40;
@@ -84,6 +90,9 @@
     approvalGate: true,
     sessionAutoApprove: false,
     autoCompact: true,
+    thoughtMode: "summary",
+    pendingSettingsThoughtMode: "summary",
+    activeTurnView: null,
     lastUsagePromptTokens: 0,
     lastBtw: null,
     steerQueue: [],
@@ -298,6 +307,130 @@
     }
   }
 
+  function normalizeThoughtMode(raw) {
+    const v = String(raw || "").trim().toLowerCase();
+    if (v === "off" || v === "summary" || v === "full") return v;
+    return "summary";
+  }
+
+  function loadThoughtMode() {
+    try {
+      const saved = localStorage.getItem(STORAGE_THOUGHT_MODE);
+      state.thoughtMode = saved ? normalizeThoughtMode(saved) : "summary";
+    } catch (_) {
+      state.thoughtMode = "summary";
+    }
+    state.pendingSettingsThoughtMode = state.thoughtMode;
+  }
+
+  function setThoughtMode(mode, persist = true) {
+    const norm = normalizeThoughtMode(mode);
+    state.thoughtMode = norm;
+    state.pendingSettingsThoughtMode = norm;
+    if (persist) {
+      try { localStorage.setItem(STORAGE_THOUGHT_MODE, norm); } catch (_) {}
+    }
+    if (state.activeTurnView && typeof state.activeTurnView.refreshThoughtMode === "function") {
+      state.activeTurnView.refreshThoughtMode();
+    } else if (!state.sending) {
+      const sess = getActiveSession();
+      if (sess && Array.isArray(sess.uiTurns) && sess.uiTurns.length) {
+        renderSessionChatTranscript(sess);
+      }
+    }
+  }
+
+  function renderSettingsThoughtModeUI(mode) {
+    const norm = normalizeThoughtMode(mode);
+    state.pendingSettingsThoughtMode = norm;
+    const seg = $("cfgThoughtModeSeg");
+    if (seg) {
+      seg.querySelectorAll(".thought-seg-btn").forEach((btn) => {
+        const active = btn.dataset.thoughtMode === norm;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-checked", active ? "true" : "false");
+      });
+    }
+    const desc = $("cfgThoughtModeDesc");
+    if (desc) desc.textContent = THOUGHT_MODE_DESCS[norm] || THOUGHT_MODE_DESCS.summary;
+  }
+
+  function splitInlineThinkTags(rawText) {
+    const text = String(rawText || "");
+    if (!text.includes("<think>")) return { thinkText: "", cleanText: text };
+    const thinks = [];
+    const clean = text.replace(/<think>([\s\S]*?)<\/think>/gi, (_, inner) => {
+      const trimmed = String(inner || "").trim();
+      if (trimmed) thinks.push(trimmed);
+      return "";
+    });
+    return { thinkText: thinks.join("\n\n"), cleanText: clean.trim() };
+  }
+
+  function extractThoughtHeadline(rawText, tools = []) {
+    const cleaned = String(rawText || "")
+      .replace(/<\/?think>/gi, "")
+      .replace(/```[\s\S]*?```/g, " ")
+      .trim();
+    const lines = cleaned
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !/^[-*_]{3,}$/.test(l));
+
+    let chosen = "";
+    // 1) Prefer an explicit Markdown heading or standalone bold title in the first 5 lines
+    for (let i = 0; i < Math.min(lines.length, 5); i++) {
+      const h = lines[i].match(/^#{1,4}\s+(.+)$/);
+      if (h && h[1].trim().length >= 3) {
+        chosen = h[1].trim();
+        break;
+      }
+      const b = lines[i].match(/^\*\*([^*]{3,90})\*\*[:：]?$/);
+      if (b && b[1].trim().length >= 3) {
+        chosen = b[1].trim();
+        break;
+      }
+    }
+    // 2) Fallback: first meaningful line / sentence
+    if (!chosen && lines.length) {
+      chosen = lines[0];
+    }
+    if (chosen) {
+      chosen = chosen
+        .replace(/^(?:[-*•>]+|\d+[.)])\s+/, "")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/`([^`]+)`/g, "$1")
+        .replace(/\s+/g, " ")
+        .trim();
+      // Keep first concise sentence if line is long
+      if (chosen.length > 96) {
+        const sentEnd = chosen.slice(0, 96).search(/(?:[.!?]|다\.|요\.)\s/);
+        if (sentEnd >= 20) {
+          chosen = chosen.slice(0, sentEnd + 2).trim();
+        } else {
+          chosen = `${chosen.slice(0, 92).trim()}…`;
+        }
+      }
+      return chosen;
+    }
+    if (Array.isArray(tools) && tools.length) {
+      const shortTools = [...new Set(tools.map((t) => String(t).replace(/^mcp__[^_]+__/, "")))];
+      return `툴 실행 (${shortTools.slice(0, 3).join(", ")}${shortTools.length > 3 ? ` 외 ${shortTools.length - 3}` : ""})`;
+    }
+    return "사고 진행";
+  }
+
+  function compactThoughtStepsForStorage(steps) {
+    if (!Array.isArray(steps) || !steps.length) return [];
+    return steps.slice(-40).map((s, idx) => ({
+      step: idx + 1,
+      headline: String(s.headline || "").slice(0, 160),
+      reasoning: String(s.reasoning || "").slice(0, 10000),
+      narration: String(s.narration || "").slice(0, 5000),
+      tools: Array.isArray(s.tools) ? s.tools.slice(0, 12).map(String) : [],
+    }));
+  }
+
   function openSettingsModal(isFirstUse = false) {
     $("settingsModalTitle").textContent = isFirstUse
       ? "처음 사용 설정 안내 (Notice)"
@@ -306,6 +439,7 @@
     $("cfgKnoxId").value = state.userConfig.knox_id || "";
     $("cfgWorkspacePath").value =
       state.userConfig.default_workspace || getActiveWorkspacePath() || "";
+    renderSettingsThoughtModeUI(state.thoughtMode);
     $("settingsInstallSection").classList.toggle("hidden", relay.connected);
     $("settingsConnectStatus").textContent = relay.connected
       ? `연결됨 (${relay.userId})`
@@ -341,6 +475,7 @@
     state.userConfig.default_workspace = defaultWs;
     state.userConfig.onboarded = true;
     saveUserConfigLocal();
+    setThoughtMode(state.pendingSettingsThoughtMode, true);
 
     if (defaultWs) {
       registerWorkspace(defaultWs, "", true);
@@ -887,6 +1022,9 @@
         appendUserBubble(turn.text, false, { turnIndex: idx, isSteer: Boolean(turn.isSteer) });
       } else {
         const view = createAssistantTurnView(false);
+        if (Array.isArray(turn.thoughts) && turn.thoughts.length) {
+          view.setThoughtSteps(turn.thoughts, true);
+        }
         (turn.traces || []).forEach((tr) => {
           view.addToolTrace(tr.scope, tr.tool, tr.arguments || {}, tr.result || "");
         });
@@ -1842,7 +1980,7 @@
   function renderHelpVersionInfo() {
     const webEl = $("helpWebUiVersion");
     if (webEl) {
-      const wv = state.config.web_ui_version || "1.6.1";
+      const wv = state.config.web_ui_version || "1.6.2";
       const sha = state.config.git_commit ? ` (${state.config.git_commit})` : "";
       webEl.textContent = `v${wv}${sha}`;
     }
@@ -3597,6 +3735,7 @@
         <span>SPICEMATE</span>
         <button type="button" class="btn-msg-act copy-msg-btn hidden" title="응답 마크다운 복사">복사</button>
       </div>
+      <div class="thought-panel-wrap"></div>
       <div class="tool-trace-wrap"></div>
       <div class="approval-slot"></div>
       <div class="msg-bubble">
@@ -3610,6 +3749,7 @@
     const statusLine = wrap.querySelector(".msg-status-line");
     const statusLabel = wrap.querySelector(".status-label");
     const mdBody = wrap.querySelector(".md-body");
+    const thoughtWrap = wrap.querySelector(".thought-panel-wrap");
     const traceWrap = wrap.querySelector(".tool-trace-wrap");
     const approvalSlot = wrap.querySelector(".approval-slot");
     const copyMsgBtn = wrap.querySelector(".copy-msg-btn");
@@ -3618,6 +3758,205 @@
     let streamRenderRaf = null;
     let plainStreamNode = null;
     let plainAppendedLen = 0;
+
+    // Chain-of-Thought (사고 흐름) state
+    let thoughtSteps = [];
+    let liveReasoning = "";
+    let thoughtCollapsed = false;
+    let thoughtUserToggled = false;
+    let thoughtFinalized = false;
+    let thoughtRenderTimer = null;
+    let thoughtRenderRaf = null;
+
+    function cancelThoughtRender() {
+      if (thoughtRenderTimer) {
+        clearTimeout(thoughtRenderTimer);
+        thoughtRenderTimer = null;
+      }
+      if (thoughtRenderRaf) {
+        cancelAnimationFrame(thoughtRenderRaf);
+        thoughtRenderRaf = null;
+      }
+    }
+
+    function formatStepDetailText(st) {
+      const parts = [];
+      if (st.reasoning && st.reasoning.trim()) parts.push(st.reasoning.trim());
+      if (st.narration && st.narration.trim() && st.narration.trim() !== (st.reasoning || "").trim()) {
+        parts.push(st.narration.trim());
+      }
+      return parts.join("\n\n");
+    }
+
+    function renderThoughtPanel() {
+      thoughtRenderTimer = null;
+      thoughtRenderRaf = null;
+      if (!thoughtWrap) return;
+      const mode = normalizeThoughtMode(state.thoughtMode);
+      const hasLive = Boolean(liveReasoning.trim());
+      if (mode === "off" || (!thoughtSteps.length && !hasLive)) {
+        thoughtWrap.innerHTML = "";
+        return;
+      }
+
+      const totalCount = thoughtSteps.length + (hasLive ? 1 : 0);
+      const isOpen = !thoughtCollapsed;
+      const titleText =
+        mode === "full"
+          ? thoughtFinalized
+            ? "사고 과정 전체"
+            : "사고 과정 스트리밍 중..."
+          : thoughtFinalized
+            ? "사고 흐름 요약"
+            : `사고 흐름 진행 중 (Step ${totalCount})`;
+
+      const box = document.createElement("div");
+      box.className = `thought-box mode-${mode}${isOpen ? " is-open" : ""}`;
+
+      const header = document.createElement("button");
+      header.type = "button";
+      header.className = "thought-header";
+      header.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      header.innerHTML = `
+        <span class="thought-ico">💭</span>
+        <span class="thought-title">${escapeHtml(titleText)}</span>
+        <span class="thought-count-pill">${totalCount}단계</span>
+        <span class="thought-chevron">${ICONS.chevron}</span>
+      `;
+      header.onclick = () => {
+        thoughtUserToggled = true;
+        thoughtCollapsed = !thoughtCollapsed;
+        renderThoughtPanel();
+      };
+      box.appendChild(header);
+
+      const body = document.createElement("div");
+      body.className = "thought-body";
+
+      if (mode === "summary") {
+        const prevOpenSteps = new Set();
+        thoughtWrap.querySelectorAll(".thought-step-item[open]").forEach((el) => {
+          if (el.dataset.stepIdx) prevOpenSteps.add(el.dataset.stepIdx);
+        });
+        const list = document.createElement("div");
+        list.className = "thought-steps-list";
+
+        thoughtSteps.forEach((st, idx) => {
+          const detailText = formatStepDetailText(st);
+          const tools = Array.isArray(st.tools) ? st.tools : [];
+          const toolPills = tools
+            .slice(0, 3)
+            .map((t) => `<span class="thought-step-tool-pill" title="${escapeHtml(t)}">${escapeHtml(String(t).replace(/^mcp__[^_]+__/, ""))}</span>`)
+            .join("") + (tools.length > 3 ? `<span class="thought-step-tool-pill">+${tools.length - 3}</span>` : "");
+
+          const det = document.createElement("details");
+          det.className = "thought-step-item";
+          det.dataset.stepIdx = String(idx);
+          if (prevOpenSteps.has(String(idx))) det.open = true;
+          det.innerHTML = `
+            <summary>
+              <span class="thought-step-num">Step ${idx + 1}</span>
+              <span class="thought-step-headline" title="${escapeHtml(st.headline)}">${escapeHtml(st.headline)}</span>
+              ${toolPills ? `<span class="thought-step-tools">${toolPills}</span>` : ""}
+            </summary>
+            ${detailText ? `<pre class="thought-step-detail">${escapeHtml(detailText)}</pre>` : ""}
+          `;
+          list.appendChild(det);
+        });
+
+        if (hasLive) {
+          const liveHeadline = extractThoughtHeadline(liveReasoning, []);
+          const liveRow = document.createElement("div");
+          liveRow.className = "thought-step-live";
+          liveRow.innerHTML = `
+            <span class="thought-live-dot"></span>
+            <span class="thought-step-num">Step ${thoughtSteps.length + 1}</span>
+            <span class="thought-step-headline">${escapeHtml(liveHeadline)}</span>
+          `;
+          list.appendChild(liveRow);
+        }
+        body.appendChild(list);
+      } else {
+        // Full mode: unified CoT stream in one scrollable container
+        const fullDiv = document.createElement("div");
+        fullDiv.className = "thought-full-body";
+        thoughtSteps.forEach((st, idx) => {
+          const detailText = formatStepDetailText(st);
+          const tools = Array.isArray(st.tools) && st.tools.length
+            ? ` · ${st.tools.map((t) => String(t).replace(/^mcp__[^_]+__/, "")).join(", ")}`
+            : "";
+          const sec = document.createElement("div");
+          sec.className = "thought-full-step";
+          const divHead = document.createElement("div");
+          divHead.className = "thought-full-divider";
+          divHead.textContent = `── Step ${idx + 1}${tools} ──`;
+          sec.appendChild(divHead);
+          const contentNode = document.createElement("div");
+          contentNode.textContent = detailText || st.headline || "(내용 없음)";
+          sec.appendChild(contentNode);
+          fullDiv.appendChild(sec);
+        });
+        if (hasLive) {
+          const sec = document.createElement("div");
+          sec.className = "thought-full-step";
+          const divHead = document.createElement("div");
+          divHead.className = "thought-full-divider";
+          divHead.textContent = `── Step ${thoughtSteps.length + 1} (추론 중...) ──`;
+          sec.appendChild(divHead);
+          const contentNode = document.createElement("div");
+          contentNode.textContent = liveReasoning;
+          sec.appendChild(contentNode);
+          fullDiv.appendChild(sec);
+        }
+        body.appendChild(fullDiv);
+        if (isOpen && hasLive) {
+          requestAnimationFrame(() => { fullDiv.scrollTop = fullDiv.scrollHeight; });
+        }
+      }
+
+      box.appendChild(body);
+      thoughtWrap.innerHTML = "";
+      thoughtWrap.appendChild(box);
+    }
+
+    function scheduleThoughtRender() {
+      if (normalizeThoughtMode(state.thoughtMode) === "off") return;
+      if (!thoughtRenderTimer && !thoughtRenderRaf) {
+        const delayMs = liveReasoning.length > 4000 ? 180 : 100;
+        thoughtRenderTimer = setTimeout(() => {
+          thoughtRenderTimer = null;
+          thoughtRenderRaf = requestAnimationFrame(renderThoughtPanel);
+        }, delayMs);
+      }
+    }
+
+    function commitThoughtStepInternal(tools = [], rawNarration = "") {
+      cancelThoughtRender();
+      const { thinkText, cleanText } = splitInlineThinkTags(rawNarration);
+      const rParts = [];
+      if (liveReasoning.trim()) rParts.push(liveReasoning.trim());
+      if (thinkText) rParts.push(thinkText);
+      const reasoning = rParts.join("\n\n");
+      const narration = cleanText.trim();
+      const cleanTools = Array.isArray(tools) ? tools.filter(Boolean).map(String) : [];
+      liveReasoning = "";
+      if (!reasoning && !narration && !cleanTools.length) {
+        renderThoughtPanel();
+        return;
+      }
+      const headline = extractThoughtHeadline(narration || reasoning, cleanTools);
+      thoughtSteps.push({
+        step: thoughtSteps.length + 1,
+        reasoning,
+        narration,
+        tools: cleanTools,
+        headline,
+      });
+      if (!thoughtUserToggled && !thoughtFinalized) {
+        thoughtCollapsed = false;
+      }
+      renderThoughtPanel();
+    }
 
     function cancelStreamRender() {
       if (streamRenderTimer) {
@@ -3867,8 +4206,43 @@
         }
         scrollChatBottom();
       },
+      appendReasoning(chunk) {
+        if (!chunk) return;
+        liveReasoning += chunk;
+        scheduleThoughtRender();
+      },
+      commitThoughtStep(tools = [], narration = "") {
+        commitThoughtStepInternal(tools, narration);
+      },
+      setThoughtSteps(steps = [], collapsed = true) {
+        cancelThoughtRender();
+        thoughtSteps = Array.isArray(steps)
+          ? steps.map((s, idx) => ({
+              step: idx + 1,
+              reasoning: String(s.reasoning || ""),
+              narration: String(s.narration || ""),
+              tools: Array.isArray(s.tools) ? s.tools : [],
+              headline: s.headline || extractThoughtHeadline(s.narration || s.reasoning || "", s.tools || []),
+            }))
+          : [];
+        liveReasoning = "";
+        thoughtFinalized = Boolean(collapsed);
+        thoughtCollapsed = Boolean(collapsed);
+        renderThoughtPanel();
+      },
+      getThoughtSteps() {
+        return compactThoughtStepsForStorage(thoughtSteps);
+      },
+      refreshThoughtMode() {
+        renderThoughtPanel();
+      },
       appendDelta(chunk) {
         streamedText += chunk;
+        // Once substantial answer text starts streaming after reasoning, gently collapse the thought panel
+        if (!thoughtUserToggled && !thoughtCollapsed && (liveReasoning.trim() || thoughtSteps.length) && streamedText.length > 100 && !streamedText.includes("<think>")) {
+          thoughtCollapsed = true;
+          renderThoughtPanel();
+        }
         if (plainStreamNode) {
           if (!streamRenderRaf) {
             streamRenderRaf = requestAnimationFrame(flushStreamRender);
@@ -3885,9 +4259,23 @@
       },
       setFinalText(text) {
         cancelStreamRender();
+        cancelThoughtRender();
         plainStreamNode = null;
         plainAppendedLen = 0;
-        streamedText = text || "";
+        const { thinkText, cleanText } = splitInlineThinkTags(text || "");
+        if (liveReasoning.trim() || thinkText) {
+          if (thinkText) {
+            liveReasoning = liveReasoning.trim() ? `${liveReasoning.trim()}\n\n${thinkText}` : thinkText;
+          }
+          commitThoughtStepInternal([], "");
+        }
+        thoughtFinalized = true;
+        if (!thoughtUserToggled) {
+          thoughtCollapsed = true;
+        }
+        renderThoughtPanel();
+        streamedText = cleanText || (text ? "" : "") || "";
+        if (!streamedText && text && !thinkText) streamedText = text;
         statusLine.classList.add("hidden");
         approvalSlot.innerHTML = "";
         mdBody.innerHTML = renderMarkdown(streamedText || "(빈 응답)");
@@ -4155,6 +4543,7 @@
       resumeRunId: null,
       startHop: 0,
       initialTraces: [],
+      initialThoughts: [],
       savedPartialText: "",
     });
   }
@@ -4210,6 +4599,7 @@
       resumeRunId: saved.runId,
       startHop: Number(saved.hop || 0),
       initialTraces: Array.isArray(saved.traces) ? saved.traces : [],
+      initialThoughts: Array.isArray(saved.thoughts) ? saved.thoughts : [],
       savedPartialText: saved.streamedText || "",
     });
   }
@@ -4222,6 +4612,7 @@
     resumeRunId = null,
     startHop = 0,
     initialTraces = [],
+    initialThoughts = [],
     savedPartialText = "",
   }) {
     state.sending = true;
@@ -4231,6 +4622,10 @@
     $("stopBtn").classList.remove("hidden");
 
     const turnView = createAssistantTurnView();
+    state.activeTurnView = turnView;
+    if (Array.isArray(initialThoughts) && initialThoughts.length) {
+      turnView.setThoughtSteps(initialThoughts, false);
+    }
     const collectedTraces = [];
     for (const tr of initialTraces) {
       collectedTraces.push(tr);
@@ -4243,7 +4638,7 @@
     let pendingResumeRunId = resumeRunId;
 
     try {
-      const maxHops = MAX_LOCAL_TOOL_HOPS;
+      const maxHops = Math.max(1, Number(state.config.max_local_tool_hops) || MAX_LOCAL_TOOL_HOPS);
       let lastToolSig = "";
       let repeatToolSigCount = 0;
       let stoppedByRepeatLoop = false;
@@ -4295,6 +4690,7 @@
           runId: currentRunId,
           hop,
           traces: collectedTraces,
+          thoughts: turnView.getThoughtSteps ? turnView.getThoughtSteps() : [],
           promptText,
           streamedText: turnView.getStreamedText ? turnView.getStreamedText() : "",
         });
@@ -4330,8 +4726,18 @@
 
         await consumeSSEStream(resp, {
           status: (p) => turnView.setStatus(p.label || "처리 중..."),
+          reasoning: (p) => {
+            if (p && p.content) turnView.appendReasoning(p.content);
+          },
           delta: (p) => {
             if (p.content) turnView.appendDelta(p.content);
+          },
+          step_end: (p) => {
+            turnView.commitThoughtStep(
+              Array.isArray(p?.tools) ? p.tools : [],
+              (p && p.narration) || turnView.getStreamedText()
+            );
+            turnView.resetStreamBuffer();
           },
           usage: (p) => {
             if (p && typeof p.prompt_tokens === "number" && p.prompt_tokens > 0) {
@@ -4387,6 +4793,13 @@
         if (data.appended_messages) state.messages.push(...data.appended_messages);
 
         if (turnResult.kind === "tool_calls" && data.local_tool_calls && data.local_tool_calls.length) {
+          const stepToolNames = data.local_tool_calls
+            .map((tc) => tc.function?.name)
+            .filter(Boolean);
+          const stepNarration = (data.assistant_message?.content || turnView.getStreamedText() || "").trim();
+          turnView.commitThoughtStep(stepToolNames, stepNarration);
+          turnView.resetStreamBuffer();
+
           const hopSig = data.local_tool_calls
             .map((tc) => `${tc.function?.name || ""}:${tc.function?.arguments || "{}"}`)
             .sort()
@@ -4643,20 +5056,30 @@
             runId: state.activeRunId,
             hop: currentHop,
             traces: collectedTraces,
+            thoughts: turnView.getThoughtSteps ? turnView.getThoughtSteps() : [],
             promptText,
             streamedText: turnView.getStreamedText ? turnView.getStreamedText() : "",
           });
         }
+        state.activeTurnView = null;
         return;
       }
       clearActiveRunState();
+      const savedThoughts = turnView.getThoughtSteps ? turnView.getThoughtSteps() : [];
       if (session) {
-        session.uiTurns.push({ role: "assistant", text: finalAssistantText, traces: collectedTraces });
+        const cleanSavedText = splitInlineThinkTags(finalAssistantText).cleanText || finalAssistantText;
+        session.uiTurns.push({
+          role: "assistant",
+          text: cleanSavedText,
+          traces: collectedTraces,
+          thoughts: savedThoughts,
+        });
         session.updatedAt = Date.now();
         saveWorkspacesState();
         renderWorkspaceTree();
       }
       state.sending = false;
+      state.activeTurnView = null;
       state.abortController = null;
       state.activeRunId = null;
       state.localToolRunning = false;
@@ -5950,6 +6373,9 @@
     if (ok) showToast(`KnoxID (${knoxId}) 복사됨`);
   };
   $("saveSettingsBtn").onclick = saveSettingsFromModal;
+  document.querySelectorAll("#cfgThoughtModeSeg .thought-seg-btn").forEach((btn) => {
+    btn.onclick = () => renderSettingsThoughtModeUI(btn.dataset.thoughtMode);
+  });
   $("settingsLaterBtn").onclick = () => {
     state.userConfig.onboarded = true;
     saveUserConfigLocal();
@@ -6352,6 +6778,7 @@
     loadUserConfigLocal();
     loadDisabledDefaultSkills();
     loadPowerPreferences();
+    loadThoughtMode();
     loadWorkspacesState();
     loadTrackedSchedulerJobs();
     loadLocalSkillCategories();

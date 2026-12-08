@@ -414,8 +414,21 @@
           </div>
         </div>
 
-        <div id="settingsInstallSection" class="install-step">
+        <div class="install-step">
           <span class="step-num">03</span>
+          <div class="step-body">
+            <div class="step-title">사고 흐름 표시 (Chain of Thought)</div>
+            <div id="cfgThoughtModeSeg" class="thought-mode-seg" role="radiogroup" aria-label="사고 흐름 표시 수준">
+              <button type="button" class="thought-seg-btn" data-thought-mode="off">생략</button>
+              <button type="button" class="thought-seg-btn active" data-thought-mode="summary">요약</button>
+              <button type="button" class="thought-seg-btn" data-thought-mode="full">전체</button>
+            </div>
+            <div id="cfgThoughtModeDesc" class="field-hint">각 단계의 핵심 1줄과 호출 툴을 타임라인으로 표시하며, 최종 답변 시 자동으로 접힙니다.</div>
+          </div>
+        </div>
+
+        <div id="settingsInstallSection" class="install-step">
+          <span class="step-num">04</span>
           <div class="step-body">
             <div class="step-title">로컬 에이전트 1회 설치 (<code>sudo</code> 불필요)</div>
             <div class="code-copy-box">
@@ -767,7 +780,7 @@
           <div class="help-version-grid">
             <div class="help-version-row">
               <span class="help-contact-label">Web UI</span>
-              <code id="helpWebUiVersion" class="help-version-val">v1.6.1</code>
+              <code id="helpWebUiVersion" class="help-version-val">v1.6.2</code>
             </div>
             <div class="help-version-row">
               <span class="help-contact-label">Local Agent</span>

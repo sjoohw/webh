@@ -10343,7 +10343,9 @@
     if (state._midnightTimer) clearTimeout(state._midnightTimer);
     const now = new Date();
     const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 5, 0);
-    const delayMs = Math.max(5000, nextMidnight.getTime() - now.getTime());
+    // Spread reloads randomly over 0~180s after midnight to prevent thundering-herd spikes
+    const jitterMs = Math.floor(Math.random() * 180000);
+    const delayMs = Math.max(5000, nextMidnight.getTime() - now.getTime() + jitterMs);
     state._midnightTimer = setTimeout(async () => {
       const isBusy =
         hasAnySessionRunning() ||

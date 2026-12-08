@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 import time
@@ -24,7 +25,17 @@ SCRIPTS_DIR = BASE_DIR / "harness" / "scripts"
 
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     cfg = settings or get_settings()
-    app = FastAPI(title=cfg.app_title, version=cfg.agent_version)
+
+    @asynccontextmanager
+    async def lifespan(app_inst: FastAPI):
+        try:
+            yield
+        finally:
+            llm_inst = getattr(app_inst.state, "llm", None)
+            if llm_inst is not None and hasattr(llm_inst, "aclose"):
+                await llm_inst.aclose()
+
+    app = FastAPI(title=cfg.app_title, version=cfg.agent_version, lifespan=lifespan)
 
     app.state.settings = cfg
     app.state.db = SkillDB(cfg.db_path)

@@ -287,6 +287,7 @@ class SkillDB:
         self._has_json1 = False
         self._pair_last_write: Dict[Tuple[str, str], float] = {}
         self._blacklist_cache: set = set()
+        self._knox_owner_cache: Dict[str, str] = {}
         self._init_schema()
 
     @contextmanager
@@ -366,6 +367,7 @@ class SkillDB:
                 self._blacklist_cache = {str(r["os_user"]).strip().lower() for r in bl_rows if r["os_user"]}
             except sqlite3.OperationalError:
                 self._blacklist_cache = set()
+            self._reload_knox_owner_cache(conn)
 
     @staticmethod
     def _parse_tags(raw: Optional[str]) -> List[str]:
@@ -1237,7 +1239,30 @@ class SkillDB:
         if len(self._pair_last_write) > 5000:
             self._pair_last_write.clear()
         self._pair_last_write[cache_key] = now
+        if k and o and k.lower() not in self._knox_owner_cache:
+            self._knox_owner_cache[k.lower()] = o
         return True
+
+    def _reload_knox_owner_cache(self, conn: sqlite3.Connection) -> None:
+        """Load earliest (knox_id -> whoami) ownership map into RAM for 0-query middleware checks."""
+        cache: Dict[str, str] = {}
+        try:
+            rows = conn.execute(
+                """
+                SELECT knox_id, os_user
+                FROM access_identity_pairs
+                WHERE knox_id != '' AND os_user != ''
+                ORDER BY first_seen_at ASC, rowid ASC
+                """
+            ).fetchall()
+            for r in rows:
+                k_low = str(r["knox_id"] or "").strip().lower()
+                owner = str(r["os_user"] or "").strip()
+                if k_low and owner and k_low not in cache:
+                    cache[k_low] = owner
+        except sqlite3.OperationalError:
+            pass
+        self._knox_owner_cache = cache
 
     def is_os_user_blacklisted(self, os_user: Optional[str]) -> bool:
         u = str(os_user or "").strip().lower()
@@ -1313,30 +1338,19 @@ class SkillDB:
                 (k, o),
             )
             deleted = cur.rowcount > 0
+            if deleted:
+                self._reload_knox_owner_cache(conn)
         self._pair_last_write.pop((k.lower(), o.lower()), None)
         return deleted
 
     def check_knox_id_conflict(self, knox_id: Optional[str], os_user: Optional[str]) -> Optional[str]:
-        """If `knox_id` is already bound to a different `os_user` (whoami), return that owner's whoami ID."""
-        k = str(knox_id or "").strip()
-        o = str(os_user or "").strip()
-        if not k or not o:
+        """O(1) in-memory ownership check: returns earliest owner whoami if `knox_id` belongs to someone else."""
+        k_low = str(knox_id or "").strip().lower()
+        o_low = str(os_user or "").strip().lower()
+        if not k_low or not o_low:
             return None
-        with self.connect() as conn:
-            row = conn.execute(
-                """
-                SELECT os_user
-                FROM access_identity_pairs
-                WHERE lower(knox_id) = lower(?) AND os_user != ''
-                ORDER BY first_seen_at ASC, rowid ASC
-                LIMIT 1
-                """,
-                (k,),
-            ).fetchone()
-        if not row:
-            return None
-        owner = str(row["os_user"] or "").strip()
-        if owner and owner.lower() != o.lower():
+        owner = self._knox_owner_cache.get(k_low)
+        if owner and owner.lower() != o_low:
             return owner
         return None
 

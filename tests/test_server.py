@@ -1266,6 +1266,31 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertIsInstance(health["active_runs"], int)
         self.assertIsInstance(health["active_users"], int)
         self.assertEqual(health["active_runs"], 0)
+        self.assertEqual(health["online_users"], 0)
+        self.assertEqual(health["online_tabs"], 0)
+
+        # Presence ping: same user with 2 tabs -> 1 online user, 2 tabs; second user -> 2 online users
+        self.assertEqual(
+            self.client.post("/api/presence", headers={"X-Knox-Id": "alice.kim"}, json={"client_id": "tab_a1"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post("/api/presence", headers={"X-Knox-Id": "alice.kim"}, json={"client_id": "tab_a2"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post("/api/presence", headers={"X-Knox-Id": "bob.lee"}, json={"client_id": "tab_b1"}).status_code,
+            200,
+        )
+        h2 = self.client.get("/api/health").json()
+        self.assertEqual(h2["online_users"], 2)
+        self.assertEqual(h2["online_tabs"], 3)
+
+        # Leaving removes tab immediately
+        self.client.post("/api/presence", json={"client_id": "tab_b1", "leaving": True})
+        h3 = self.client.get("/api/health").json()
+        self.assertEqual(h3["online_users"], 1)
+        self.assertEqual(h3["online_tabs"], 2)
 
         # 2) Create skill with default version 1.0 and 1 companion file
         created_res = self.client.post(

@@ -123,6 +123,8 @@
     slashIndex: 0,
     slashMatches: [],
     autoPollTimer: null,
+    presenceTimer: null,
+    clientTabId: "",
     bannerDismissed: false,
   };
 
@@ -517,6 +519,7 @@
     state.userConfig.knox_id = knoxId;
     state.userConfig.onboarded = true;
     saveUserConfigLocal();
+    sendPresencePing();
     setThoughtMode(state.pendingSettingsThoughtMode, true);
 
     if (relay.connected) {
@@ -2676,6 +2679,7 @@
       if (justConnected) {
         syncPersonalConfigWithHarness(info.userConfig);
         syncLocalMCPServers();
+        sendPresencePing();
         loadHubSkills();
         loadTop5();
         hydrateChatImages($("chatMessages"), { forceRefresh: false });
@@ -8793,10 +8797,59 @@
     }
   }
 
+  function getClientTabId() {
+    if (state.clientTabId) return state.clientTabId;
+    const key = "spicemate_client_tab_id_v1";
+    let tid = "";
+    try { tid = sessionStorage.getItem(key) || ""; } catch (_) {}
+    if (!tid) {
+      tid = uid("tab");
+      try { sessionStorage.setItem(key, tid); } catch (_) {}
+    }
+    state.clientTabId = tid;
+    return tid;
+  }
+
+  function sendPresencePing(leaving = false) {
+    const payload = JSON.stringify({
+      client_id: getClientTabId(),
+      leaving: Boolean(leaving),
+    });
+    if (leaving) {
+      if (navigator.sendBeacon) {
+        try {
+          navigator.sendBeacon("/api/presence", new Blob([payload], { type: "application/json" }));
+          return;
+        } catch (_) {}
+      }
+      fetch("/api/presence", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: payload,
+        keepalive: true,
+      }).catch(() => {});
+      return;
+    }
+    fetch("/api/presence", {
+      method: "POST",
+      headers: apiHeaders(),
+      body: payload,
+    }).catch(() => {});
+  }
+
+  function startPresenceHeartbeat() {
+    sendPresencePing(false);
+    if (state.presenceTimer) clearInterval(state.presenceTimer);
+    state.presenceTimer = setInterval(() => {
+      sendPresencePing(false);
+    }, 30000);
+  }
+
   // ---- Boot ----
   (async () => {
     initTheme();
     initChatScrollTracking();
+    startPresenceHeartbeat();
     initLeftSidebar();
     setRightSidebarOpen(false);
     loadUserConfigLocal();
@@ -8855,6 +8908,7 @@
     });
     window.addEventListener("pagehide", () => {
       state.pageUnloading = true;
+      sendPresencePing(true);
     });
 
     // Resume any in-flight server background chat run that survived page refresh!

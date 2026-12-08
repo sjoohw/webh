@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Tuple
+import time
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
@@ -30,6 +31,19 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.llm = LLMClient(cfg)
     app.state.rate_limiter = SlidingWindowLimiter()
     app.state.chat_runs = ChatRunManager()
+    # In-memory active browser presence: client_id -> (user_key, last_seen_monotonic)
+    presence: Dict[str, Tuple[str, float]] = {}
+    presence_ttl_sec = 75.0
+
+    def _prune_presence() -> None:
+        now = time.monotonic()
+        stale = [cid for cid, (_, ts) in presence.items() if (now - ts) > presence_ttl_sec]
+        for cid in stale:
+            presence.pop(cid, None)
+        if len(presence) > 5000:
+            oldest = sorted(presence.items(), key=lambda kv: kv[1][1])
+            for cid, _ in oldest[: len(presence) - 5000]:
+                presence.pop(cid, None)
 
     @app.middleware("http")
     async def add_csp_headers(request: Request, call_next):
@@ -54,14 +68,41 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             return cfg.server_public_url
         return str(request.base_url).rstrip("/")
 
+    @app.post("/api/presence")
+    async def presence_ping(request: Request):
+        _prune_presence()
+        body = {}
+        try:
+            parsed = await request.json()
+            if isinstance(parsed, dict):
+                body = parsed
+        except Exception:
+            body = {}
+        client_id = str(body.get("client_id") or "").strip()[:80]
+        if not client_id:
+            client_id = request.client.host if request.client else "unknown"
+        if body.get("leaving"):
+            presence.pop(client_id, None)
+            return {"ok": True}
+        knox = (request.headers.get("X-Knox-Id") or "").strip().lower()
+        agent_user = (request.headers.get("X-Agent-User") or "").strip().lower()
+        client_ip = request.client.host if request.client else ""
+        user_key = knox or agent_user or client_ip or client_id
+        presence[client_id] = (user_key, time.monotonic())
+        return {"ok": True}
+
     @app.get("/api/health")
     def health():
+        _prune_presence()
+        online_user_keys = {u for u, _ in presence.values()}
         return {
             "status": "ok",
             "version": cfg.agent_version,
             "web_ui_version": cfg.web_ui_version,
             "git_commit": cfg.git_commit,
             "scheme": cfg.agent_scheme,
+            "online_users": len(online_user_keys),
+            "online_tabs": len(presence),
             "active_runs": app.state.chat_runs.active_count(),
             "active_users": app.state.chat_runs.active_users_count(),
         }

@@ -1735,6 +1735,16 @@
     return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
+  function isActiveHspiceJobStatus(st) {
+    return /^(RUN|PEND|RUNNING|PENDING|QUEUED|PROV|PSUSP|USUSP|SSUSP|WAIT|HOLD|SUBMITTED|STARTING|ACTIVE)$/i.test(
+      String(st || "").trim()
+    );
+  }
+
+  function hasActiveHspiceJobs() {
+    return (state.hspiceJobs || []).some((j) => isActiveHspiceJobStatus(j?.status));
+  }
+
   function setHspicePollSegments(filledCount, { visible = false, polling = false } = {}) {
     const progWrap = $("hspicePollProgress");
     if (!progWrap) return;
@@ -1771,12 +1781,15 @@
     metaEl.classList.remove("is-polling");
     const lastStr = state.hspiceLastPolledAt ? formatHms(state.hspiceLastPolledAt) : "";
 
-    if (enabled && isActivePanel && state.hspiceNextPollAt > 0) {
+    if (enabled && isActivePanel && hasActiveHspiceJobs() && state.hspiceNextPollAt > 0) {
       const remainMs = Math.max(0, state.hspiceNextPollAt - Date.now());
       const remainSec = Math.ceil(remainMs / 1000);
       const filledCount = Math.min(10, Math.max(0, 10 - remainSec));
       metaEl.textContent = lastStr ? `${lastStr} · ${remainSec}초 후` : `${remainSec}초 후 갱신`;
       setHspicePollSegments(filledCount, { visible: true, polling: false });
+    } else if (enabled && isActivePanel && !hasActiveHspiceJobs()) {
+      metaEl.textContent = lastStr ? `${lastStr} · 활성 Job 없음` : "대기 중 (활성 Job 없음)";
+      setHspicePollSegments(0, { visible: false });
     } else {
       metaEl.textContent = lastStr ? `${lastStr} 갱신` : "자동 갱신 꺼짐";
       setHspicePollSegments(0, { visible: false });
@@ -1795,14 +1808,15 @@
   function syncHspiceAutoPoll() {
     stopHspiceAutoPoll();
     const enabled = $("hspiceAutoPollCheck") ? $("hspiceAutoPollCheck").checked : false;
-    const panelActive = enabled && state.rightSidebarOpen && state.rightTab === "hspice" && relay.connected;
+    const activeJobsExist = hasActiveHspiceJobs();
+    const panelActive = enabled && state.rightSidebarOpen && state.rightTab === "hspice" && relay.connected && activeJobsExist;
     const hasArmedJobAlerts = state.watchedNotifyJobIds.size > 0 && relay.connected;
 
     if (panelActive) {
       state.hspiceNextPollAt = Date.now() + HSPICE_POLL_INTERVAL_MS;
       updateHspicePollMetaUI();
       state.hspiceAutoPollTimer = setInterval(() => {
-        if (!state.rightSidebarOpen || state.rightTab !== "hspice" || !relay.connected) {
+        if (!state.rightSidebarOpen || state.rightTab !== "hspice" || !relay.connected || !hasActiveHspiceJobs()) {
           syncHspiceAutoPoll();
           return;
         }
@@ -2203,14 +2217,8 @@
       state.hspiceLoading = false;
       state.hspicePolling = false;
       state.hspiceLastPolledAt = Date.now();
-      const autoEnabled = $("hspiceAutoPollCheck") ? $("hspiceAutoPollCheck").checked : false;
-      if (autoEnabled && state.rightSidebarOpen && state.rightTab === "hspice" && relay.connected) {
-        state.hspiceNextPollAt = Date.now() + HSPICE_POLL_INTERVAL_MS;
-      } else {
-        state.hspiceNextPollAt = 0;
-      }
       renderHspiceJobsList();
-      updateHspicePollMetaUI();
+      syncHspiceAutoPoll();
     }
   }
 

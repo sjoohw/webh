@@ -4576,7 +4576,19 @@ html, body {
 [data-theme="grid"] .msg-assistant .msg-bubble {
   border-left: 3px solid #dc2626;
 }
+[data-theme="grid"] .chat-welcome {
+  background: rgba(255, 254, 249, 0.94);
+  border: 1px solid #c7d2fe;
+  border-radius: 10px;
+  padding: 24px 26px;
+  box-shadow: 0 2px 10px rgba(23, 37, 84, 0.05);
+}
+[data-theme="grid"] .tabs {
+  background: #f4f1e6;
+  border-bottom-color: #c7d2fe;
+}
 [data-theme="grid"] .chat-composer-wrap {
+  background: #f4f1e6;
   border-top: 1px solid var(--border);
 }
 
@@ -4626,7 +4638,29 @@ html, body {
 [data-theme="waveform"] .msg-assistant .msg-bubble {
   box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.12), 0 8px 24px rgba(0, 0, 0, 0.45);
 }
+[data-theme="waveform"] .chat-welcome {
+  background: rgba(12, 19, 34, 0.88);
+  border: 1px solid #1f3b61;
+  border-radius: 12px;
+  padding: 24px 26px;
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.1), 0 8px 28px rgba(0, 0, 0, 0.45);
+}
+[data-theme="waveform"] .tabs {
+  background: #0a101d;
+  border-bottom-color: #1e3150;
+}
+[data-theme="waveform"] .btn-primary {
+  background: #22d3ee;
+  border-color: #22d3ee;
+  color: #04131c;
+  font-weight: 700;
+}
+[data-theme="waveform"] .btn-primary:hover {
+  background: #67e8f9;
+  border-color: #67e8f9;
+}
 [data-theme="waveform"] .chat-composer-wrap {
+  background: #0a101d;
   border-top: 1px solid var(--border);
 }
 
@@ -4680,9 +4714,28 @@ html, body {
 [data-theme="excel"] .topbar .btn-icon:hover {
   background: rgba(255, 255, 255, 0.24);
 }
+[data-theme="excel"] .topbar .btn-count-pill {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
 [data-theme="excel"] .topbar .status-pill {
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.94);
   color: #185a36;
+}
+[data-theme="excel"] .tabs {
+  background: #f3f5f3;
+  border-bottom-color: #cfd8d1;
+}
+[data-theme="excel"] .tab-btn.active {
+  background: #ffffff;
+  color: #185a36;
+  border-bottom-color: #217346;
+}
+[data-theme="excel"] .chat-welcome {
+  background: #ffffff;
+  border: 1px solid #cfd8d1;
+  padding: 24px 26px;
+  box-shadow: 0 1px 4px rgba(24, 90, 54, 0.06);
 }
 [data-theme="excel"] .composer-box:focus-within {
   border-color: #217346;
@@ -4695,8 +4748,8 @@ html, body {
 
 /* ---- Office: 한글 문서 (HWP A4) ---- */
 [data-theme="hwp"] {
-  --canvas: #e5e9f0;
-  --chat-bg: #e5e9f0;
+  --canvas: #f1f4f8;
+  --chat-bg: #dde3ec;
   --surface: #ffffff;
   --sidebar-bg: #f1f4f8;
   --header-bg: #2b6cb0;
@@ -4739,21 +4792,40 @@ html, body {
 [data-theme="hwp"] .topbar .btn-icon:hover {
   background: rgba(255, 255, 255, 0.24);
 }
+[data-theme="hwp"] .topbar .btn-count-pill {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
 [data-theme="hwp"] .topbar .status-pill {
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.94);
   color: #1e4e8c;
+}
+[data-theme="hwp"] .tabs {
+  background: #edf1f7;
+  border-bottom-color: #c5d1e0;
 }
 [data-theme="hwp"] .chat-messages {
   padding-left: 28px;
   padding-right: 28px;
 }
+[data-theme="hwp"] .chat-welcome {
+  background: #ffffff;
+  border: 1px solid #cfd8e5;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
+  padding: 28px 32px;
+  max-width: 820px;
+}
 [data-theme="hwp"] .msg {
   background: #ffffff;
   padding: 16px 26px;
   box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
-  border-left: 1px solid #d5dce6;
-  border-right: 1px solid #d5dce6;
+  border: 1px solid #d5dce6;
   max-width: 820px;
+}
+[data-theme="hwp"] .msg-assistant .msg-bubble {
+  border-color: transparent;
+  box-shadow: none;
+  padding: 6px 2px;
 }
 [data-theme="hwp"] .chat-composer-wrap {
   background: #edf1f7;
@@ -4762,31 +4834,52 @@ html, body {
 
 /* ---- Retro: 카카오톡 (KakaoTalk) ---- */
 [data-theme="kakao"] {
-  --canvas: #b2c7d9;
+  --canvas: #f5f6f8;
   --chat-bg: #b2c7d9;
   --surface: #ffffff;
-  --sidebar-bg: #f6f7f8;
+  --sidebar-bg: #ffffff;
   --header-bg: #ffffff;
-  --surface-subtle: #eef1f4;
-  --surface-hover: #e5e9ee;
-  --border: #dce1e7;
-  --border-strong: #c4ccd4;
+  --surface-subtle: #f1f3f5;
+  --surface-hover: #e8ecf0;
+  --border: #e1e5ea;
+  --border-strong: #c9d0d8;
   --ink: #191919;
-  --ink-secondary: #555555;
-  --ink-muted: #767676;
+  --ink-secondary: #50565c;
+  --ink-muted: #7b828a;
   --accent: #3c1e1e;
   --accent-hover: #261212;
   --accent-soft: #fff8cc;
-  --accent-border: #f5dc00;
+  --accent-border: #f0d700;
   --signal: #d97706;
   --user-bubble-bg: #fee500;
   --user-bubble-ink: #191919;
-  --user-bubble-border: #f0d700;
+  --user-bubble-border: #eed600;
   --user-bubble-radius: 14px 4px 14px 14px;
   --assistant-bubble-bg: #ffffff;
   --assistant-bubble-ink: #191919;
-  --assistant-bubble-border: rgba(0, 0, 0, 0.06);
+  --assistant-bubble-border: rgba(0, 0, 0, 0.07);
   --assistant-bubble-radius: 4px 14px 14px 14px;
+}
+[data-theme="kakao"] .tabs {
+  background: #ffffff;
+  border-bottom-color: #dce1e7;
+}
+[data-theme="kakao"] .session-item.is-active {
+  background: #fff8cc;
+  border-color: #f0d700;
+}
+[data-theme="kakao"] .chat-welcome {
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  border-radius: 16px;
+  padding: 26px 28px;
+  box-shadow: 0 4px 18px rgba(25, 35, 45, 0.1);
+}
+[data-theme="kakao"] .msg-user .msg-bubble {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+[data-theme="kakao"] .msg-assistant .msg-bubble {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 [data-theme="kakao"] .msg-user .msg-bubble::after {
   content: "";
@@ -4811,7 +4904,22 @@ html, body {
   border-right: 8px solid #ffffff;
 }
 [data-theme="kakao"] .msg-assistant .msg-meta {
-  color: #2f4356;
+  color: #2b3f52;
+}
+[data-theme="kakao"] .chat-messages .btn-msg-act,
+[data-theme="kakao"] .chat-messages .hermes-pill {
+  background: rgba(255, 255, 255, 0.9);
+  border-color: rgba(0, 0, 0, 0.1);
+  color: #2b3640;
+}
+[data-theme="kakao"] .chat-messages .btn-msg-act:hover,
+[data-theme="kakao"] .chat-messages .hermes-pill:hover {
+  background: #ffffff;
+}
+[data-theme="kakao"] .compact-divider-pill {
+  background: rgba(0, 0, 0, 0.18);
+  border-color: transparent;
+  color: #ffffff;
 }
 [data-theme="kakao"] .chat-composer-wrap {
   background: #ffffff;
@@ -4829,10 +4937,10 @@ html, body {
 
 /* ---- Retro: 네이트온 (NateOn) ---- */
 [data-theme="nateon"] {
-  --canvas: #ecebe6;
+  --canvas: #f4f3ef;
   --chat-bg: #ffffff;
-  --surface: #f7f6f2;
-  --sidebar-bg: #f2f1ec;
+  --surface: #ffffff;
+  --sidebar-bg: #f3f2ed;
   --header-bg: linear-gradient(180deg, #ea4c3d 0%, #d13627 100%);
   --header-ink: #ffffff;
   --header-border: #b3291c;
@@ -4873,12 +4981,25 @@ html, body {
 [data-theme="nateon"] .topbar .btn-icon:hover {
   background: rgba(255, 255, 255, 0.24);
 }
+[data-theme="nateon"] .topbar .btn-count-pill {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
 [data-theme="nateon"] .topbar .status-pill {
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.94);
   color: #b82b1e;
 }
 [data-theme="nateon"] .topbar .status-pill.status-online {
   color: #15803d;
+}
+[data-theme="nateon"] .tabs {
+  background: linear-gradient(180deg, #faf9f6 0%, #ebe9e2 100%);
+  border-bottom-color: #cfccc2;
+}
+[data-theme="nateon"] .tab-btn.active {
+  background: #ffffff;
+  color: #b82b1e;
+  border-top: 2px solid #d93829;
 }
 [data-theme="nateon"] .chat-composer-wrap {
   background: #ecebe6;
@@ -4887,11 +5008,11 @@ html, body {
 
 /* ---- Retro: 버디버디 (2000s Y2K Sky-Blue) ---- */
 [data-theme="buddy"] {
-  --canvas: #d9f0ff;
+  --canvas: #f4f9fd;
   --chat-bg: #ffffff;
   --chat-bg-image: linear-gradient(180deg, #f3faff 0%, #ffffff 120px);
   --chat-bg-size: 100% 100%;
-  --surface: #f2f9ff;
+  --surface: #ffffff;
   --sidebar-bg: linear-gradient(180deg, #dff2ff 0%, #eaf6ff 100%);
   --header-bg: linear-gradient(180deg, #74ceff 0%, #2ca0f6 48%, #1886dc 52%, #47b5ff 100%);
   --header-ink: #ffffff;
@@ -4941,6 +5062,10 @@ html, body {
 [data-theme="buddy"] .topbar .btn:hover,
 [data-theme="buddy"] .topbar .btn-icon:hover {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.5) 0%, rgba(255, 255, 255, 0.24) 100%);
+}
+[data-theme="buddy"] .topbar .btn-count-pill {
+  background: rgba(255, 255, 255, 0.3);
+  color: #ffffff;
 }
 [data-theme="buddy"] .topbar .status-pill {
   background: linear-gradient(180deg, #ffffff 0%, #e8f5ff 100%);
@@ -4995,11 +5120,11 @@ html, body {
   text-transform: none;
   letter-spacing: 0.01em;
 }
-[data-theme="buddy"] .msg-assistant .msg-meta::before {
+[data-theme="buddy"] .msg-assistant .msg-meta > span:first-child::before {
   content: "☆ ";
   color: #ff941a;
 }
-[data-theme="buddy"] .msg-assistant .msg-meta::after {
+[data-theme="buddy"] .msg-assistant .msg-meta > span:first-child::after {
   content: " ★ 님의 말 :";
   color: #4f85b8;
   font-weight: 600;
@@ -5036,7 +5161,7 @@ html, body {
 
 /* ---- Retro: 싸이월드 (2004~2008 원조 미니홈피 하늘색 기본 스킨) ---- */
 [data-theme="cyworld"] {
-  --canvas: #dfe5ea;
+  --canvas: #f5f8fa;
   --chat-bg: #ffffff;
   --chat-bg-image:
     linear-gradient(to right, rgba(145, 168, 186, 0.08) 1px, transparent 1px),
@@ -5133,6 +5258,22 @@ html, body {
   border-color: #7aaec9;
   font-weight: 700;
 }
+[data-theme="cyworld"] .tab-btn:not(.active) .tab-count,
+[data-theme="cyworld"] .tab-btn:not(.active) .tab-session-tag {
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+[data-theme="cyworld"] .tabs .context-meter-pill,
+[data-theme="cyworld"] .tabs .model-pill,
+[data-theme="cyworld"] .tabs .sidebar-toggle-btn {
+  background: rgba(255, 255, 255, 0.9);
+  border-color: #7aaec9;
+  color: #1b4965;
+}
+[data-theme="cyworld"] .session-item.is-active {
+  background: #e4f4fa;
+  border-color: #8ec9df;
+}
 [data-theme="cyworld"] #tab-chat {
   background: #a8cfe3;
 }
@@ -5164,7 +5305,7 @@ html, body {
 
 /* ---- Retro: Win98 (Windows 98) ---- */
 [data-theme="win98"] {
-  --canvas: #c0c0c0;
+  --canvas: #ffffff;
   --chat-bg: #ffffff;
   --surface: #d4d0c8;
   --sidebar-bg: #d4d0c8;
@@ -5197,6 +5338,37 @@ html, body {
 [data-theme="win98"] .topbar .brand-spice,
 [data-theme="win98"] .topbar .brand-mate {
   color: #ffffff;
+}
+[data-theme="win98"] .topbar .status-pill {
+  background: #d4d0c8;
+  color: #000000;
+  border: 1px solid #404040;
+  border-radius: 0;
+  box-shadow: inset 1px 1px 0 #ffffff, inset -1px -1px 0 #808080;
+}
+[data-theme="win98"] .tabs {
+  background: #d4d0c8;
+  border-bottom: 1px solid #808080;
+}
+[data-theme="win98"] .tab-btn.active {
+  background: #ffffff;
+  color: #000000;
+  border-color: #404040;
+  font-weight: 700;
+}
+[data-theme="win98"] .ws-group,
+[data-theme="win98"] .hspice-job-card,
+[data-theme="win98"] .modal-card {
+  border-radius: 0;
+  border: 1px solid #404040;
+  box-shadow: inset 1px 1px 0 #ffffff, inset -1px -1px 0 #808080;
+}
+[data-theme="win98"] .modal-body input,
+[data-theme="win98"] .modal-body textarea,
+[data-theme="win98"] .composer-box {
+  background: #ffffff;
+  border: 1px solid #808080;
+  box-shadow: inset 1px 1px 0 #808080, inset -1px -1px 0 #ffffff;
 }
 [data-theme="win98"] .btn,
 [data-theme="win98"] .btn-icon,
@@ -5321,6 +5493,10 @@ html, body {
   background: #ffff55;
   color: #000000;
 }
+[data-theme="hitel"] .topbar .btn-count-pill {
+  background: #000000;
+  color: #55ff55;
+}
 [data-theme="hitel"] .topbar .status-pill {
   background: #000000;
   color: #ffff55;
@@ -5387,11 +5563,11 @@ html, body {
   color: #ffff55;
   letter-spacing: 0.08em;
 }
-[data-theme="hitel"] .msg-assistant .msg-meta::before {
+[data-theme="hitel"] .msg-assistant .msg-meta > span:first-child::before {
   content: "═══ [BBS] ";
   color: #55ffff;
 }
-[data-theme="hitel"] .msg-assistant .msg-meta::after {
+[data-theme="hitel"] .msg-assistant .msg-meta > span:first-child::after {
   content: " ═══";
   color: #55ffff;
 }
@@ -5467,8 +5643,32 @@ html, body {
 [data-theme="hitel"] .context-meter-pill,
 [data-theme="hitel"] .model-pill,
 [data-theme="hitel"] .sess-run-badge,
-[data-theme="hitel"] .modal-content {
+[data-theme="hitel"] .modal-card {
   border-radius: 0;
+}
+[data-theme="hitel"] .modal-card {
+  background: #000080;
+  border: 3px double #55ffff;
+  box-shadow: 7px 7px 0 #000000;
+}
+[data-theme="hitel"] .modal-body input,
+[data-theme="hitel"] .modal-body textarea {
+  background: #000044;
+  color: #ffff55;
+  border-color: #55ffff;
+  border-radius: 0;
+}
+[data-theme="hitel"] .diff-add {
+  background: rgba(85, 255, 85, 0.16);
+  color: #55ff55;
+}
+[data-theme="hitel"] .diff-del {
+  background: rgba(255, 85, 85, 0.2);
+  color: #ff7777;
+}
+[data-theme-tone="dark"] .chat-img-stage .chat-img-el {
+  background: #ffffff;
+  border-radius: 4px;
 }
 [data-theme="hitel"] .theme-popover {
   border-radius: 0;

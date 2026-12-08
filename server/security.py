@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import re
+import secrets
 import threading
 import time
 from collections import deque
@@ -135,3 +138,29 @@ def scan_skill_content(
         warnings.append("바이너리 파일 포함")
 
     return blocks, warnings
+
+
+def hash_admin_password(password: str, *, iterations: int = 200_000) -> str:
+    """Create a salted PBKDF2-HMAC-SHA256 password hash string (no plaintext stored)."""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"), salt, iterations)
+    return f"pbkdf2_sha256${iterations}${salt.hex()}${dk.hex()}"
+
+
+def verify_admin_password(password: str, encoded_hash: str) -> bool:
+    """Constant-time verification of a PBKDF2-HMAC-SHA256 hash string."""
+    if not password or not encoded_hash:
+        return False
+    parts = str(encoded_hash).strip().split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+        return False
+    try:
+        iterations = int(parts[1])
+        if iterations < 10_000 or iterations > 2_000_000:
+            return False
+        salt = bytes.fromhex(parts[2])
+        expected = bytes.fromhex(parts[3])
+    except ValueError:
+        return False
+    derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return hmac.compare_digest(derived, expected)

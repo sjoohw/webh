@@ -15,7 +15,7 @@ from server.config import Settings, get_settings
 from server.db import SkillDB
 from server.llm import LLMClient
 from server.routers import chat, skills
-from server.security import SlidingWindowLimiter
+from server.security import SlidingWindowLimiter, verify_admin_password
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "web" / "static"
@@ -47,6 +47,19 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.middleware("http")
     async def add_csp_headers(request: Request, call_next):
+        path = request.url.path
+        if (
+            path.startswith("/api/")
+            and not path.startswith("/api/admin/")
+            and path not in ("/api/config", "/api/health", "/api/agent/version")
+        ):
+            knox_hdr = (request.headers.get("X-Knox-Id") or "").strip()
+            agent_hdr = (request.headers.get("X-Agent-User") or "").strip()
+            if knox_hdr or agent_hdr:
+                try:
+                    app.state.db.record_access_identity_pair(knox_hdr, agent_hdr)
+                except Exception:
+                    pass
         response: Response = await call_next(request)
         # Allow local WebSocket bridge (ws://127.0.0.1:*) while keeping strict 'self' policy
         response.headers["Content-Security-Policy"] = (
@@ -56,7 +69,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:*; "
             "img-src 'self' data: blob:;"
         )
-        if request.url.path == "/" or request.url.path.startswith("/static/"):
+        if path == "/" or path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-cache, must-revalidate"
         return response
 
@@ -90,6 +103,88 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         user_key = knox or agent_user or client_ip or client_id
         presence[client_id] = (user_key, time.monotonic())
         return {"ok": True}
+
+    def _is_admin_user(request: Request) -> bool:
+        os_user = (request.headers.get("X-Agent-User") or "").strip().lower()
+        if not os_user:
+            return False
+        admins = {a.strip().lower() for a in (cfg.skill_hub_admins or []) if a and a.strip()}
+        return os_user in admins
+
+    def _authorize_admin_access(request: Request, password: str) -> None:
+        os_user = (request.headers.get("X-Agent-User") or "").strip()
+        if not os_user:
+            raise HTTPException(
+                status_code=401,
+                detail="관리자 인증(X-Agent-User)이 필요합니다.",
+            )
+        admins = {a.strip().lower() for a in (cfg.skill_hub_admins or []) if a and a.strip()}
+        if os_user.lower() not in admins:
+            raise HTTPException(
+                status_code=403,
+                detail="관리자(SKILL_HUB_ADMINS)만 접속 기록을 조회할 수 있습니다.",
+            )
+        client_ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or (
+            request.client.host if request.client else "unknown"
+        )
+        ok_rl, retry_after = app.state.rate_limiter.check_and_record(
+            f"admin_pw:{os_user.lower()}:{client_ip}",
+            limit=10,
+            window_sec=60,
+        )
+        if not ok_rl:
+            raise HTTPException(
+                status_code=429,
+                detail=f"비밀번호 시도 횟수가 너무 많습니다. {retry_after}초 후 다시 시도해 주세요.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        if not verify_admin_password(password, cfg.admin_access_password_hash):
+            raise HTTPException(
+                status_code=403,
+                detail="관리자 비밀번호가 올바르지 않습니다.",
+            )
+
+    def _render_access_pairs_response(report: Dict, fmt: str):
+        if str(fmt or "").strip().lower() in ("text", "txt", "tsv"):
+            lines = [f"# Access Identity Pairs (total={report['count']})"]
+            an = report["anomalies"]
+            if an["multi_knox_per_whoami"]:
+                lines.append("# [ALERT] Multi KNOX ID per whoami:")
+                for item in an["multi_knox_per_whoami"]:
+                    lines.append(f"#   whoami={item['whoami']} -> knox_ids={', '.join(item['knox_ids'])}")
+            if an["multi_whoami_per_knox"]:
+                lines.append("# [ALERT] Multi whoami per KNOX ID:")
+                for item in an["multi_whoami_per_knox"]:
+                    lines.append(f"#   knox_id={item['knox_id']} -> whoamis={', '.join(item['whoamis'])}")
+            lines.append("knox_id\twhoami\tfirst_seen_at\tlast_seen_at\thit_count")
+            for p in report["pairs"]:
+                lines.append(
+                    f"{p['knox_id'] or '-'}\t{p['whoami'] or '-'}\t{p['first_seen_at']}\t{p['last_seen_at']}\t{p['hit_count']}"
+                )
+            return PlainTextResponse("\n".join(lines) + "\n")
+        return report
+
+    @app.get("/api/admin/access-pairs")
+    def admin_access_pairs_get(request: Request, format: str = "json"):
+        """Admin-only audit list of deduplicated (knox_id, whoami) access pairs (CLI header auth)."""
+        password = (request.headers.get("X-Admin-Password") or "").strip()
+        _authorize_admin_access(request, password)
+        return _render_access_pairs_response(app.state.db.list_access_identity_pairs(), format)
+
+    @app.post("/api/admin/access-pairs")
+    async def admin_access_pairs_post(request: Request):
+        """Admin-only audit list via JSON body password (keeps password out of URLs/headers)."""
+        body = {}
+        try:
+            parsed = await request.json()
+            if isinstance(parsed, dict):
+                body = parsed
+        except Exception:
+            body = {}
+        password = str(body.get("password") or request.headers.get("X-Admin-Password") or "").strip()
+        fmt = str(body.get("format") or "json")
+        _authorize_admin_access(request, password)
+        return _render_access_pairs_response(app.state.db.list_access_identity_pairs(), fmt)
 
     @app.get("/api/health")
     def health():
@@ -129,6 +224,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "local_env_script": cfg.local_env_script,
             "max_local_tool_hops": cfg.max_local_tool_hops,
             "max_server_tool_hops": cfg.max_server_tool_hops,
+            "is_admin": _is_admin_user(request),
         }
 
     @app.get("/api/agent/version")

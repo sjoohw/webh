@@ -233,6 +233,13 @@ class Settings:
             os.getenv("SKILL_HUB_ADMINS") or os.getenv("ADMIN_USERS") or ""
         )
     )
+    # Salted PBKDF2-HMAC-SHA256 hash for admin-only access audit log (never store plaintext)
+    admin_access_password_hash: str = field(
+        default_factory=lambda: (
+            os.getenv("ADMIN_ACCESS_PASSWORD_HASH")
+            or "pbkdf2_sha256$200000$0a3136462426c7ecf2e2727f5465d577$f70cb8572cdc9990325fa108286e4113ec50895628e91a31b35b0ca0926ade9c"
+        ).strip()
+    )
     skill_content_max_bytes: int = field(
         default_factory=lambda: int(os.getenv("SKILL_CONTENT_MAX_BYTES", str(200 * 1024)))
     )

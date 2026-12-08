@@ -430,6 +430,75 @@ html, body {
   color: var(--signal);
   font-weight: 700;
 }
+.knox-policy-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--ink-muted);
+  opacity: 0.65;
+  margin-left: 4px;
+}
+.admin-access-trigger {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.admin-auth-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.admin-auth-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.admin-auth-row input {
+  flex: 1;
+}
+.admin-access-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.admin-access-toolbar input[type="search"] {
+  flex: 1;
+  min-width: 140px;
+}
+.admin-access-table-wrap {
+  max-height: 380px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.admin-access-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.admin-access-table th,
+.admin-access-table td {
+  padding: 7px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+.admin-access-table th {
+  position: sticky;
+  top: 0;
+  background: var(--surface-subtle);
+  color: var(--ink-muted);
+  font-weight: 600;
+  z-index: 1;
+}
+.admin-access-table td.mono-cell {
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.admin-access-table tr.is-anomaly td {
+  background: color-mix(in srgb, var(--warning, #d97706) 10%, transparent);
+}
 .field-hint {
   font-size: 11.5px;
   color: var(--ink-muted);

@@ -10,6 +10,7 @@ import base64
 import json
 import re
 import sqlite3
+import time
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
@@ -58,6 +59,15 @@ CREATE TABLE IF NOT EXISTS skill_files (
     size_bytes  INTEGER NOT NULL,
     is_text     INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (skill_id, rel_path)
+);
+
+CREATE TABLE IF NOT EXISTS access_identity_pairs (
+    knox_id       TEXT NOT NULL COLLATE NOCASE,
+    os_user       TEXT NOT NULL COLLATE NOCASE,
+    first_seen_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    last_seen_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+    hit_count     INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (knox_id, os_user)
 );
 """
 
@@ -268,6 +278,7 @@ class SkillDB:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._has_fts5 = False
         self._has_json1 = False
+        self._pair_last_write: Dict[Tuple[str, str], float] = {}
         self._init_schema()
 
     @contextmanager
@@ -1140,3 +1151,131 @@ class SkillDB:
                 (new_count, skill_id),
             )
             return status, liked, new_count
+
+    def record_access_identity_pair(
+        self,
+        knox_id: Optional[str],
+        os_user: Optional[str],
+        *,
+        throttle_sec: float = 300.0,
+    ) -> bool:
+        """Record a deduplicated (knox_id, whoami/os_user) access pair for admin auditing.
+
+        - Throttles repeated writes for the exact same pair in memory (default 5 min) so heartbeats
+          create near-zero SQLite write overhead while new pairs are persisted immediately.
+        - Avoids noisy partial rows when a complete (knox_id, os_user) pair already exists.
+        """
+        k = re.sub(r"[\r\n\t]+", " ", str(knox_id or "")).strip()[:128]
+        o = re.sub(r"[\r\n\t]+", " ", str(os_user or "")).strip()[:128]
+        if not k and not o:
+            return False
+
+        cache_key = (k.lower(), o.lower())
+        now = time.monotonic()
+        if throttle_sec > 0:
+            last = self._pair_last_write.get(cache_key)
+            if last is not None and (now - last) < throttle_sec:
+                return False
+
+        with self.connect(immediate=True) as conn:
+            if k and not o:
+                # Don't create a partial (knox_id, "") row if a complete pair for this knox_id already exists
+                has_full = conn.execute(
+                    "SELECT 1 FROM access_identity_pairs WHERE lower(knox_id) = lower(?) AND os_user != '' LIMIT 1",
+                    (k,),
+                ).fetchone()
+                if has_full:
+                    self._pair_last_write[cache_key] = now
+                    return False
+            elif o and not k:
+                # Don't create a partial ("", os_user) row if a complete pair for this os_user already exists
+                has_full = conn.execute(
+                    "SELECT 1 FROM access_identity_pairs WHERE lower(os_user) = lower(?) AND knox_id != '' LIMIT 1",
+                    (o,),
+                ).fetchone()
+                if has_full:
+                    self._pair_last_write[cache_key] = now
+                    return False
+            else:
+                # Complete pair seen: remove any earlier partial placeholders for this identity
+                conn.execute(
+                    "DELETE FROM access_identity_pairs WHERE (lower(knox_id) = lower(?) AND os_user = '') OR (knox_id = '' AND lower(os_user) = lower(?))",
+                    (k, o),
+                )
+
+            cur = conn.execute(
+                """
+                UPDATE access_identity_pairs
+                SET last_seen_at = CURRENT_TIMESTAMP,
+                    hit_count = COALESCE(hit_count, 0) + 1
+                WHERE lower(knox_id) = lower(?) AND lower(os_user) = lower(?)
+                """,
+                (k, o),
+            )
+            if cur.rowcount == 0:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO access_identity_pairs (knox_id, os_user, hit_count)
+                    VALUES (?, ?, 1)
+                    """,
+                    (k, o),
+                )
+
+        if len(self._pair_last_write) > 5000:
+            self._pair_last_write.clear()
+        self._pair_last_write[cache_key] = now
+        return True
+
+    def list_access_identity_pairs(self) -> Dict[str, Any]:
+        """Return all deduplicated (knox_id, os_user) pairs plus multi-ID anomaly highlights."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT knox_id, os_user, first_seen_at, last_seen_at, hit_count
+                FROM access_identity_pairs
+                ORDER BY last_seen_at DESC, knox_id ASC, os_user ASC
+                """
+            ).fetchall()
+
+        pairs = [
+            {
+                "knox_id": r["knox_id"],
+                "whoami": r["os_user"],
+                "first_seen_at": r["first_seen_at"],
+                "last_seen_at": r["last_seen_at"],
+                "hit_count": int(r["hit_count"] or 0),
+            }
+            for r in rows
+        ]
+
+        by_os: Dict[str, List[str]] = {}
+        by_knox: Dict[str, List[str]] = {}
+        for p in pairs:
+            k = (p["knox_id"] or "").strip()
+            o = (p["whoami"] or "").strip()
+            if k and o:
+                by_os.setdefault(o.lower(), [])
+                if k.lower() not in [x.lower() for x in by_os[o.lower()]]:
+                    by_os[o.lower()].append(k)
+                by_knox.setdefault(k.lower(), [])
+                if o.lower() not in [x.lower() for x in by_knox[k.lower()]]:
+                    by_knox[k.lower()].append(o)
+
+        multi_knox_per_whoami = [
+            {"whoami": o, "knox_ids": sorted(ks)}
+            for o, ks in sorted(by_os.items())
+            if len(ks) > 1
+        ]
+        multi_whoami_per_knox = [
+            {"knox_id": k, "whoamis": sorted(os_list)}
+            for k, os_list in sorted(by_knox.items())
+            if len(os_list) > 1
+        ]
+        return {
+            "count": len(pairs),
+            "pairs": pairs,
+            "anomalies": {
+                "multi_knox_per_whoami": multi_knox_per_whoami,
+                "multi_whoami_per_knox": multi_whoami_per_knox,
+            },
+        }

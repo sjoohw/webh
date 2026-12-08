@@ -1956,6 +1956,97 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual(res_btw.status_code, 200)
         self.assertIn("응답 스타일: 단어만", fake.calls[-1]["messages"][0]["content"])
 
+    def test_admin_only_deduplicated_access_identity_pairs(self):
+        from server.security import hash_admin_password
+
+        self.app.state.settings.skill_hub_admins = ["sec.admin"]
+        self.app.state.settings.admin_access_password_hash = hash_admin_password("test-admin-pin")
+
+        # 1) Regular user traffic with partial then complete pair, plus duplicate hits
+        self.client.post(
+            "/api/presence",
+            headers={"X-Knox-Id": "alice.kim"},
+            json={"client_id": "tab1"},
+        )
+        self.client.post(
+            "/api/presence",
+            headers={"X-Knox-Id": "alice.kim", "X-Agent-User": "alice"},
+            json={"client_id": "tab1"},
+        )
+        # Case-variant repeat -> must deduplicate cleanly
+        self.client.get(
+            "/api/skills",
+            headers={"X-Knox-Id": "ALICE.KIM", "X-Agent-User": "ALICE"},
+        )
+        # Subsequent partial hit after full pair already recorded -> must NOT re-add partial row
+        self.client.post(
+            "/api/presence",
+            headers={"X-Knox-Id": "alice.kim"},
+            json={"client_id": "tab2"},
+        )
+        # Suspicious cross-ID usage: alice OS account also uses bob.lee KNOX ID
+        self.client.post(
+            "/api/presence",
+            headers={"X-Knox-Id": "bob.lee", "X-Agent-User": "alice"},
+            json={"client_id": "tab3"},
+        )
+
+        # 2) /api/config exposes is_admin strictly based on X-Agent-User
+        self.assertFalse(self.client.get("/api/config", headers={"X-Agent-User": "alice"}).json()["is_admin"])
+        self.assertFalse(self.client.get("/api/config", headers={"X-Knox-Id": "sec.admin"}).json()["is_admin"])
+        self.assertTrue(self.client.get("/api/config", headers={"X-Agent-User": "sec.admin"}).json()["is_admin"])
+
+        # 3) Access control: unauthenticated -> 401; non-admin -> 403; wrong/missing password -> 403
+        self.assertEqual(self.client.get("/api/admin/access-pairs").status_code, 401)
+        self.assertEqual(
+            self.client.get("/api/admin/access-pairs", headers={"X-Knox-Id": "sec.admin"}).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/admin/access-pairs",
+                headers={"X-Agent-User": "alice"},
+                json={"password": "test-admin-pin"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/admin/access-pairs",
+                headers={"X-Agent-User": "sec.admin"},
+                json={"password": "wrong-password"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get("/api/admin/access-pairs", headers={"X-Agent-User": "sec.admin"}).status_code,
+            403,
+        )
+
+        # 4) Admin + valid PBKDF2 password -> 200 JSON with deduped pairs & anomaly alert
+        r_json = self.client.post(
+            "/api/admin/access-pairs",
+            headers={"X-Agent-User": "sec.admin"},
+            json={"password": "test-admin-pin"},
+        )
+        self.assertEqual(r_json.status_code, 200)
+        body = r_json.json()
+        self.assertEqual(body["count"], 2)
+        pair_set = {(p["knox_id"].lower(), p["whoami"].lower()) for p in body["pairs"]}
+        self.assertEqual(pair_set, {("alice.kim", "alice"), ("bob.lee", "alice")})
+        self.assertEqual(len(body["anomalies"]["multi_knox_per_whoami"]), 1)
+        self.assertEqual(body["anomalies"]["multi_knox_per_whoami"][0]["whoami"], "alice")
+
+        # 5) Text/TSV format for quick CLI inspection via X-Admin-Password header
+        r_txt = self.client.get(
+            "/api/admin/access-pairs?format=text",
+            headers={"X-Agent-User": "sec.admin", "X-Admin-Password": "test-admin-pin"},
+        )
+        self.assertEqual(r_txt.status_code, 200)
+        self.assertIn("Multi KNOX ID per whoami", r_txt.text)
+        self.assertIn("alice.kim\talice", r_txt.text)
+        self.assertIn("bob.lee\talice", r_txt.text)
+
 
 if __name__ == "__main__":
     unittest.main()

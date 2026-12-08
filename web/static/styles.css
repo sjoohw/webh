@@ -825,20 +825,27 @@ html, body {
   height: 9px;
   border-width: 1.5px;
 }
-.hspice-poll-progress {
+.hspice-poll-segments {
+  display: grid;
+  grid-template-columns: repeat(10, 1fr);
+  gap: 3px;
   width: 100%;
-  height: 2px;
-  border-radius: 999px;
-  background: var(--border);
-  overflow: hidden;
-  margin-top: -2px;
+  height: 4px;
+  margin-top: -1px;
 }
-.hspice-poll-progress-fill {
+.hspice-poll-seg {
   display: block;
   height: 100%;
-  width: 0%;
+  border-radius: 2px;
+  background: var(--border);
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+.hspice-poll-seg.is-filled {
   background: var(--accent);
-  transition: width 0.35s linear;
+}
+.hspice-poll-segments.is-polling .hspice-poll-seg {
+  background: var(--accent);
+  opacity: 0.65;
 }
 .hspice-add-form {
   display: flex;

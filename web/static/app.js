@@ -1732,10 +1732,20 @@
     return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
+  function setHspicePollSegments(filledCount, { visible = false, polling = false } = {}) {
+    const progWrap = $("hspicePollProgress");
+    if (!progWrap) return;
+    progWrap.classList.toggle("hidden", !visible);
+    progWrap.classList.toggle("is-polling", Boolean(polling));
+    const segs = progWrap.querySelectorAll(".hspice-poll-seg");
+    const n = Math.max(0, Math.min(segs.length, Number(filledCount) || 0));
+    segs.forEach((el, idx) => {
+      el.classList.toggle("is-filled", polling || idx < n);
+    });
+  }
+
   function updateHspicePollMetaUI() {
     const metaEl = $("hspicePollMeta");
-    const progWrap = $("hspicePollProgress");
-    const progFill = $("hspicePollProgressFill");
     if (!metaEl) return;
 
     const enabled = $("hspiceAutoPollCheck") ? $("hspiceAutoPollCheck").checked : false;
@@ -1744,17 +1754,14 @@
     if (!relay.connected) {
       metaEl.classList.remove("is-polling");
       metaEl.textContent = "미연결";
-      if (progWrap) progWrap.classList.add("hidden");
+      setHspicePollSegments(0, { visible: false });
       return;
     }
 
     if (state.hspicePolling) {
       metaEl.classList.add("is-polling");
       metaEl.innerHTML = `<span class="spinner hspice-poll-spinner" aria-hidden="true"></span><span>갱신 중...</span>`;
-      if (progWrap && progFill) {
-        progWrap.classList.toggle("hidden", !enabled);
-        progFill.style.width = "100%";
-      }
+      setHspicePollSegments(10, { visible: enabled, polling: true });
       return;
     }
 
@@ -1764,15 +1771,12 @@
     if (enabled && isActivePanel && state.hspiceNextPollAt > 0) {
       const remainMs = Math.max(0, state.hspiceNextPollAt - Date.now());
       const remainSec = Math.ceil(remainMs / 1000);
-      const pct = Math.min(100, Math.max(0, Math.round(((HSPICE_POLL_INTERVAL_MS - remainMs) / HSPICE_POLL_INTERVAL_MS) * 100)));
+      const filledCount = Math.min(10, Math.max(0, 10 - remainSec));
       metaEl.textContent = lastStr ? `${lastStr} · ${remainSec}초 후` : `${remainSec}초 후 갱신`;
-      if (progWrap && progFill) {
-        progWrap.classList.remove("hidden");
-        progFill.style.width = `${pct}%`;
-      }
+      setHspicePollSegments(filledCount, { visible: true, polling: false });
     } else {
       metaEl.textContent = lastStr ? `${lastStr} 갱신` : "자동 갱신 꺼짐";
-      if (progWrap) progWrap.classList.add("hidden");
+      setHspicePollSegments(0, { visible: false });
     }
   }
 

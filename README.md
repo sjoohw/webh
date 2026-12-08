@@ -1,6 +1,6 @@
 # SPICEmate for DVC/SRAM2 (`webh`)
 
-폐쇄망 환경에서 **단일 중앙 웹 서버**로 사내 다중 LLM과 공용 Skill Hub를 제공하되, **모든 파일 작업·명령 실행·로컬 MCP(`hspice-mcp`)는 사용자 본인의 OS 계정과 지정 Workspace 경로**에서 수행하는 3단 브라우저 릴레이 플랫폼입니다.
+폐쇄망 환경에서 **단일 중앙 웹 서버**로 사내 다중 LLM과 Skill Hub를 제공하되, **모든 파일 작업·명령 실행·로컬 MCP(`hspice-mcp`)는 사용자 본인의 OS 계정과 지정 Workspace 경로**에서 수행하는 3단 브라우저 릴레이 플랫폼입니다.
 
 > **현재 버전**: Web UI `v1.9.0` (`server/config.py:WEB_UI_VERSION`) · Go 로컬 에이전트 `v1.6.3` (`harness/main.go:agentVersion`)
 
@@ -100,7 +100,7 @@ webh/
 - **`Jobs` / `HSPICE` 탭**: 연결된 `hspice-mcp` read-only 툴(`get_managed_hspice_job`) 및 스케줄러(`bjobs`/`jjobs`)를 안전하게 폴링(`JOB_MONITOR_FILTERS`로 큐/프로세스 필터링), `폴더 보기`로 `run_directory` 즉시 이동.
 
 ### 4. Skill Hub & 서버/로컬 스킬
-- **3계층 스킬**: 서버 기본 스킬(`skills/Default/` 기본 ON), 서버 Tech별 카테고리 스킬(`skills/<Tech>/` 기본 OFF), 사용자 로컬 스킬(`~/.agent-harness/skills/`), 공용 **Skill Hub**(SQLite FTS5 검색·Top 5·좋아요).
+- **3계층 스킬**: 서버 기본 스킬(`skills/Default/` 기본 ON), 서버 Tech별 카테고리 스킬(`skills/<Tech>/` 기본 OFF), 사용자 로컬 스킬(`~/.agent-harness/skills/`), **Skill Hub**(SQLite FTS5 검색·Top 5·좋아요).
 - **버전 관리 & 공동 편집자(Co-Authors)**: 수정 시 자동 버전 업(`1.0` → `1.1`) 및 로컬 설치본과의 업데이트 동기화, OS `whoami` 검증 기반 작성자·공동편집자(`can_edit`) vs 삭제 권한(`can_delete`) 분리.
 - **ZIP 멀티파일 패키지 & 자동 마스킹**: 예제 스크립트 포함 `.zip` 스킬 업로드/미리보기/다운로드, 개인 경로·IP·시크릿 자동 마스킹, 채팅창 **`현재 대화 Skill화`** 지원.
 

@@ -181,7 +181,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "search_skill_hub",
-            "description": "사내 공용 Skill Hub에서 키워드로 스킬을 검색합니다. 사용자가 Hub에 관련 스킬이 있는지 찾거나 추천을 요청할 때 호출하세요.",
+            "description": "Skill Hub에서 키워드로 스킬을 검색합니다. 사용자가 Hub에 관련 스킬이 있는지 찾거나 추천을 요청할 때 호출하세요.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -200,7 +200,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_hub_skill",
-            "description": "사내 공용 Skill Hub의 특정 스킬(skill_id) 상세 본문(SKILL.md)을 조회합니다.",
+            "description": "Skill Hub의 특정 스킬(skill_id) 상세 본문(SKILL.md)을 조회합니다.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -243,7 +243,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": HYBRID_INSTALL_TOOL,
-            "description": "사내 공용 Skill Hub의 특정 스킬(skill_id)을 사용자 PC의 로컬 스킬(~/.agent-harness/skills/)에 즉시 설치합니다. 사용자가 Hub 스킬 설치를 원할 때 호출하세요.",
+            "description": "Skill Hub의 특정 스킬(skill_id)을 사용자 PC의 로컬 스킬(~/.agent-harness/skills/)에 즉시 설치합니다. 사용자가 Hub 스킬 설치를 원할 때 호출하세요.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -527,7 +527,7 @@ def _build_system_prompt(
         "- 파이썬(matplotlib 등)으로 그래프·플롯 이미지를 생성한 경우, Workspace 내부에 .png(또는 .svg) 파일로 저장하고 응답 본문에 Markdown 이미지 문법(예: `![그래프 제목](상대경로.png)`)으로 포함해 주세요. 웹 UI가 해당 이미지를 채팅창에 바로 렌더링합니다.",
         "- 사용자에게 여러 선택지나 누락된 SPICE 조건(노드명·Version·코너·측정항목 등)을 확인해야 할 때는 `ask_user_question` 툴을 활용해 선택 버튼 + 직접 입력 카드로 빠르게 응답받을 수 있습니다.",
         "- 3단계 이상의 복합 작업(분석 → 수정 → 실행 → 검증/플롯 등)을 수행할 때는 `update_task_plan` 툴로 단계별 진행 체크리스트를 시작·중간·완료 시점에 갱신해 주세요.",
-        "- 사내 공용 Skill Hub 탐색 요청이 오면 search_skill_hub, get_hub_skill 툴을 사용해 정확한 ID·제목·작성자·좋아요 수를 안내하고, 사용자가 설치를 원하면 install_hub_skill(skill_id) 툴로 즉시 로컬에 설치해 주세요.",
+        "- Skill Hub 탐색 요청이 오면 search_skill_hub, get_hub_skill 툴을 사용해 정확한 ID·제목·작성자·좋아요 수를 안내하고, 사용자가 설치를 원하면 install_hub_skill(skill_id) 툴로 즉시 로컬에 설치해 주세요.",
         "",
         "## SPICE 작업 기본 하네스 (사전 필수 정보 확인)",
         "사용자가 SPICE 넷리스트 작성, 시뮬레이션 셋업/실행, 소자 특성 측정 등 SPICE 시뮬레이션 작업을 요청하면, 임의로 조건·옵션·소자 파라미터를 가정해 진행하지 말고 아래 순서대로 확인하세요.",

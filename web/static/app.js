@@ -7683,7 +7683,7 @@
       return;
     }
     if (!relay.userId && !state.userConfig.knox_id) {
-      setHubUploadError("공용 Skill Hub 업로드는 로컬 에이전트 연결 또는 KNOX ID 설정이 필요합니다.");
+      setHubUploadError("Skill Hub 업로드는 로컬 에이전트 연결 또는 KNOX ID 설정이 필요합니다.");
       return;
     }
 
@@ -7998,7 +7998,7 @@
     }
 
     if (!saveLocal && !shareHub) {
-      showToast("로컬 저장 또는 공용 Skill Hub 공유 중 하나 이상을 선택해 주세요.");
+      showToast("로컬 저장 또는 Skill Hub 공유 중 하나 이상을 선택해 주세요.");
       return;
     }
 
@@ -8010,7 +8010,7 @@
 
     if (shareHub) {
       if (!relay.userId && !state.userConfig.knox_id) {
-        showToast("공용 Skill Hub 업로드는 로컬 에이전트 연결 또는 KNOX ID 설정이 필요합니다.");
+        showToast("Skill Hub 업로드는 로컬 에이전트 연결 또는 KNOX ID 설정이 필요합니다.");
         return;
       }
       const res = await fetch("/api/skills", {
@@ -8059,8 +8059,8 @@
       await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
       showToast(
         filesPayload.length > 0
-          ? `공용 Skill Hub에 패키지(v${createdVer}, 부속 파일 ${filesPayload.length}개 포함)를 공유했습니다.`
-          : `공용 Skill Hub에 공유했습니다 (v${createdVer}).`
+          ? `Skill Hub에 패키지(v${createdVer}, 부속 파일 ${filesPayload.length}개 포함)를 공유했습니다.`
+          : `Skill Hub에 공유했습니다 (v${createdVer}).`
       );
     } else if (saveLocal) {
       const localVer = normalizeVersionClient(version || "1.0");

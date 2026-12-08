@@ -300,3 +300,82 @@ func TestSyncLauncherScript(t *testing.T) {
 		t.Fatalf("unexpected launcher.sh content")
 	}
 }
+
+func TestSessionStateStorageAndDiskSpace(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	// 1) Default location under ~/.agent-harness/sessions/sessions.json
+	initial, err := loadSessionState("")
+	if err != nil {
+		t.Fatalf("loadSessionState failed: %v", err)
+	}
+	if initial["exists"] != false {
+		t.Fatalf("expected exists=false initially, got %v", initial["exists"])
+	}
+	expectedDefaultDir := filepath.Join(home, ".agent-harness", "sessions")
+	if initial["dir"] != expectedDefaultDir {
+		t.Fatalf("expected default dir %s, got %v", expectedDefaultDir, initial["dir"])
+	}
+
+	sampleData := map[string]any{
+		"workspaces": []any{
+			map[string]any{
+				"id":   "ws_1",
+				"name": "sram",
+				"path": "/work/sram",
+			},
+		},
+		"activeWorkspaceId": "ws_1",
+		"activeSessionId":   "sess_1",
+	}
+	saved, err := saveSessionState(sampleData, "")
+	if err != nil {
+		t.Fatalf("saveSessionState failed: %v", err)
+	}
+	if saved["saved"] != true {
+		t.Fatalf("expected saved=true")
+	}
+
+	loaded, err := loadSessionState("")
+	if err != nil {
+		t.Fatalf("loadSessionState after save failed: %v", err)
+	}
+	if loaded["exists"] != true {
+		t.Fatalf("expected exists=true after save")
+	}
+
+	// 2) Custom session_storage_dir in UserConfig
+	customDir := filepath.Join(t.TempDir(), "my-sessions")
+	cfgRes, err := saveUserConfig(map[string]any{
+		"knox_id":             "alice.kim",
+		"session_storage_dir": customDir,
+	})
+	if err != nil {
+		t.Fatalf("saveUserConfig with session_storage_dir failed: %v", err)
+	}
+	if cfgRes["effective_session_dir"] != customDir {
+		t.Fatalf("expected effective_session_dir %s, got %v", customDir, cfgRes["effective_session_dir"])
+	}
+
+	info, err := inspectStorageDiskSpace(customDir)
+	if err != nil {
+		t.Fatalf("inspectStorageDiskSpace failed: %v", err)
+	}
+	if info["dir"] != customDir {
+		t.Fatalf("expected inspected dir %s, got %v", customDir, info["dir"])
+	}
+
+	// 3) Corrupted JSON file handled gracefully without error crash
+	corruptPath := filepath.Join(customDir, defaultSessionFileName)
+	if err := os.WriteFile(corruptPath, []byte("{broken json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corruptRes, err := loadSessionState("")
+	if err != nil {
+		t.Fatalf("expected graceful corrupted result, got err: %v", err)
+	}
+	if corruptRes["corrupted"] != true {
+		t.Fatalf("expected corrupted=true, got %v", corruptRes)
+	}
+}

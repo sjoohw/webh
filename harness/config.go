@@ -10,8 +10,27 @@ import (
 
 // UserConfig stores per-user personal settings in ~/.agent-harness/config.json (chmod 600).
 type UserConfig struct {
-	KnoxID           string `json:"knox_id"`
-	DefaultWorkspace string `json:"default_workspace,omitempty"`
+	KnoxID            string `json:"knox_id"`
+	DefaultWorkspace  string `json:"default_workspace,omitempty"`
+	SessionStorageDir string `json:"session_storage_dir,omitempty"`
+}
+
+func buildUserConfigMap(cfg UserConfig, cfgPath string) map[string]any {
+	dirPath, filePath, isDefault, err := resolveSessionStoragePaths(cfg.SessionStorageDir)
+	var disk DiskSpaceInfo
+	if err == nil && dirPath != "" {
+		disk, _ = getDiskSpace(dirPath)
+	}
+	return map[string]any{
+		"knox_id":               cfg.KnoxID,
+		"default_workspace":     cfg.DefaultWorkspace,
+		"session_storage_dir":   cfg.SessionStorageDir,
+		"effective_session_dir": dirPath,
+		"session_file_path":     filePath,
+		"session_is_default":    isDefault,
+		"disk":                  disk,
+		"path":                  cfgPath,
+	}
 }
 
 func userConfigPath() (string, error) {
@@ -44,6 +63,7 @@ func loadUserConfig() (UserConfig, string, error) {
 	}
 	cfg.KnoxID = strings.TrimSpace(cfg.KnoxID)
 	cfg.DefaultWorkspace = strings.TrimSpace(cfg.DefaultWorkspace)
+	cfg.SessionStorageDir = strings.TrimSpace(cfg.SessionStorageDir)
 	return cfg, p, nil
 }
 
@@ -75,6 +95,27 @@ func saveUserConfig(params map[string]any) (map[string]any, error) {
 				cur.DefaultWorkspace = strings.TrimSpace(s)
 			}
 		}
+		if v, ok := params["session_storage_dir"]; ok {
+			if s, ok := v.(string); ok {
+				trimmed := strings.TrimSpace(s)
+				if trimmed == "" {
+					cur.SessionStorageDir = ""
+				} else {
+					expanded, expErr := expandUserStoragePath(trimmed)
+					if expErr != nil {
+						return nil, expErr
+					}
+					targetDir := expanded
+					if strings.HasSuffix(strings.ToLower(expanded), ".json") {
+						targetDir = filepath.Dir(expanded)
+					}
+					if err := os.MkdirAll(targetDir, 0o700); err != nil {
+						return nil, formatStorageError("대화 저장 위치 생성", targetDir, err)
+					}
+					cur.SessionStorageDir = expanded
+				}
+			}
+		}
 	}
 
 	raw, err := json.MarshalIndent(cur, "", "  ")
@@ -85,15 +126,12 @@ func saveUserConfig(params map[string]any) (map[string]any, error) {
 
 	tmp := p + ".tmp"
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return nil, err
+		_ = os.Remove(tmp)
+		return nil, formatStorageError("개인 설정 저장", p, err)
 	}
 	if err := os.Rename(tmp, p); err != nil {
 		_ = os.Remove(tmp)
-		return nil, err
+		return nil, formatStorageError("개인 설정 반영", p, err)
 	}
-	return map[string]any{
-		"knox_id":           cur.KnoxID,
-		"default_workspace": cur.DefaultWorkspace,
-		"path":              p,
-	}, nil
+	return buildUserConfigMap(cur, p), nil
 }

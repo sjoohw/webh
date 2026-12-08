@@ -50,7 +50,7 @@
 
   const state = {
     config: { app_title: "SPICEmate for DVC/SRAM2", agent_scheme: "myagent", server_url: location.origin, llm_model: "" },
-    userConfig: { knox_id: "", default_workspace: "", onboarded: false },
+    userConfig: { knox_id: "", default_workspace: "", session_storage_dir: "", onboarded: false },
     workspaces: [],
     activeWorkspaceId: null,
     activeSessionId: null,
@@ -112,6 +112,12 @@
     pendingSettingsResponseStyle: "fluent",
     isAdmin: false,
     adminAccessReport: null,
+    sessionDiskInfo: null,
+    sessionStorageEffectiveDir: "",
+    sessionFileBytes: 0,
+    sessionDiskSaveTimer: null,
+    sessionDiskSaveFailed: false,
+    storageAlertDismissed: false,
     notifyEnabled: false,
     baseDocumentTitle: "SPICEmate for DVC/SRAM2",
     editingQueueItem: null,
@@ -350,6 +356,7 @@
         state.userConfig = {
           knox_id: String(parsed.knox_id || "").trim(),
           default_workspace: String(parsed.default_workspace || "").trim(),
+          session_storage_dir: String(parsed.session_storage_dir || "").trim(),
           onboarded: Boolean(parsed.onboarded),
         };
       }
@@ -672,12 +679,151 @@
     if (btn) btn.classList.toggle("hidden", !state.isAdmin);
   }
 
-  function openSettingsModal(isFirstUse = false) {
+  function showStorageAlertBanner(message, { critical = true, forceShow = false } = {}) {
+    const banner = $("storageAlertBanner");
+    const tag = $("storageAlertTag");
+    const text = $("storageAlertText");
+    if (!banner || !text) return;
+    if (!forceShow && state.storageAlertDismissed && !critical) return;
+    if (forceShow) state.storageAlertDismissed = false;
+    banner.classList.toggle("is-warn", !critical);
+    if (tag) tag.textContent = critical ? "저장 실패 · 용량 부족" : "용량 주의";
+    text.textContent = String(message || "");
+    banner.classList.remove("hidden");
+  }
+
+  function hideStorageAlertBanner() {
+    const banner = $("storageAlertBanner");
+    if (banner) banner.classList.add("hidden");
+  }
+
+  function setSettingsStorageError(msg = "") {
+    const el = $("cfgSessionStorageError");
+    if (!el) return;
+    if (msg) {
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    } else {
+      el.textContent = "";
+      el.classList.add("hidden");
+    }
+  }
+
+  function renderSettingsDiskBadge(info = null, errMsg = "") {
+    const badge = $("cfgSessionDiskBadge");
+    const hint = $("cfgSessionStorageHint");
+    if (!badge) return;
+    badge.classList.remove("is-ok", "is-low", "is-critical", "is-unknown");
+
+    if (errMsg) {
+      badge.classList.add("is-critical");
+      badge.textContent = "경로/용량 오류";
+      badge.title = errMsg;
+      setSettingsStorageError(errMsg);
+      return;
+    }
+    setSettingsStorageError("");
+
+    if (!relay.connected) {
+      badge.classList.add("is-unknown");
+      badge.textContent = "에이전트 미연결";
+      badge.title = "로컬 에이전트를 연결하면 남은 용량을 확인할 수 있습니다.";
+      return;
+    }
+    if (info && info.unsupported) {
+      badge.classList.add("is-unknown");
+      badge.textContent = "에이전트 v1.6.4+ 필요";
+      badge.title = "로컬 에이전트 업데이트 후 디스크 용량 확인 및 파일 저장이 활성화됩니다.";
+      return;
+    }
+
+    const disk = info?.disk || state.sessionDiskInfo;
+    const effDir = info?.dir || info?.effective_session_dir || state.sessionStorageEffectiveDir || "~/.agent-harness/sessions";
+    const fileBytes = typeof info?.file_bytes === "number" ? info.file_bytes : state.sessionFileBytes;
+
+    if (!disk || !disk.available) {
+      badge.classList.add("is-unknown");
+      badge.textContent = "용량 정보 없음";
+      badge.title = effDir;
+    } else {
+      const availStr = formatBytes(disk.avail_bytes || 0);
+      const totalStr = formatBytes(disk.total_bytes || 0);
+      const pct = Number(disk.used_percent || 0).toFixed(1);
+      badge.textContent = `남은 용량 ${availStr} / ${totalStr} (${pct}% 사용)`;
+      badge.title = `확인 경로: ${disk.checked_dir || effDir}`;
+      if (disk.critical_space) {
+        badge.classList.add("is-critical");
+      } else if (disk.low_space) {
+        badge.classList.add("is-low");
+      } else {
+        badge.classList.add("is-ok");
+      }
+    }
+
+    if (hint) {
+      const sizeText = fileBytes > 0 ? ` · 현재 세션 파일 ${formatBytes(fileBytes)}` : "";
+      hint.innerHTML = `실제 저장 경로: <code>${escapeHtml(effDir)}/sessions.json</code>${escapeHtml(sizeText)} (비워두면 <code>~/.agent-harness/sessions</code> 사용)`;
+    }
+  }
+
+  async function checkSettingsSessionDiskSpace(rawDir = null) {
+    const inputEl = $("cfgSessionStorageDir");
+    const targetDir = rawDir !== null ? String(rawDir).trim() : String(inputEl?.value || "").trim();
+    const badge = $("cfgSessionDiskBadge");
+    if (!relay.connected) {
+      renderSettingsDiskBadge(null, "");
+      return null;
+    }
+    if (badge) {
+      badge.className = "disk-space-pill is-unknown";
+      badge.textContent = "용량 확인 중...";
+    }
+    try {
+      const info = await relay.getStorageDiskSpace(targetDir);
+      if (info && !info.unsupported) {
+        if (!targetDir || targetDir === (state.userConfig.session_storage_dir || "")) {
+          state.sessionDiskInfo = info.disk || state.sessionDiskInfo;
+          state.sessionStorageEffectiveDir = info.dir || state.sessionStorageEffectiveDir;
+          state.sessionFileBytes = Number(info.file_bytes || 0);
+        }
+      }
+      renderSettingsDiskBadge(info, "");
+      return info;
+    } catch (e) {
+      renderSettingsDiskBadge(null, e.message || "저장 경로 용량 확인 실패");
+      return null;
+    }
+  }
+
+  function evaluateDiskHealthBanner(disk, dirPath = "") {
+    if (!disk || !disk.available) return;
+    state.sessionDiskInfo = disk;
+    const pathLabel = dirPath || disk.checked_dir || state.sessionStorageEffectiveDir || "~/.agent-harness/sessions";
+    if (disk.critical_space) {
+      showStorageAlertBanner(
+        `대화 저장 경로(${pathLabel})의 남은 용량이 ${formatBytes(disk.avail_bytes || 0)}로 매우 부족합니다(${Number(disk.used_percent || 0).toFixed(1)}% 사용). 저장 실패를 막으려면 저장 위치를 여유 있는 경로로 변경해 주세요.`,
+        { critical: true, forceShow: false }
+      );
+    } else if (disk.low_space) {
+      showStorageAlertBanner(
+        `대화 저장 경로(${pathLabel})의 남은 용량이 ${formatBytes(disk.avail_bytes || 0)}입니다(${Number(disk.used_percent || 0).toFixed(1)}% 사용).`,
+        { critical: false, forceShow: false }
+      );
+    } else if (!state.sessionDiskSaveFailed) {
+      hideStorageAlertBanner();
+    }
+  }
+
+  function openSettingsModal(isFirstUse = false, { focusStorage = false } = {}) {
     $("settingsModalTitle").textContent = isFirstUse
       ? "처음 사용 설정 안내 (Notice)"
       : "개인 설정 (Settings)";
     $("firstUseNoticeBox").classList.toggle("hidden", !isFirstUse);
     $("cfgKnoxId").value = state.userConfig.knox_id || "";
+    if ($("cfgSessionStorageDir")) {
+      $("cfgSessionStorageDir").value = state.userConfig.session_storage_dir || "";
+    }
+    setSettingsStorageError("");
     renderSettingsThoughtModeUI(state.thoughtMode);
     renderSettingsResponseStyleUI(state.responseStyle);
     $("settingsInstallSection").classList.toggle("hidden", relay.connected);
@@ -690,8 +836,14 @@
     const adminBtn = $("openAdminAccessBtn");
     if (adminBtn) adminBtn.classList.toggle("hidden", !state.isAdmin);
     refreshAdminVisibility();
+    renderSettingsDiskBadge(null, "");
+    if (relay.connected) {
+      checkSettingsSessionDiskSpace(state.userConfig.session_storage_dir || "");
+    }
     openModal("settingsModal");
-    if (!state.userConfig.knox_id) {
+    if (focusStorage && $("cfgSessionStorageDir")) {
+      setTimeout(() => $("cfgSessionStorageDir").focus(), 40);
+    } else if (!state.userConfig.knox_id) {
       setTimeout(() => $("cfgKnoxId").focus(), 40);
     }
   }
@@ -704,7 +856,12 @@
       return;
     }
 
+    const prevStorageDir = String(state.userConfig.session_storage_dir || "").trim();
+    const nextStorageDir = String($("cfgSessionStorageDir")?.value || "").trim();
+    setSettingsStorageError("");
+
     state.userConfig.knox_id = knoxId;
+    state.userConfig.session_storage_dir = nextStorageDir;
     state.userConfig.onboarded = true;
     saveUserConfigLocal();
     sendPresencePing();
@@ -713,13 +870,37 @@
 
     if (relay.connected) {
       try {
-        await relay.saveUserConfig({
+        const savedCfg = await relay.saveUserConfig({
           knox_id: knoxId,
           default_workspace: state.userConfig.default_workspace || "",
+          session_storage_dir: nextStorageDir,
         });
-        showToast(`개인 설정(~/.agent-harness/config.json)에 KNOX ID '${knoxId}' 저장 완료`);
+        if (savedCfg) {
+          state.userConfig.session_storage_dir = String(savedCfg.session_storage_dir || "").trim();
+          state.sessionStorageEffectiveDir = savedCfg.effective_session_dir || state.sessionStorageEffectiveDir;
+          if (savedCfg.disk) {
+            state.sessionDiskInfo = savedCfg.disk;
+            evaluateDiskHealthBanner(savedCfg.disk, savedCfg.effective_session_dir);
+          }
+          saveUserConfigLocal();
+        }
+        // Immediately persist sessions to the new path (or retry if previous save failed)
+        if (nextStorageDir !== prevStorageDir || state.sessionDiskSaveFailed) {
+          const ok = await flushWorkspacesToLocalDisk(true);
+          if (!ok) {
+            setSettingsStorageError("새 저장 위치에 대화를 저장하지 못했습니다. 남은 용량이나 권한을 확인해 주세요.");
+            return;
+          }
+        }
+        showToast(`개인 설정 저장 완료 (세션 저장 위치: ${state.sessionStorageEffectiveDir || "~/.agent-harness/sessions"})`);
       } catch (e) {
-        showToast(`브라우저 저장 완료 (로컬 config 저장 실패: ${e.message})`);
+        const msg = e.message || "로컬 설정 저장 실패";
+        setSettingsStorageError(msg);
+        if (window.HarnessRelay && window.HarnessRelay.isDiskFullErrorMessage(msg)) {
+          showStorageAlertBanner(msg, { critical: true, forceShow: true });
+        }
+        showToast(`설정 저장 실패: ${msg}`, true);
+        return;
       }
     } else {
       showToast(`KNOX ID '${knoxId}' 저장됨 (로컬 연결 시 ~/.agent-harness/config.json에 자동 반영)`);
@@ -730,8 +911,22 @@
   async function syncPersonalConfigWithHarness(remoteCfg) {
     const remoteKnox = String(remoteCfg?.knox_id || "").trim();
     const remoteWs = String(remoteCfg?.default_workspace || "").trim();
+    const remoteStorageDir = String(remoteCfg?.session_storage_dir || "").trim();
     const localKnox = state.userConfig.knox_id;
     const localWs = state.userConfig.default_workspace;
+    const localStorageDir = String(state.userConfig.session_storage_dir || "").trim();
+
+    if (remoteCfg?.effective_session_dir) {
+      state.sessionStorageEffectiveDir = remoteCfg.effective_session_dir;
+    }
+    if (remoteCfg?.disk) {
+      evaluateDiskHealthBanner(remoteCfg.disk, remoteCfg.effective_session_dir);
+    }
+
+    if (remoteStorageDir && remoteStorageDir !== localStorageDir) {
+      state.userConfig.session_storage_dir = remoteStorageDir;
+      saveUserConfigLocal();
+    }
 
     if (localKnox && (localKnox !== remoteKnox || (localWs && localWs !== remoteWs))) {
       // Browser has KNOX ID entered before connect -> persist into ~/.agent-harness/config.json
@@ -740,7 +935,11 @@
           knox_id: localKnox,
           default_workspace: localWs || remoteWs,
         });
-      } catch (_) {}
+      } catch (e) {
+        if (window.HarnessRelay && window.HarnessRelay.isDiskFullErrorMessage(e?.message)) {
+          showStorageAlertBanner(e.message, { critical: true, forceShow: true });
+        }
+      }
     } else if (!localKnox && remoteKnox) {
       // Pull existing KNOX ID from ~/.agent-harness/config.json into browser
       state.userConfig.knox_id = remoteKnox;
@@ -1331,16 +1530,210 @@
     state.activeSessionId = null;
   }
 
-  function saveWorkspacesState() {
+  function buildWorkspacesPayload() {
+    return {
+      workspaces: state.workspaces,
+      activeWorkspaceId: state.activeWorkspaceId,
+      activeSessionId: state.activeSessionId,
+      updatedAt: Date.now(),
+    };
+  }
+
+  function normalizeLoadedWorkspaces(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    return rawList.map((ws) => ({
+      id: ws.id || uid("ws"),
+      name: ws.name || basenameOfPath(ws.path),
+      path: ws.path || "",
+      expanded: ws.expanded !== false,
+      sessions:
+        Array.isArray(ws.sessions) && ws.sessions.length
+          ? ws.sessions.map((s) => ({
+              id: s.id || uid("sess"),
+              title: s.title || "새 세션",
+              updatedAt: Number(s.updatedAt) || 0,
+              messages: Array.isArray(s.messages) ? s.messages : [],
+              uiTurns: Array.isArray(s.uiTurns) ? s.uiTurns : [],
+              lastUsagePromptTokens: Number(s.lastUsagePromptTokens) || 0,
+            }))
+          : [createEmptySession()],
+    }));
+  }
+
+  function hasNonEmptyConversation(workspaces) {
+    return (workspaces || []).some((ws) =>
+      (ws.sessions || []).some(
+        (s) => (s.messages && s.messages.length > 0) || (s.uiTurns && s.uiTurns.length > 0)
+      )
+    );
+  }
+
+  function mergeWorkspacesFromDisk(diskData) {
+    const diskWs = normalizeLoadedWorkspaces(diskData?.workspaces);
+    if (!diskWs.length) return false;
+
+    const browserHasContent = hasNonEmptyConversation(state.workspaces);
+    if (!state.workspaces.length || (!browserHasContent && !hasAnySessionRunning())) {
+      state.workspaces = diskWs;
+      state.activeWorkspaceId = diskData.activeWorkspaceId || (state.workspaces[0]?.id ?? null);
+      state.activeSessionId = diskData.activeSessionId || (getActiveWorkspace()?.sessions[0]?.id ?? null);
+      const activeSess = getActiveSession();
+      state.messages = activeSess ? activeSess.messages : [];
+      return true;
+    }
+
+    // Merge disk workspaces with browser workspaces without overwriting active running sessions
+    let changed = false;
+    const byPath = new Map();
+    state.workspaces.forEach((w) => {
+      const key = normalizePathStr(w.path).toLowerCase() || w.id;
+      byPath.set(key, w);
+    });
+
+    diskWs.forEach((dw) => {
+      const key = normalizePathStr(dw.path).toLowerCase() || dw.id;
+      const existingWs = byPath.get(key);
+      if (!existingWs) {
+        state.workspaces.push(dw);
+        byPath.set(key, dw);
+        changed = true;
+        return;
+      }
+      const sessById = new Map((existingWs.sessions || []).map((s) => [s.id, s]));
+      (dw.sessions || []).forEach((ds) => {
+        const cur = sessById.get(ds.id);
+        if (!cur) {
+          if ((ds.messages && ds.messages.length) || (ds.uiTurns && ds.uiTurns.length)) {
+            existingWs.sessions.push(ds);
+            sessById.set(ds.id, ds);
+            changed = true;
+          }
+          return;
+        }
+        if (isSessionRunning(ds.id)) return;
+        const diskHasMore =
+          (Number(ds.updatedAt) || 0) > (Number(cur.updatedAt) || 0) &&
+          ((ds.messages?.length || 0) >= (cur.messages?.length || 0) || (ds.uiTurns?.length || 0) > (cur.uiTurns?.length || 0));
+        if (diskHasMore) {
+          cur.title = ds.title;
+          cur.updatedAt = ds.updatedAt;
+          cur.messages = ds.messages;
+          cur.uiTurns = ds.uiTurns;
+          if (ds.lastUsagePromptTokens) cur.lastUsagePromptTokens = ds.lastUsagePromptTokens;
+          changed = true;
+        }
+      });
+    });
+
+    if (changed) {
+      const activeSess = getActiveSession();
+      if (activeSess) state.messages = activeSess.messages;
+    }
+    return changed;
+  }
+
+  async function flushWorkspacesToLocalDisk(force = false) {
+    clearTimeout(state.sessionDiskSaveTimer);
+    state.sessionDiskSaveTimer = null;
+    if (!relay.connected) return true;
+    if (!force && !state.workspaces.length) return true;
+
     try {
-      const payload = {
-        workspaces: state.workspaces,
-        activeWorkspaceId: state.activeWorkspaceId,
-        activeSessionId: state.activeSessionId,
-      };
+      const res = await relay.saveSessionState(buildWorkspacesPayload());
+      if (res && res.unsupported) return true;
+      state.sessionDiskSaveFailed = false;
+      if (res?.dir) state.sessionStorageEffectiveDir = res.dir;
+      if (typeof res?.size_bytes === "number") state.sessionFileBytes = res.size_bytes;
+      if (res?.disk) {
+        evaluateDiskHealthBanner(res.disk, res.dir);
+      } else {
+        hideStorageAlertBanner();
+      }
+      return true;
+    } catch (e) {
+      state.sessionDiskSaveFailed = true;
+      const msg = e?.message || "대화 세션 로컬 파일 저장 실패";
+      const isDiskErr = window.HarnessRelay && window.HarnessRelay.isDiskFullErrorMessage(msg);
+      showStorageAlertBanner(
+        isDiskErr
+          ? msg.replace(/^\[DISK_FULL\]\s*/i, "")
+          : `대화 세션 파일 저장 오류: ${msg} (대화 자체는 현재 브라우저 메모리에서 계속 진행할 수 있습니다)`,
+        { critical: true, forceShow: true }
+      );
+      showToast(isDiskErr ? "디스크 용량 부족으로 대화 자동 저장에 실패했습니다. 설정에서 저장 경로를 변경해 주세요." : `세션 저장 실패: ${msg}`, true);
+      return false;
+    }
+  }
+
+  function scheduleWorkspacesDiskSave() {
+    if (!relay.connected) return;
+    clearTimeout(state.sessionDiskSaveTimer);
+    state.sessionDiskSaveTimer = setTimeout(() => {
+      flushWorkspacesToLocalDisk(false);
+    }, 600);
+  }
+
+  async function syncWorkspacesWithLocalDisk() {
+    if (!relay.connected) return;
+    try {
+      const res = await relay.loadSessionState();
+      if (!res || res.unsupported) return;
+      if (res.dir) state.sessionStorageEffectiveDir = res.dir;
+      if (typeof res.size_bytes === "number") state.sessionFileBytes = res.size_bytes;
+      if (res.disk) {
+        evaluateDiskHealthBanner(res.disk, res.dir);
+      }
+      if (res.corrupted) {
+        showStorageAlertBanner(
+          res.error_detail || `저장된 세션 파일(${res.path})이 손상되어 불러오지 못했습니다. (용량 부족으로 중단되었을 수 있습니다)`,
+          { critical: true, forceShow: true }
+        );
+        return;
+      }
+      if (res.exists && res.data && Array.isArray(res.data.workspaces)) {
+        const diskSessIds = new Set();
+        res.data.workspaces.forEach((w) => (w?.sessions || []).forEach((s) => s?.id && diskSessIds.add(s.id)));
+        const browserHasExtraForDisk = state.workspaces.some((w) =>
+          (w.sessions || []).some(
+            (s) =>
+              !diskSessIds.has(s.id) &&
+              ((s.messages && s.messages.length > 0) || (s.uiTurns && s.uiTurns.length > 0))
+          )
+        );
+        const changed = mergeWorkspacesFromDisk(res.data);
+        if (changed) {
+          saveWorkspacesState({ skipDisk: true });
+          renderWorkspaceTree();
+          const activeSess = getActiveSession();
+          if (activeSess && !isSessionRunning(activeSess.id)) {
+            renderSessionChatTranscript(activeSess);
+            syncComposerForActiveSession();
+          }
+        }
+        // Always push merged/browser-cached sessions back to disk if browser had extra cached sessions
+        if ((changed || browserHasExtraForDisk) && hasNonEmptyConversation(state.workspaces)) {
+          scheduleWorkspacesDiskSave();
+        }
+      } else if (state.workspaces.length) {
+        // First time on v1.6.4+: automatically migrate existing browser workspaces into ~/.agent-harness/sessions/
+        await flushWorkspacesToLocalDisk(true);
+      }
+    } catch (e) {
+      const msg = e?.message || "대화 세션 파일 로드 실패";
+      if (window.HarnessRelay && window.HarnessRelay.isDiskFullErrorMessage(msg)) {
+        showStorageAlertBanner(msg.replace(/^\[DISK_FULL\]\s*/i, ""), { critical: true, forceShow: true });
+      } else {
+        showToast(`저장된 대화 세션 불러오기 실패: ${msg}`, true);
+      }
+    }
+  }
+
+  function saveWorkspacesState({ skipDisk = false } = {}) {
+    const payload = buildWorkspacesPayload();
+    try {
       localStorage.setItem(STORAGE_WORKSPACES, JSON.stringify(payload));
-    } catch (_) {
-      // If quota exceeded, trim oldest tool trace payloads and retry once
+    } catch (e) {
+      // If browser localStorage quota exceeded, trim oldest tool trace payloads and retry once
       try {
         state.workspaces.forEach((ws) =>
           ws.sessions.forEach((s) =>
@@ -1351,15 +1744,19 @@
             })
           )
         );
-        localStorage.setItem(
-          STORAGE_WORKSPACES,
-          JSON.stringify({
-            workspaces: state.workspaces,
-            activeWorkspaceId: state.activeWorkspaceId,
-            activeSessionId: state.activeSessionId,
-          })
-        );
-      } catch (_) {}
+        localStorage.setItem(STORAGE_WORKSPACES, JSON.stringify(buildWorkspacesPayload()));
+      } catch (_) {
+        // Never crash WebUI when browser storage is full; alert clearly
+        if (!relay.connected) {
+          showStorageAlertBanner(
+            "브라우저 저장소(localStorage) 용량이 가득 차 대화 캐시 저장에 실패했습니다. 오래된 세션을 삭제하거나 로컬 에이전트를 연결해 파일로 저장해 주세요.",
+            { critical: true, forceShow: false }
+          );
+        }
+      }
+    }
+    if (!skipDisk) {
+      scheduleWorkspacesDiskSave();
     }
   }
 
@@ -2884,7 +3281,7 @@
 
       // Only trigger initial syncs on fresh connect transition (avoid reload loops on setWorkspace / MCP / skill updates)
       if (justConnected) {
-        syncPersonalConfigWithHarness(info.userConfig);
+        syncPersonalConfigWithHarness(info.userConfig).then(() => syncWorkspacesWithLocalDisk());
         syncLocalMCPServers();
         sendPresencePing();
         loadHubSkills();
@@ -8946,6 +9343,15 @@
     $("relaunchAgentBtn").onclick = () => relaunchLocalAgentFresh();
   }
   $("saveSettingsBtn").onclick = saveSettingsFromModal;
+  $("cfgCheckDiskSpaceBtn")?.addEventListener("click", () => checkSettingsSessionDiskSpace());
+  $("cfgSessionStorageDir")?.addEventListener("blur", () => {
+    if (relay.connected) checkSettingsSessionDiskSpace();
+  });
+  $("storageAlertSettingsBtn")?.addEventListener("click", () => openSettingsModal(false, { focusStorage: true }));
+  $("storageAlertDismissBtn")?.addEventListener("click", () => {
+    state.storageAlertDismissed = true;
+    hideStorageAlertBanner();
+  });
   $("openAdminAccessBtn")?.addEventListener("click", () => {
     resetAdminAccessModalState();
     openModal("adminAccessModal");

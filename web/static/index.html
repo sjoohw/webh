@@ -104,6 +104,20 @@
       </div>
     </div>
 
+    <!-- Disk / Storage Full Warning Banner (visible when quota exceeded or low disk space) -->
+    <div id="storageAlertBanner" class="storage-alert-banner hidden" role="alert">
+      <div class="banner-left">
+        <span id="storageAlertTag" class="banner-tag storage-alert-tag">용량 부족</span>
+        <span id="storageAlertText" class="banner-text"></span>
+      </div>
+      <div class="banner-actions">
+        <button id="storageAlertSettingsBtn" type="button" class="btn btn-xs btn-primary">저장 경로 변경</button>
+        <button id="storageAlertDismissBtn" type="button" class="btn-icon" title="경고 닫기" aria-label="경고 닫기">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+    </div>
+
     <!-- Main Body -->
     <div class="main-layout">
       <!-- Left Sidebar: Herdr-style Workspaces & Sessions -->
@@ -496,8 +510,24 @@
           </div>
         </div>
 
-        <div id="settingsInstallSection" class="install-step">
+        <div class="install-step">
           <span class="step-num">04</span>
+          <div class="step-body">
+            <div class="step-title-row">
+              <div class="step-title">대화 세션 저장 위치</div>
+              <span id="cfgSessionDiskBadge" class="disk-space-pill is-unknown" title="선택한 저장 경로의 남은 디스크 용량">확인 중...</span>
+            </div>
+            <div class="storage-path-row">
+              <input id="cfgSessionStorageDir" type="text" class="mono-input" placeholder="~/.agent-harness/sessions (기본값 · 비우면 기본 경로 사용)" autocomplete="off" spellcheck="false" />
+              <button id="cfgCheckDiskSpaceBtn" type="button" class="btn btn-xs">용량 확인</button>
+            </div>
+            <div id="cfgSessionStorageHint" class="field-hint">기본값: <code>~/.agent-harness/sessions/sessions.json</code> (개인 계정 용량이 부족하면 여유 있는 절대 경로로 변경하세요)</div>
+            <div id="cfgSessionStorageError" class="add-ws-error hidden" role="alert"></div>
+          </div>
+        </div>
+
+        <div id="settingsInstallSection" class="install-step">
+          <span class="step-num">05</span>
           <div class="step-body">
             <div class="step-title">로컬 에이전트 1회 설치 (<code>sudo</code> 불필요)</div>
             <div class="code-copy-box">

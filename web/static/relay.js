@@ -803,6 +803,62 @@ class HarnessRelay {
     return this.userConfig;
   }
 
+  supportsLocalSessionStorage() {
+    if (!this.connected) return false;
+    return HarnessRelay.compareSemver(this.version || "0.0.0", "1.6.4") >= 0;
+  }
+
+  static isDiskFullErrorMessage(msg) {
+    const s = String(msg || "").toLowerCase();
+    return (
+      s.includes("[disk_full]") ||
+      s.includes("no space left") ||
+      s.includes("disk quota exceeded") ||
+      s.includes("quota exceeded") ||
+      s.includes("용량이 부족") ||
+      s.includes("용량 또는 계정 quota")
+    );
+  }
+
+  async loadSessionState(dir = "") {
+    if (!this.connected) return { unsupported: true, exists: false };
+    try {
+      const params = dir ? { dir: String(dir).trim() } : {};
+      return await this.call("session.load_state", params);
+    } catch (err) {
+      if (err && /알 수 없는 메서드:\s*session\.load_state/i.test(String(err.message || ""))) {
+        return { unsupported: true, exists: false };
+      }
+      throw err;
+    }
+  }
+
+  async saveSessionState(data, dir = "") {
+    if (!this.connected) return { unsupported: true, saved: false };
+    try {
+      const params = dir ? { data, dir: String(dir).trim() } : { data };
+      return await this.call("session.save_state", params);
+    } catch (err) {
+      if (err && /알 수 없는 메서드:\s*session\.save_state/i.test(String(err.message || ""))) {
+        return { unsupported: true, saved: false };
+      }
+      throw err;
+    }
+  }
+
+  async getStorageDiskSpace(dir = "") {
+    if (!this.connected) return { unsupported: true };
+    try {
+      const params = dir ? { dir: String(dir).trim() } : {};
+      return await this.call("storage.disk_space", params);
+    } catch (err) {
+      if (err && /알 수 없는 메서드:\s*storage\.disk_space/i.test(String(err.message || ""))) {
+        return { unsupported: true };
+      }
+      throw err;
+    }
+  }
+
   async refreshLocalSkills() {
     const res = await this.call("skill.list_meta", {});
     this.localSkills = res.skills || [];

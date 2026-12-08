@@ -2544,13 +2544,23 @@
       webEl.textContent = `v${wv}${sha}`;
     }
     const agentEl = $("helpAgentVersion");
+    const relaunchBtn = $("relaunchAgentBtn");
+    const expected = state.config.agent_version || "1.5.0";
     if (agentEl) {
       if (relay.connected) {
-        const av = relay.version || state.config.agent_version || "1.5.0";
-        agentEl.textContent = `v${av} (연결됨)`;
+        const av = relay.version || expected;
+        const isOutdated = window.HarnessRelay && window.HarnessRelay.compareSemver(av, expected) < 0;
+        agentEl.textContent = isOutdated
+          ? `v${av} (연결됨 · 최신 v${expected})`
+          : `v${av} (연결됨)`;
+        if (relaunchBtn) {
+          relaunchBtn.classList.remove("hidden");
+          relaunchBtn.textContent = isOutdated ? `v${expected} 적용` : "재연결";
+          relaunchBtn.classList.toggle("btn-primary", isOutdated);
+        }
       } else {
-        const expected = state.config.agent_version || "1.5.0";
         agentEl.textContent = `v${expected} (미연결)`;
+        if (relaunchBtn) relaunchBtn.classList.add("hidden");
       }
     }
   }
@@ -8251,6 +8261,9 @@
     const ok = await copyToClipboard(knoxId);
     if (ok) showToast(`KnoxID (${knoxId}) 복사됨`);
   };
+  if ($("relaunchAgentBtn")) {
+    $("relaunchAgentBtn").onclick = () => relaunchLocalAgentFresh();
+  }
   $("saveSettingsBtn").onclick = saveSettingsFromModal;
   document.querySelectorAll("#cfgThoughtModeSeg .thought-seg-btn").forEach((btn) => {
     btn.onclick = () => renderSettingsThoughtModeUI(btn.dataset.thoughtMode);
@@ -8670,6 +8683,59 @@
     }
   };
 
+  async function relaunchLocalAgentFresh({ silent = false } = {}) {
+    if (!state.config.agent_scheme || !state.config.server_url) return false;
+    if (!silent) showToast("최신 로컬 에이전트로 재연결 중...");
+    const wsPath = getActiveWorkspacePath() || state.userConfig.default_workspace || "";
+    const ok = await relay.relaunchFresh(state.config.agent_scheme, state.config.server_url, wsPath);
+    if (!silent) {
+      if (ok) {
+        showToast(`로컬 에이전트 v${relay.version || state.config.agent_version} 연결 완료`);
+      } else {
+        showToast("로컬 에이전트 재연결에 실패했습니다. 터미널/설치 상태를 확인해 주세요.", true);
+      }
+    }
+    return ok;
+  }
+
+  async function maybeAutoUpgradeRunningAgent(initialWsPath) {
+    const expected = state.config.agent_version || "";
+    if (!relay.connected || !expected || !relay.version) return;
+    if (!window.HarnessRelay || window.HarnessRelay.compareSemver(relay.version, expected) >= 0) return;
+
+    const guardKey = "spicemate_agent_relaunch_v1";
+    let attempts = 0;
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(guardKey) || "{}");
+      if (saved.target === expected) attempts = Number(saved.attempts) || 0;
+    } catch (_) {}
+    if (attempts >= 2) return;
+
+    // Attempt 1: immediately relaunch from disk (picks up already-downloaded binary instead of stale sessionStorage PID)
+    // Attempt 2: if disk was still old on attempt 1, wait 3.5s for background self-update download, then relaunch once more
+    try {
+      sessionStorage.setItem(guardKey, JSON.stringify({ target: expected, attempts: attempts + 1 }));
+    } catch (_) {}
+
+    if (attempts === 0) {
+      const ok = await relay.relaunchFresh(state.config.agent_scheme, state.config.server_url, initialWsPath);
+      if (ok && window.HarnessRelay.compareSemver(relay.version, expected) < 0) {
+        setTimeout(() => {
+          if (relay.connected && !hasAnySessionRunning() && window.HarnessRelay.compareSemver(relay.version, expected) < 0) {
+            maybeAutoUpgradeRunningAgent(initialWsPath);
+          }
+        }, 3500);
+      } else if (ok) {
+        showToast(`로컬 에이전트가 v${relay.version}(으)로 자동 업데이트되었습니다.`);
+      }
+    } else {
+      const ok = await relay.relaunchFresh(state.config.agent_scheme, state.config.server_url, initialWsPath);
+      if (ok && window.HarnessRelay.compareSemver(relay.version, expected) >= 0) {
+        showToast(`로컬 에이전트가 v${relay.version}(으)로 자동 업데이트되었습니다.`);
+      }
+    }
+  }
+
   // ---- Boot ----
   (async () => {
     initTheme();
@@ -8712,6 +8778,9 @@
           1
         );
       }
+    }
+    if (connected) {
+      maybeAutoUpgradeRunningAgent(initialWsPath);
     }
     if (!connected && !state.bannerDismissed) {
       $("installBanner").classList.remove("hidden");

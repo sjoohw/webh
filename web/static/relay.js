@@ -373,6 +373,44 @@ class HarnessRelay {
     });
   }
 
+  static compareSemver(a, b) {
+    const pa = String(a || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+    const pb = String(b || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+    const len = Math.max(3, pa.length, pb.length);
+    for (let i = 0; i < len; i++) {
+      const va = pa[i] || 0;
+      const vb = pb[i] || 0;
+      if (va < vb) return -1;
+      if (va > vb) return 1;
+    }
+    return 0;
+  }
+
+  disconnectCleanly() {
+    this._stopHeartbeat();
+    this._cancelSchemeFallback();
+    this._clearSession();
+    this._reconnecting = true; // suppress auto-reconnect to stale port on intentional close
+    try {
+      if (this.ws) this.ws.close();
+    } catch (_) {}
+    this.ws = null;
+    this.connected = false;
+    this.port = null;
+    this.version = "";
+    this.mcpTools = [];
+    this.mcpServers = [];
+    this._schedulerEnvCache = null;
+    this.activeRunReqIds.clear();
+    this._reconnecting = false;
+    this._notify();
+  }
+
+  async relaunchFresh(scheme, serverUrl, workspacePath = "") {
+    this.disconnectCleanly();
+    return this.launchAndConnect(scheme || this._lastScheme, serverUrl || this._lastServerUrl, workspacePath, 1);
+  }
+
   supportsPerCallWorkspace() {
     const parts = String(this.version || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
     const maj = parts[0] || 0;

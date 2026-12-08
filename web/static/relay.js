@@ -36,6 +36,7 @@ class HarnessRelay {
     this._imageCache = new Map();
     this._wsMutex = Promise.resolve();
     this._schedulerEnvCache = null;
+    this.localEnvScript = "";
     this._storageKey = "spicemate_relay_session_v1";
 
     if (typeof document !== "undefined" && document.addEventListener) {
@@ -991,6 +992,10 @@ class HarnessRelay {
     };
   }
 
+  setLocalEnvScript(path) {
+    this.localEnvScript = HarnessRelay.sanitizeEnvScriptPath(path);
+  }
+
   static sanitizeEnvScriptPath(raw) {
     const s = String(raw || "").trim();
     if (!s || s.length > 512) return "";
@@ -1141,9 +1146,14 @@ class HarnessRelay {
           this.call("tool.list_dir", wp ? { ...args, workspace_path: wp } : args)
         );
       case "run_cmd":
-        return this._runInWorkspace(workspacePath, (wp) =>
-          this.call("tool.run_cmd", wp ? { ...args, workspace_path: wp } : args, true, cancelBucket)
-        );
+        return this._runInWorkspace(workspacePath, (wp) => {
+          const baseArgs = wp ? { ...args, workspace_path: wp } : { ...args };
+          if (this.localEnvScript && typeof baseArgs.command === "string" && baseArgs.command.trim()) {
+            const envPrefix = `if [ -z "\${_WEBH_ENV_LOADED:-}" ] && [ -r '${this.localEnvScript}' ]; then . '${this.localEnvScript}' >/dev/null 2>&1 || true; export _WEBH_ENV_LOADED=1; fi\n`;
+            baseArgs.command = envPrefix + baseArgs.command;
+          }
+          return this.call("tool.run_cmd", baseArgs, true, cancelBucket);
+        });
       case "load_skill":
         return this.call("skill.read", args.path ? { slug: args.slug, path: args.path } : { slug: args.slug });
       case "save_local_skill": {

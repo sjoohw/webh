@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -21,7 +22,7 @@ import (
 	"time"
 )
 
-const agentVersion = "1.6.1"
+const agentVersion = "1.6.2"
 
 type rpcRequest struct {
 	ID     string         `json:"id"`
@@ -125,6 +126,12 @@ func checkSelfUpdateAsync(serverURL string) {
 	}
 	go func() {
 		client := &http.Client{Timeout: 5 * time.Second}
+
+		// Always keep sibling launcher.sh in sync with central server config (e.g., LOCAL_ENV_SCRIPT)
+		if exePath, err := os.Executable(); err == nil {
+			syncLauncherScript(client, base, exePath)
+		}
+
 		resp, err := client.Get(base + "/api/agent/version")
 		if err != nil {
 			return
@@ -176,6 +183,37 @@ func checkSelfUpdateAsync(serverURL string) {
 		}
 		log.Printf("Self-updated binary from v%s to v%s (effective on next launch)", agentVersion, remoteVer)
 	}()
+}
+
+// syncLauncherScript atomically updates sibling launcher.sh if its content changed on the server.
+// Only replaces when the response is a valid bash script to guard against error pages.
+func syncLauncherScript(client *http.Client, baseURL, exePath string) {
+	launcherPath := filepath.Join(filepath.Dir(exePath), "launcher.sh")
+	resp, err := client.Get(baseURL + "/launcher.sh")
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil || len(body) < 200 || !bytes.HasPrefix(body, []byte("#!/usr/bin/env bash")) {
+		return
+	}
+	if cur, err := os.ReadFile(launcherPath); err == nil && bytes.Equal(cur, body) {
+		return
+	}
+	tmpPath := fmt.Sprintf("%s.%s.%d.new", launcherPath, shortHostname(), os.Getpid())
+	if err := os.WriteFile(tmpPath, body, 0o700); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, launcherPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	log.Printf("Synced launcher.sh from %s (effective on next launch)", baseURL)
 }
 
 func getStr(m map[string]any, key string) string {

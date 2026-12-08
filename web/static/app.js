@@ -2458,6 +2458,7 @@
     state.baseDocumentTitle = title;
     document.title = title;
     relay.setLaunchContext(state.config.agent_scheme, state.config.server_url);
+    relay.setLocalEnvScript(state.config.local_env_script || "");
     const installCmd = `curl -s ${state.config.server_url}/install.sh | bash`;
     $("installCmdText").textContent = installCmd;
     $("bannerInstallCmd").textContent = installCmd;

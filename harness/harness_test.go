@@ -2,8 +2,11 @@ package main
 
 import (
 	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -268,5 +271,32 @@ func TestResolveCallWorkspaceOverride(t *testing.T) {
 	// Non-existent override path returns error
 	if _, err := resolveCallWorkspace(wsA, map[string]any{"workspace_path": filepath.Join(wsA, "does_not_exist_dir")}); err == nil {
 		t.Fatalf("expected error for non-existent workspace_path override")
+	}
+}
+
+func TestSyncLauncherScript(t *testing.T) {
+	dir := t.TempDir()
+	fakeExe := filepath.Join(dir, "agent-linux-amd64")
+	launcherPath := filepath.Join(dir, "launcher.sh")
+
+	validScript := "#!/usr/bin/env bash\nset -euo pipefail\nLOCAL_ENV_SCRIPT=\"/opt/lsf/conf/profile.lsf\"\n" + strings.Repeat("# pad\n", 40)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/launcher.sh" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(validScript))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	syncLauncherScript(srv.Client(), srv.URL, fakeExe)
+
+	got, err := os.ReadFile(launcherPath)
+	if err != nil {
+		t.Fatalf("expected launcher.sh to be written: %v", err)
+	}
+	if string(got) != validScript {
+		t.Fatalf("unexpected launcher.sh content")
 	}
 }

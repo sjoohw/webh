@@ -60,6 +60,9 @@ for _env_f in "$LOCAL_ENV_SCRIPT" "$HOME/.agent-harness/env.sh" "${LSF_ENVDIR:+$
     source "$_env_f" >/dev/null 2>&1 || true
   fi
 done
+if [[ -n "$LOCAL_ENV_SCRIPT" && "$LOCAL_ENV_SCRIPT" != "__LOCAL_ENV_SCRIPT__" && -r "$LOCAL_ENV_SCRIPT" ]]; then
+  export _WEBH_ENV_LOADED=1
+fi
 if ! command -v bjobs >/dev/null 2>&1 && ! command -v jjobs >/dev/null 2>&1; then
   _csh_bin="$(command -v tcsh 2>/dev/null || command -v csh 2>/dev/null || true)"
   if [[ -n "$_csh_bin" ]]; then

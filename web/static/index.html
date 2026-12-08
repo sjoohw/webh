@@ -69,6 +69,14 @@
           <span>Help</span>
         </button>
 
+        <button id="notifyToggleBtn" class="btn-icon" title="작업 완료 · 승인 대기 알림 (꺼짐)" aria-label="작업 완료 알림 전환" aria-pressed="false">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+            <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+            <line id="notifySlashLine" x1="3" y1="3" x2="21" y2="21"/>
+          </svg>
+        </button>
+
         <button id="themeToggleBtn" class="btn-icon" title="라이트/다크 테마 전환" aria-label="테마 전환">
           <svg id="themeIconSun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="hidden">
             <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
@@ -211,6 +219,12 @@
                 <button type="button" id="exitPlanBtn" class="btn btn-xs">해제</button>
               </div>
 
+              <div id="nightRunBanner" class="night-run-banner hidden">
+                <span class="night-pill">🌙 자율 실행</span>
+                <span id="nightRunBannerText">진행 준비 중...</span>
+                <button type="button" id="stopNightRunBtn" class="btn btn-xs btn-danger">중지</button>
+              </div>
+
               <div id="queueBar" class="queue-bar hidden"></div>
 
               <div id="activeSkillChip" class="active-skill-chip hidden">
@@ -236,6 +250,7 @@
                     </button>
                     <button type="button" id="planModeBtn" class="btn btn-xs mode-toggle-btn" title="읽기 전용 계획 수립 모드 전환 (/plan)">Plan</button>
                     <button type="button" id="approvalModeBtn" class="btn btn-xs mode-toggle-btn" title="파일 수정(Diff)·명령·Job 실행 전 승인 확인 켜기/끄기">승인: 확인</button>
+                    <button type="button" id="openNightRunBtn" class="btn btn-xs mode-toggle-btn" title="목표·종료시각·반복 횟수를 지정해 장시간 자율 반복 실행">🌙 자율실행</button>
                     <span class="hint-sep">·</span>
                     <span class="hint-key"><code>/</code> <code>@</code></span>
                   </div>
@@ -783,7 +798,7 @@
           <div class="help-version-grid">
             <div class="help-version-row">
               <span class="help-contact-label">Web UI</span>
-              <code id="helpWebUiVersion" class="help-version-val">v1.6.3</code>
+              <code id="helpWebUiVersion" class="help-version-val">v1.7.0</code>
             </div>
             <div class="help-version-row">
               <span class="help-contact-label">Local Agent</span>
@@ -884,6 +899,51 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close="uploadHubSkillModal">취소</button>
           <button type="submit" id="submitHubUploadBtn" class="btn btn-primary">Skill Hub에 올리기</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Night / Autonomous Multi-Iteration Run -->
+  <div id="nightRunModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="nightRunModalTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <h2 id="nightRunModalTitle">🌙 야간 · 장시간 자율 실행</h2>
+          <p class="modal-sub">목표 달성 또는 종료 시각까지 자동으로 점검·수정을 반복합니다.</p>
+        </div>
+        <button class="btn-icon modal-close" data-close="nightRunModal" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <form id="nightRunForm">
+        <div class="modal-body">
+          <div class="night-run-note">
+            로컬 툴(<code>run_cmd</code>, 파일 수정 등) 실행을 위해 <strong>이 브라우저 탭과 PC를 켜 둔 상태</strong>를 유지해 주세요. 완료 시 알림(🔔)으로 안내합니다.
+          </div>
+          <label class="form-row">
+            <span>최종 목표 및 지켜야 할 조건 <span class="req-mark">*</span></span>
+            <textarea id="nightTaskInput" rows="5" placeholder="예: TT/FF/SS 코너별 Vth·Idsat 시뮬레이션을 실행하고, 수렴 오류가 발생하면 .option을 조정해 재실행한 뒤 결과 표와 Id-Vg 플롯을 정리해 주세요." required></textarea>
+          </label>
+          <div class="form-grid">
+            <label>
+              종료 예정 시각
+              <input id="nightEndTimeInput" type="datetime-local" required />
+            </label>
+            <label>
+              최대 반복 횟수 (1~30)
+              <input id="nightMaxIterInput" type="number" min="1" max="30" step="1" value="5" required />
+            </label>
+          </div>
+          <label class="checkbox-label night-auto-appr">
+            <input id="nightAutoApproveCheck" type="checkbox" checked />
+            <span>자율 실행 중 파일 수정·명령·Job 실행 자동 승인 (자리 비움 대응)</span>
+          </label>
+          <div id="nightRunError" class="add-ws-error hidden" role="alert"></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="nightRunModal">취소</button>
+          <button type="submit" id="startNightRunBtn" class="btn btn-primary">자율 실행 시작</button>
         </div>
       </form>
     </div>

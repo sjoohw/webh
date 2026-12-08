@@ -20,6 +20,7 @@
   const STORAGE_LOCAL_SKILL_CATS = "spicemate_local_skill_cats_v1";
   const STORAGE_LOCAL_SKILL_VERS = "spicemate_local_skill_vers_v1";
   const STORAGE_THOUGHT_MODE = "spicemate_thought_mode_v1";
+  const STORAGE_NOTIFY = "spicemate_job_notify_v1";
   const STORAGE_ACTIVE_RUN = "spicemate_active_run_v1";
   const THOUGHT_MODE_DESCS = {
     off: "중간 사고 흐름을 표시하지 않고 최종 답변과 툴 칩만 간결하게 보여줍니다.",
@@ -93,6 +94,11 @@
     thoughtMode: "summary",
     pendingSettingsThoughtMode: "summary",
     activeTurnView: null,
+    notifyEnabled: false,
+    baseDocumentTitle: "SPICEmate for DVC/SRAM2",
+    editingQueueItem: null,
+    pendingQuestionResolve: null,
+    nightRun: null,
     lastUsagePromptTokens: 0,
     lastBtw: null,
     steerQueue: [],
@@ -1284,6 +1290,9 @@
         appendUserBubble(turn.text, false, { turnIndex: idx, isSteer: Boolean(turn.isSteer) });
       } else {
         const view = createAssistantTurnView(false);
+        if (turn.milestones && Array.isArray(turn.milestones.steps) && turn.milestones.steps.length) {
+          view.setMilestones(turn.milestones, true);
+        }
         if (Array.isArray(turn.thoughts) && turn.thoughts.length) {
           view.setThoughtSteps(turn.thoughts, true);
         }
@@ -2256,7 +2265,7 @@
   function renderHelpVersionInfo() {
     const webEl = $("helpWebUiVersion");
     if (webEl) {
-      const wv = state.config.web_ui_version || "1.6.3";
+      const wv = state.config.web_ui_version || "1.7.0";
       const sha = state.config.git_commit ? ` (${state.config.git_commit})` : "";
       webEl.textContent = `v${wv}${sha}`;
     }
@@ -2276,6 +2285,7 @@
     const res = await fetch("/api/config");
     state.config = await res.json();
     const title = state.config.app_title || "SPICEmate for DVC/SRAM2";
+    state.baseDocumentTitle = title;
     document.title = title;
     relay.setLaunchContext(state.config.agent_scheme, state.config.server_url);
     const installCmd = `curl -s ${state.config.server_url}/install.sh | bash`;
@@ -3808,6 +3818,73 @@
     }
   }
 
+  // ---- Job Completion / Approval Browser Notifications (#1) ----
+  function updateNotifyBtnUI() {
+    const btn = $("notifyToggleBtn");
+    if (!btn) return;
+    btn.classList.toggle("is-active", state.notifyEnabled);
+    btn.setAttribute("aria-pressed", state.notifyEnabled ? "true" : "false");
+    const desktopGranted = typeof Notification !== "undefined" && Notification.permission === "granted";
+    btn.title = state.notifyEnabled
+      ? desktopGranted
+        ? "작업 완료 · 승인 대기 알림 (켜짐 · 바탕화면 알림)"
+        : "작업 완료 · 승인 대기 알림 (켜짐 · 탭/화면 알림)"
+      : "작업 완료 · 승인 대기 알림 (꺼짐)";
+  }
+
+  function loadJobNotifications() {
+    try {
+      state.notifyEnabled = localStorage.getItem(STORAGE_NOTIFY) === "1";
+    } catch (_) {
+      state.notifyEnabled = false;
+    }
+    updateNotifyBtnUI();
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && document.title !== state.baseDocumentTitle) {
+        document.title = state.baseDocumentTitle;
+      }
+    });
+  }
+
+  async function toggleJobNotifications() {
+    state.notifyEnabled = !state.notifyEnabled;
+    try { localStorage.setItem(STORAGE_NOTIFY, state.notifyEnabled ? "1" : "0"); } catch (_) {}
+    if (state.notifyEnabled && typeof Notification !== "undefined" && Notification.permission === "default") {
+      try { await Notification.requestPermission(); } catch (_) {}
+    }
+    updateNotifyBtnUI();
+    if (state.notifyEnabled) {
+      const granted = typeof Notification !== "undefined" && Notification.permission === "granted";
+      showToast(
+        granted
+          ? "🔔 작업 완료 · 승인 대기 바탕화면 알림을 켰습니다."
+          : "🔔 작업 완료 · 승인 대기 알림을 켰습니다. (브라우저 알림 미허용 환경에서는 탭 제목/화면 알림으로 안내합니다)"
+      );
+    } else {
+      showToast("작업 완료 알림을 껐습니다.");
+    }
+  }
+
+  function notifyUserEvent(title, body = "", { urgent = false } = {}) {
+    if (!state.notifyEnabled) return;
+    const shortTitle = String(title || "SPICEmate 알림");
+    const shortBody = String(body || "").slice(0, 160);
+    if (document.hidden) {
+      document.title = `[${shortTitle}] ${state.baseDocumentTitle}`;
+    }
+    if (typeof Notification !== "undefined" && Notification.permission === "granted" && (document.hidden || urgent)) {
+      try {
+        const n = new Notification(`SPICEmate · ${shortTitle}`, { body: shortBody });
+        n.onclick = () => { try { window.focus(); } catch (_) {} n.close(); };
+        return;
+      } catch (_) {}
+    }
+    if (urgent && !document.hidden) {
+      showToast(`🔔 ${shortTitle}${shortBody ? ` — ${shortBody}` : ""}`);
+    }
+  }
+
+  // ---- Editable Prompt & Steer Queue Bar (#8) ----
   function renderQueueBar() {
     const bar = $("queueBar");
     if (!bar) return;
@@ -3816,6 +3893,7 @@
       ...state.promptQueue.map((text, idx) => ({ kind: "queue", text, idx })),
     ];
     if (!all.length) {
+      state.editingQueueItem = null;
       bar.classList.add("hidden");
       bar.innerHTML = "";
       return;
@@ -3823,18 +3901,60 @@
     bar.classList.remove("hidden");
     bar.innerHTML = "";
     all.forEach((item) => {
+      const isEditing =
+        state.editingQueueItem &&
+        state.editingQueueItem.kind === item.kind &&
+        state.editingQueueItem.idx === item.idx;
       const chip = document.createElement("div");
-      chip.className = `queue-chip queue-chip-${item.kind}`;
-      chip.innerHTML = `
-        <span class="queue-tag">${item.kind === "steer" ? "STEER" : "예약"}</span>
-        <span class="queue-text" title="${escapeHtml(item.text)}">${escapeHtml(item.text)}</span>
-        <button type="button" class="btn-icon queue-del" title="취소">×</button>
-      `;
-      chip.querySelector(".queue-del").onclick = () => {
-        if (item.kind === "steer") state.steerQueue.splice(item.idx, 1);
-        else state.promptQueue.splice(item.idx, 1);
-        renderQueueBar();
-      };
+      chip.className = `queue-chip queue-chip-${item.kind}${isEditing ? " is-editing" : ""}`;
+      if (isEditing) {
+        chip.innerHTML = `
+          <span class="queue-tag">${item.kind === "steer" ? "STEER" : "예약"}</span>
+          <input type="text" class="queue-edit-input" value="${escapeHtml(item.text)}" aria-label="예약 메시지 수정" />
+          <button type="button" class="btn btn-xs btn-primary queue-save-btn">저장</button>
+          <button type="button" class="btn btn-xs btn-ghost queue-cancel-btn">취소</button>
+        `;
+        const inp = chip.querySelector(".queue-edit-input");
+        const commitEdit = () => {
+          const next = inp.value.trim();
+          const arr = item.kind === "steer" ? state.steerQueue : state.promptQueue;
+          if (!next) arr.splice(item.idx, 1);
+          else arr[item.idx] = next;
+          state.editingQueueItem = null;
+          renderQueueBar();
+        };
+        chip.querySelector(".queue-save-btn").onclick = commitEdit;
+        chip.querySelector(".queue-cancel-btn").onclick = () => {
+          state.editingQueueItem = null;
+          renderQueueBar();
+        };
+        inp.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") { ev.preventDefault(); commitEdit(); }
+          else if (ev.key === "Escape") { ev.preventDefault(); state.editingQueueItem = null; renderQueueBar(); }
+        });
+        setTimeout(() => { inp.focus(); inp.select(); }, 0);
+      } else {
+        chip.innerHTML = `
+          <span class="queue-tag">${item.kind === "steer" ? "STEER" : "예약"}</span>
+          <span class="queue-text" title="클릭하여 수정: ${escapeHtml(item.text)}">${escapeHtml(item.text)}</span>
+          <button type="button" class="btn-icon queue-edit-btn" title="수정">✎</button>
+          <button type="button" class="btn-icon queue-del" title="취소">×</button>
+        `;
+        const startEdit = () => {
+          state.editingQueueItem = { kind: item.kind, idx: item.idx };
+          renderQueueBar();
+        };
+        chip.querySelector(".queue-text").onclick = startEdit;
+        chip.querySelector(".queue-edit-btn").onclick = startEdit;
+        chip.querySelector(".queue-del").onclick = () => {
+          if (item.kind === "steer") state.steerQueue.splice(item.idx, 1);
+          else state.promptQueue.splice(item.idx, 1);
+          if (state.editingQueueItem && state.editingQueueItem.kind === item.kind) {
+            state.editingQueueItem = null;
+          }
+          renderQueueBar();
+        };
+      }
       bar.appendChild(chip);
     });
   }
@@ -3891,6 +4011,7 @@
 
     return new Promise((resolve) => {
       state.pendingApprovalResolve = resolve;
+      notifyUserEvent("실행 승인 대기", `${fnName} 실행 승인이 필요합니다.`, { urgent: true });
       turnView.showApprovalCard(fnName, detailHtml, (decision) => {
         state.pendingApprovalResolve = null;
         if (decision === "auto") {
@@ -4012,11 +4133,16 @@
         <span>SPICEMATE</span>
         <button type="button" class="btn-msg-act copy-msg-btn hidden" title="응답 마크다운 복사">복사</button>
       </div>
+      <div class="milestone-wrap"></div>
       <div class="thought-panel-wrap"></div>
       <div class="tool-trace-wrap"></div>
       <div class="approval-slot"></div>
       <div class="msg-bubble">
-        <div class="msg-status-line"><span class="spinner"></span><span class="status-label">응답 준비 중...</span></div>
+        <div class="msg-status-line">
+          <span class="spinner"></span>
+          <span class="status-label">응답 준비 중...</span>
+          <span class="msg-status-elapsed"></span>
+        </div>
         <div class="md-body"></div>
       </div>
     `;
@@ -4025,7 +4151,9 @@
 
     const statusLine = wrap.querySelector(".msg-status-line");
     const statusLabel = wrap.querySelector(".status-label");
+    const statusElapsed = wrap.querySelector(".msg-status-elapsed");
     const mdBody = wrap.querySelector(".md-body");
+    const milestoneWrap = wrap.querySelector(".milestone-wrap");
     const thoughtWrap = wrap.querySelector(".thought-panel-wrap");
     const traceWrap = wrap.querySelector(".tool-trace-wrap");
     const approvalSlot = wrap.querySelector(".approval-slot");
@@ -4035,6 +4163,147 @@
     let streamRenderRaf = null;
     let plainStreamNode = null;
     let plainAppendedLen = 0;
+
+    // Live elapsed & idle activity indicator (#2)
+    const startedAt = Date.now();
+    let lastActivityAt = startedAt;
+    let elapsedTimer = null;
+    function formatElapsedSec(sec) {
+      const s = Math.max(0, Math.floor(sec));
+      if (s < 60) return `${s}초`;
+      const m = Math.floor(s / 60);
+      const rem = s % 60;
+      return `${m}분 ${String(rem).padStart(2, "0")}초`;
+    }
+    function updateElapsedUI() {
+      if (!statusElapsed || statusLine.classList.contains("hidden")) return;
+      const now = Date.now();
+      const elapsed = Math.floor((now - startedAt) / 1000);
+      const idle = Math.floor((now - lastActivityAt) / 1000);
+      const idlePart = idle >= 5 ? ` · ${idle}초 전 활동` : "";
+      const slowPart = idle >= 20 ? " (응답 대기 중)" : "";
+      statusElapsed.textContent = `경과 ${formatElapsedSec(elapsed)}${idlePart}${slowPart}`;
+      statusElapsed.classList.toggle("is-slow", idle >= 20);
+    }
+    function touchActivity() {
+      lastActivityAt = Date.now();
+      updateElapsedUI();
+    }
+    function stopElapsedTimer() {
+      if (elapsedTimer) {
+        clearInterval(elapsedTimer);
+        elapsedTimer = null;
+      }
+    }
+    if (shouldScroll) {
+      updateElapsedUI();
+      elapsedTimer = setInterval(updateElapsedUI, 1000);
+    }
+
+    // Task Milestones Checklist (#9)
+    let milestonePlan = null;
+    function renderMilestones(collapsed = false) {
+      if (!milestoneWrap) return;
+      if (!milestonePlan || !Array.isArray(milestonePlan.steps) || !milestonePlan.steps.length) {
+        milestoneWrap.innerHTML = "";
+        return;
+      }
+      const steps = milestonePlan.steps;
+      const total = steps.filter((s) => s.status !== "skipped").length || steps.length;
+      const done = steps.filter((s) => s.status === "completed").length;
+      const pct = Math.min(100, Math.round((done / Math.max(1, total)) * 100));
+      const icons = { completed: "✓", in_progress: "●", pending: "○", skipped: "−" };
+      const labels = { completed: "완료", in_progress: "진행 중", pending: "대기", skipped: "생략" };
+      const prevDet = milestoneWrap.querySelector("details.milestone-box");
+      const shouldOpen = prevDet && !collapsed ? prevDet.open : !collapsed;
+      const det = document.createElement("details");
+      det.className = "milestone-box";
+      det.open = shouldOpen;
+      const title = milestonePlan.title || "작업 단계";
+      det.innerHTML = `
+        <summary>
+          <span>📋</span>
+          <span class="milestone-title">${escapeHtml(title)}</span>
+          <span class="thought-count-pill">${done}/${total} 완료</span>
+          <span class="milestone-prog-track"><span class="milestone-prog-fill" style="width:${pct}%"></span></span>
+        </summary>
+        <ol class="milestone-list">
+          ${steps
+            .map((s) => {
+              const st = icons[s.status] ? s.status : "pending";
+              return `<li class="milestone-item" data-status="${st}">` +
+                `<span class="milestone-ico">${icons[st]}</span>` +
+                `<span class="milestone-step-txt">${escapeHtml(s.title || "")}</span>` +
+                `<span class="milestone-status-lbl">${labels[st]}</span>` +
+              `</li>`;
+            })
+            .join("")}
+        </ol>
+      `;
+      milestoneWrap.innerHTML = "";
+      milestoneWrap.appendChild(det);
+    }
+
+    // Read-File Evidence Footer (#6)
+    function renderEvidenceBar(container, traces) {
+      if (!container || !Array.isArray(traces) || !traces.length) return;
+      const byKey = new Map();
+      const addEntry = (key, label, role, kind) => {
+        if (!key) return;
+        const normKey = `${kind}:${key}`;
+        let entry = byKey.get(normKey);
+        if (!entry) {
+          entry = { path: key, label: label || key, roles: new Set(), kind };
+          byKey.set(normKey, entry);
+        }
+        entry.roles.add(role);
+      };
+      for (const tr of traces) {
+        if (!tr || !tr.tool) continue;
+        const t = tr.tool;
+        const a = tr.arguments || {};
+        if (t === "read_file" && a.path) addEntry(String(a.path), String(a.path), "읽기", "file");
+        else if (t === "grep_file" && a.path) addEntry(String(a.path), String(a.path), "검색", "file");
+        else if (t === "write_file" && a.path) addEntry(String(a.path), String(a.path), "수정", "file");
+        else if (t === "load_skill" && a.slug) addEntry(String(a.slug), `/${a.slug}`, "스킬", "skill");
+      }
+      const items = [...byKey.values()];
+      if (!items.length) return;
+      container.querySelector(".evidence-bar")?.remove();
+      const det = document.createElement("details");
+      det.className = "evidence-bar";
+      det.innerHTML = `
+        <summary>
+          <span>📄 참조 증거</span>
+          <span class="thought-count-pill">${items.length}건</span>
+        </summary>
+        <div class="evidence-list"></div>
+      `;
+      const listEl = det.querySelector(".evidence-list");
+      items.forEach((it) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "evidence-chip";
+        const rolesArr = [...it.roles];
+        const hasWrite = rolesArr.includes("수정");
+        chip.title = it.kind === "file" ? `클릭해 파일 미리보기: ${it.path}` : `참조한 스킬: ${it.label}`;
+        chip.innerHTML =
+          `<span>${escapeHtml(it.label)}</span>` +
+          `<span class="evidence-role${hasWrite ? " is-write" : ""}">${escapeHtml(rolesArr.join("·"))}</span>`;
+        chip.onclick = () => {
+          if (it.kind === "file") {
+            if (relay.connected) previewWorkspaceFile(it.path);
+            else showToast("로컬 에이전트 연결 후 파일을 미리볼 수 있습니다.");
+          } else {
+            const isLocal = (relay.localSkills || []).some((s) => s.slug === it.path);
+            if (isLocal) previewLocalSkill(it.path);
+            else previewDefaultSkill(it.path);
+          }
+        };
+        listEl.appendChild(chip);
+      });
+      container.appendChild(det);
+    }
 
     // Chain-of-Thought (사고 흐름) state
     let thoughtSteps = [];
@@ -4303,6 +4572,12 @@
       if (raw === "install_hub_skill") {
         return { key: "install_hub_skill", icon: "🧩", label: "install_hub_skill", kind: "skill" };
       }
+      if (raw === "ask_user_question") {
+        return { key: "ask_user_question", icon: "❓", label: "조건 확인", kind: "skill" };
+      }
+      if (raw === "update_task_plan") {
+        return { key: "update_task_plan", icon: "📋", label: "작업 계획", kind: "skill" };
+      }
       if (isQuietTraceTool(raw)) {
         return { key: "__quiet__", icon: "🔍", label: "탐색", kind: "quiet" };
       }
@@ -4480,11 +4755,132 @@
         } else {
           statusLine.classList.remove("hidden");
           statusLabel.textContent = label;
+          touchActivity();
         }
+        scrollChatBottom();
+      },
+      touchActivity() {
+        touchActivity();
+      },
+      stopElapsedTimer() {
+        stopElapsedTimer();
+      },
+      setMilestones(plan, collapsed = false) {
+        const rawSteps = Array.isArray(plan?.steps) ? plan.steps : [];
+        milestonePlan = {
+          title: String(plan?.title || "작업 단계").trim() || "작업 단계",
+          steps: rawSteps.slice(0, 30).map((s) => ({
+            title: String(s?.title || "").trim(),
+            status: ["pending", "in_progress", "completed", "skipped"].includes(s?.status) ? s.status : "pending",
+          })).filter((s) => s.title),
+        };
+        renderMilestones(collapsed);
+        touchActivity();
+        const total = milestonePlan.steps.length;
+        const completed = milestonePlan.steps.filter((s) => s.status === "completed").length;
+        return { ok: true, completed, total };
+      },
+      getMilestones() {
+        return milestonePlan ? JSON.parse(JSON.stringify(milestonePlan)) : null;
+      },
+      showQuestionCard(payload, onDone) {
+        const questions = Array.isArray(payload?.questions) && payload.questions.length
+          ? payload.questions.slice(0, 6)
+          : [{ question: "추가로 확인하고 싶은 내용을 입력해 주세요.", options: [], allow_custom: true }];
+        const cardTitle = String(payload?.title || "추가 조건 확인").trim();
+        statusLine.classList.remove("hidden");
+        statusLabel.textContent = `사용자 응답 대기 중 (${cardTitle})...`;
+        touchActivity();
+
+        const itemsHtml = questions
+          .map((q, qi) => {
+            const opts = Array.isArray(q.options) ? q.options : [];
+            const optsHtml = opts.length
+              ? `<div class="question-options">${opts
+                  .map(
+                    (o, oi) =>
+                      `<button type="button" class="question-opt-btn" data-q-idx="${qi}" data-o-idx="${oi}" data-multi="${q.multiple ? "1" : "0"}" title="${escapeHtml(o.description || "")}">${escapeHtml(o.label || "")}</button>`
+                  )
+                  .join("")}</div>`
+              : "";
+            const customHtml =
+              q.allow_custom === false
+                ? ""
+                : `<input type="text" class="question-custom-input" data-q-custom="${qi}" placeholder="직접 입력 (선택 사항)" />`;
+            return (
+              `<div class="question-item" data-q-block="${qi}">` +
+                (q.header ? `<div class="question-item-header">${escapeHtml(q.header)}</div>` : "") +
+                `<p class="question-item-text">${escapeHtml(q.question || "")}</p>` +
+                optsHtml +
+                customHtml +
+              `</div>`
+            );
+          })
+          .join("");
+
+        approvalSlot.innerHTML = `
+          <div class="question-card">
+            <div class="question-card-head">
+              <span class="question-badge">Q&amp;A</span>
+              <strong>${escapeHtml(cardTitle)}</strong>
+            </div>
+            ${itemsHtml}
+            <div class="question-card-actions">
+              <button type="button" class="btn btn-ghost btn-xs q-skip-btn">건너뛰기</button>
+              <button type="button" class="btn btn-primary btn-xs q-submit-btn">답변 보내기</button>
+            </div>
+          </div>
+        `;
+
+        approvalSlot.querySelectorAll(".question-opt-btn").forEach((btn) => {
+          btn.onclick = () => {
+            const qi = btn.dataset.qIdx;
+            const isMulti = btn.dataset.multi === "1";
+            if (!isMulti) {
+              approvalSlot.querySelectorAll(`.question-opt-btn[data-q-idx="${qi}"]`).forEach((sib) => {
+                if (sib !== btn) sib.classList.remove("is-selected");
+              });
+            }
+            btn.classList.toggle("is-selected");
+          };
+        });
+
+        const finish = (res) => {
+          approvalSlot.innerHTML = "";
+          onDone(res);
+        };
+        const submitAnswers = () => {
+          const answers = questions.map((q, qi) => {
+            const selected = [...approvalSlot.querySelectorAll(`.question-opt-btn[data-q-idx="${qi}"].is-selected`)]
+              .map((b) => b.textContent.trim())
+              .filter(Boolean);
+            const customEl = approvalSlot.querySelector(`.question-custom-input[data-q-custom="${qi}"]`);
+            const customVal = customEl ? customEl.value.trim() : "";
+            if (customVal) selected.push(customVal);
+            return {
+              header: q.header || `항목 ${qi + 1}`,
+              question: q.question || "",
+              selected,
+            };
+          });
+          finish({ answered: true, answers });
+        };
+
+        approvalSlot.querySelector(".q-submit-btn").onclick = submitAnswers;
+        approvalSlot.querySelector(".q-skip-btn").onclick = () => finish({ answered: false, skipped: true });
+        approvalSlot.querySelectorAll(".question-custom-input").forEach((inp) => {
+          inp.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" && !ev.shiftKey) {
+              ev.preventDefault();
+              submitAnswers();
+            }
+          });
+        });
         scrollChatBottom();
       },
       appendReasoning(chunk) {
         if (!chunk) return;
+        touchActivity();
         liveReasoning += chunk;
         scheduleThoughtRender();
       },
@@ -4514,6 +4910,7 @@
         renderThoughtPanel();
       },
       appendDelta(chunk) {
+        touchActivity();
         streamedText += chunk;
         // Once substantial answer text starts streaming after reasoning, gently collapse the thought panel
         if (!thoughtUserToggled && !thoughtCollapsed && (liveReasoning.trim() || thoughtSteps.length) && streamedText.length > 100 && !streamedText.includes("<think>")) {
@@ -4537,6 +4934,7 @@
       setFinalText(text, traces = [], opts = {}) {
         cancelStreamRender();
         cancelThoughtRender();
+        stopElapsedTimer();
         plainStreamNode = null;
         plainAppendedLen = 0;
         const { thinkText, cleanText } = splitInlineThinkTags(text || "");
@@ -4551,6 +4949,9 @@
           thoughtCollapsed = true;
         }
         renderThoughtPanel();
+        if (milestonePlan) {
+          renderMilestones(true);
+        }
         streamedText = cleanText || "";
         if (!streamedText && text && !thinkText) streamedText = text;
         statusLine.classList.add("hidden");
@@ -4562,6 +4963,7 @@
           hydrateChatImages(mdBody, { forceRefresh: true });
         }
         attachAutoDetectedPlots(mdBody, streamedText, traces, { forceRefresh });
+        renderEvidenceBar(mdBody, traces);
         if (streamedText) copyMsgBtn.classList.remove("hidden");
         if (shouldScroll) scrollChatBottom();
       },
@@ -4826,6 +5228,7 @@
       startHop: 0,
       initialTraces: [],
       initialThoughts: [],
+      initialMilestones: null,
       savedPartialText: "",
     });
   }
@@ -4882,6 +5285,7 @@
       startHop: Number(saved.hop || 0),
       initialTraces: Array.isArray(saved.traces) ? saved.traces : [],
       initialThoughts: Array.isArray(saved.thoughts) ? saved.thoughts : [],
+      initialMilestones: saved.milestones || null,
       savedPartialText: saved.streamedText || "",
     });
   }
@@ -4895,6 +5299,7 @@
     startHop = 0,
     initialTraces = [],
     initialThoughts = [],
+    initialMilestones = null,
     savedPartialText = "",
   }) {
     state.sending = true;
@@ -4905,6 +5310,9 @@
 
     const turnView = createAssistantTurnView();
     state.activeTurnView = turnView;
+    if (initialMilestones && Array.isArray(initialMilestones.steps) && initialMilestones.steps.length) {
+      turnView.setMilestones(initialMilestones, false);
+    }
     if (Array.isArray(initialThoughts) && initialThoughts.length) {
       turnView.setThoughtSteps(initialThoughts, false);
     }
@@ -4973,6 +5381,7 @@
           hop,
           traces: collectedTraces,
           thoughts: turnView.getThoughtSteps ? turnView.getThoughtSteps() : [],
+          milestones: turnView.getMilestones ? turnView.getMilestones() : null,
           promptText,
           streamedText: turnView.getStreamedText ? turnView.getStreamedText() : "",
         });
@@ -5093,18 +5502,50 @@
             repeatToolSigCount = 1;
           }
 
-          // Phase 1: Parse arguments and collect user approvals sequentially (1 approval card at a time)
+          // Phase 1: Parse arguments, handle browser UI tools (Q&A / Milestones), and collect approvals sequentially
           const preparedCalls = [];
           for (let idx = 0; idx < data.local_tool_calls.length; idx++) {
             const tc = data.local_tool_calls[idx];
             const fnName = tc.function?.name;
             let fnArgs = {};
             try { fnArgs = JSON.parse(tc.function?.arguments || "{}"); } catch (_) {}
+            if (fnName === "update_task_plan") {
+              const planRes = turnView.setMilestones(fnArgs, false);
+              preparedCalls.push({
+                idx,
+                tc,
+                fnName,
+                fnArgs,
+                allowed: true,
+                presetResult: JSON.stringify(planRes),
+              });
+              continue;
+            }
+            if (fnName === "ask_user_question") {
+              notifyUserEvent("추가 조건 확인", fnArgs?.title || "에이전트가 질문 카드를 보냈습니다.", { urgent: true });
+              const qRes = await new Promise((resolve) => {
+                state.pendingQuestionResolve = resolve;
+                turnView.showQuestionCard(fnArgs, (ans) => {
+                  state.pendingQuestionResolve = null;
+                  resolve(ans);
+                });
+              });
+              preparedCalls.push({
+                idx,
+                tc,
+                fnName,
+                fnArgs,
+                allowed: true,
+                presetResult: JSON.stringify(qRes),
+              });
+              continue;
+            }
             const approval = await requestToolApproval(turnView, fnName, fnArgs);
             preparedCalls.push({ idx, tc, fnName, fnArgs, allowed: Boolean(approval.allowed) });
           }
 
-          // Phase 2: Partition allowed calls into safe parallel execution waves
+          // Phase 2: Partition allowed local-agent calls into safe parallel execution waves
+          // - Browser UI tools with presetResult skip relay execution entirely.
           // - Independent reads run together; writes to distinct paths run together;
           // - Independent run_cmd / MCP job submits run together;
           // - Barriers prevent read/run_cmd racing with write_file or two writes to the same file.
@@ -5119,7 +5560,7 @@
           let waveWriteTargets = new Set();
 
           for (const item of preparedCalls) {
-            if (!item.allowed) continue;
+            if (!item.allowed || item.presetResult !== undefined) continue;
             const kind = getToolWaveKind(item.fnName);
             const targetKey = kind === "write" ? String(item.fnArgs?.path || item.fnArgs?.slug || "").toLowerCase() : "";
             const conflicts =
@@ -5141,7 +5582,12 @@
 
           const resultsByIdx = new Array(preparedCalls.length).fill(null);
           for (const item of preparedCalls) {
-            if (!item.allowed) {
+            if (item.presetResult !== undefined) {
+              resultsByIdx[item.idx] = {
+                resultContent: item.presetResult,
+                localRes: null,
+              };
+            } else if (!item.allowed) {
               resultsByIdx[item.idx] = {
                 resultContent: JSON.stringify({ error: "사용자가 해당 툴 실행을 거부했습니다." }),
                 localRes: null,
@@ -5339,15 +5785,19 @@
             hop: currentHop,
             traces: collectedTraces,
             thoughts: turnView.getThoughtSteps ? turnView.getThoughtSteps() : [],
+            milestones: turnView.getMilestones ? turnView.getMilestones() : null,
             promptText,
             streamedText: turnView.getStreamedText ? turnView.getStreamedText() : "",
           });
         }
+        turnView.stopElapsedTimer?.();
         state.activeTurnView = null;
         return;
       }
+      turnView.stopElapsedTimer?.();
       clearActiveRunState();
       const savedThoughts = turnView.getThoughtSteps ? turnView.getThoughtSteps() : [];
+      const savedMilestones = turnView.getMilestones ? turnView.getMilestones() : null;
       if (session) {
         const cleanSavedText = splitInlineThinkTags(finalAssistantText).cleanText || finalAssistantText;
         session.uiTurns.push({
@@ -5355,6 +5805,7 @@
           text: cleanSavedText,
           traces: collectedTraces,
           thoughts: savedThoughts,
+          milestones: savedMilestones,
         });
         session.updatedAt = Date.now();
         saveWorkspacesState();
@@ -5369,6 +5820,11 @@
       if ($("steerModeSelect")) $("steerModeSelect").classList.add("hidden");
       $("stopBtn").classList.add("hidden");
       updateContextMeterUI();
+
+      if (!state.nightRun || !state.nightRun.active) {
+        const preview = String(finalAssistantText || "").replace(/\s+/g, " ").slice(0, 80);
+        notifyUserEvent("응답 완료", preview);
+      }
 
       // Any remaining steer or queued message executes cleanly as the next turn
       const nextFollowup = state.steerQueue.shift() || state.promptQueue.shift();
@@ -5387,6 +5843,11 @@
       state.pendingApprovalResolve = null;
       r({ allowed: false });
     }
+    if (state.pendingQuestionResolve) {
+      const r = state.pendingQuestionResolve;
+      state.pendingQuestionResolve = null;
+      r({ answered: false, skipped: true, cancelled: true });
+    }
     if (state.abortController) {
       state.abortController.abort();
     }
@@ -5398,6 +5859,154 @@
     }
     if (relay.connected) {
       await relay.cancelRunningTool();
+    }
+  }
+
+  // ---- Night / Autonomous Multi-Iteration Execution (#10) ----
+  function formatLocalDatetimeInput(date) {
+    const d = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
+    return d.toISOString().slice(0, 16);
+  }
+
+  function updateNightRunBannerUI() {
+    const banner = $("nightRunBanner");
+    const txt = $("nightRunBannerText");
+    const openBtn = $("openNightRunBtn");
+    const nr = state.nightRun;
+    if (!banner || !txt) return;
+    if (!nr || !nr.active) {
+      banner.classList.add("hidden");
+      if (openBtn) openBtn.classList.remove("is-active");
+      return;
+    }
+    banner.classList.remove("hidden");
+    if (openBtn) openBtn.classList.add("is-active");
+    const endLabel = formatShortTime(nr.endAt);
+    const remainMin = Math.max(0, Math.ceil((nr.endAt - Date.now()) / 60000));
+    txt.textContent = `반복 ${nr.currentIter}/${nr.maxIter} 진행 중 · 종료 예정 ${endLabel} (약 ${remainMin}분 남음)`;
+  }
+
+  function openNightRunModal() {
+    if (state.nightRun && state.nightRun.active) {
+      showToast("이미 자율 실행이 진행 중입니다. 상단 배너에서 중지할 수 있습니다.");
+      return;
+    }
+    if (state.sending) {
+      showToast("현재 응답이 끝난 뒤 자율 실행을 시작해 주세요.");
+      return;
+    }
+    const errEl = $("nightRunError");
+    if (errEl) { errEl.textContent = ""; errEl.classList.add("hidden"); }
+    const nextMorning = new Date();
+    nextMorning.setHours(8, 0, 0, 0);
+    if (nextMorning.getTime() <= Date.now() + 10 * 60 * 1000) {
+      nextMorning.setDate(nextMorning.getDate() + 1);
+    }
+    $("nightEndTimeInput").value = formatLocalDatetimeInput(nextMorning);
+    if (!$("nightMaxIterInput").value) $("nightMaxIterInput").value = "5";
+    const draft = $("chatInput").value.trim();
+    if (draft && !$("nightTaskInput").value.trim()) {
+      $("nightTaskInput").value = draft;
+    }
+    openModal("nightRunModal");
+    setTimeout(() => $("nightTaskInput").focus(), 40);
+  }
+
+  async function stopNightRun() {
+    if (!state.nightRun || !state.nightRun.active) return;
+    state.nightRun.cancelled = true;
+    showToast("🌙 자율 실행 중지를 요청했습니다...");
+    await stopGeneration();
+  }
+
+  async function startNightRunFromModal(e) {
+    e.preventDefault();
+    const errEl = $("nightRunError");
+    const showErr = (msg) => {
+      if (!errEl) return;
+      errEl.textContent = msg;
+      errEl.classList.remove("hidden");
+    };
+    const task = $("nightTaskInput").value.trim();
+    const endRaw = $("nightEndTimeInput").value;
+    const maxIter = Math.max(1, Math.min(30, parseInt($("nightMaxIterInput").value, 10) || 5));
+    const autoApprove = Boolean($("nightAutoApproveCheck").checked);
+
+    if (!task) { showErr("최종 목표와 조건을 입력해 주세요."); return; }
+    const endAt = new Date(endRaw).getTime();
+    if (!endRaw || Number.isNaN(endAt) || endAt <= Date.now() + 30000) {
+      showErr("종료 예정 시각은 현재보다 1분 이상 뒤로 설정해 주세요.");
+      return;
+    }
+
+    closeModal("nightRunModal");
+    switchTab("chat");
+    const prevAutoApprove = state.sessionAutoApprove;
+    if (autoApprove) {
+      state.sessionAutoApprove = true;
+      updatePowerModeButtons();
+    }
+
+    const nr = {
+      active: true,
+      cancelled: false,
+      task,
+      endAt,
+      maxIter,
+      currentIter: 0,
+      prevAutoApprove,
+      timer: null,
+    };
+    state.nightRun = nr;
+    nr.timer = setInterval(updateNightRunBannerUI, 15000);
+    updateNightRunBannerUI();
+
+    let stopReason = "최대 반복 횟수 도달";
+    try {
+      for (let iter = 1; iter <= maxIter; iter++) {
+        if (nr.cancelled) { stopReason = "사용자 중지"; break; }
+        if (Date.now() >= nr.endAt) { stopReason = "종료 시각 도달"; break; }
+
+        nr.currentIter = iter;
+        updateNightRunBannerUI();
+
+        const iterPrompt =
+          iter === 1
+            ? `[야간·자율 실행 모드 1/${maxIter}]\n` +
+              `아래 최종 목표를 달성할 때까지 단계적으로 실행·검증해 주세요. 필요하면 update_task_plan으로 진행 단계를 표시하고, 결과가 완전히 검증되어 더 이상 추가 반복이 필요 없을 때만 응답 맨 마지막 줄에 정확히 \`[AUTONOMOUS_DONE]\`을 표기해 주세요.\n\n` +
+              `[최종 목표]\n${task}`
+            : `[야간·자율 실행 후속 점검 ${iter}/${maxIter}]\n` +
+              `직전 결과를 검토하고 미완료 항목·수렴 오류·검증 누락이 있으면 수정 및 재실행을 이어서 진행해 주세요. 원래 목표가 모두 완료·검증되었다면 최종 요약 후 맨 마지막 줄에 \`[AUTONOMOUS_DONE]\`을 표기해 주세요.`;
+
+        await sendChatMessage(iterPrompt);
+
+        if (nr.cancelled) { stopReason = "사용자 중지"; break; }
+        const sess = getActiveSession();
+        const lastTurn = (sess?.uiTurns || []).slice().reverse().find((t) => t.role === "assistant");
+        const lastText = String(lastTurn?.text || "");
+        if (/\[AUTONOMOUS_DONE\]/i.test(lastText)) {
+          stopReason = "목표 달성 완료";
+          break;
+        }
+        if (Date.now() >= nr.endAt) {
+          stopReason = "종료 시각 도달";
+          break;
+        }
+        if (iter < maxIter) {
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+      }
+    } finally {
+      if (nr.timer) clearInterval(nr.timer);
+      nr.active = false;
+      state.nightRun = null;
+      state.sessionAutoApprove = prevAutoApprove;
+      updatePowerModeButtons();
+      updateNightRunBannerUI();
+      const summaryMsg = `🌙 자율 실행 종료 (${nr.currentIter}/${nr.maxIter}회 · ${stopReason})`;
+      appendCompactDivider(summaryMsg);
+      showToast(summaryMsg);
+      notifyUserEvent("🌙 자율 실행 종료", summaryMsg, { urgent: true });
     }
   }
 
@@ -6580,6 +7189,7 @@
     }
   });
 
+  $("notifyToggleBtn").onclick = toggleJobNotifications;
   $("themeToggleBtn").onclick = () => {
     const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
     applyTheme(next);
@@ -6802,6 +7412,9 @@
   $("closeBtwBtn").onclick = () => $("btwOverlay").classList.add("hidden");
   $("planModeBtn").onclick = () => togglePlanMode();
   $("exitPlanBtn").onclick = () => togglePlanMode(false);
+  $("openNightRunBtn").onclick = openNightRunModal;
+  $("stopNightRunBtn").onclick = stopNightRun;
+  $("nightRunForm").addEventListener("submit", startNightRunFromModal);
   $("approvalModeBtn").onclick = () => {
     if (state.sessionAutoApprove) {
       state.sessionAutoApprove = false;
@@ -7067,6 +7680,7 @@
     loadDisabledDefaultSkills();
     loadPowerPreferences();
     loadThoughtMode();
+    loadJobNotifications();
     loadWorkspacesState();
     loadTrackedSchedulerJobs();
     loadLocalSkillCategories();
@@ -7107,7 +7721,7 @@
     window.addEventListener("beforeunload", (e) => {
       state.pageUnloading = true;
       setTimeout(() => { state.pageUnloading = false; }, 1500);
-      if (state.sending && state.localToolRunning) {
+      if ((state.sending && state.localToolRunning) || (state.nightRun && state.nightRun.active)) {
         e.preventDefault();
         e.returnValue = "";
       }

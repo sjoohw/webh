@@ -1259,8 +1259,8 @@ class TestWebHarnessPlatform(unittest.TestCase):
         # 1) /api/health and /api/config expose web_ui_version and git_commit
         health = self.client.get("/api/health").json()
         cfg = self.client.get("/api/config").json()
-        self.assertEqual(health["web_ui_version"], "1.6.3")
-        self.assertEqual(cfg["web_ui_version"], "1.6.3")
+        self.assertEqual(health["web_ui_version"], "1.7.0")
+        self.assertEqual(cfg["web_ui_version"], "1.7.0")
         self.assertIn("git_commit", health)
         self.assertIn("git_commit", cfg)
 
@@ -1563,6 +1563,85 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertIn("event: reasoning", stream_res.text)
         self.assertIn("직접 스트림 사고 과정입니다.", stream_res.text)
         self.assertIn("직접 스트림 최종 답변입니다.", stream_res.text)
+
+    def test_browser_ui_tools_question_card_and_task_plan(self):
+        # 1) Exposed even when harness_connected=False and in plan_mode=True
+        self.fake_llm.scripted_responses = [
+            {"role": "assistant", "content": "offline ok"},
+            {"role": "assistant", "content": "plan ok"},
+        ]
+        self.client.post(
+            "/api/chat/turn",
+            json={"messages": [{"role": "user", "content": "조건 확인해줘"}], "harness_connected": False},
+        )
+        offline_tools = {t["function"]["name"] for t in (self.fake_llm.calls[-1]["tools"] or [])}
+        self.assertIn("ask_user_question", offline_tools)
+        self.assertIn("update_task_plan", offline_tools)
+        sys_prompt = self.fake_llm.calls[-1]["messages"][0]["content"]
+        self.assertIn("ask_user_question", sys_prompt)
+        self.assertIn("update_task_plan", sys_prompt)
+
+        self.client.post(
+            "/api/chat/turn",
+            json={"messages": [{"role": "user", "content": "계획 세워줘"}], "harness_connected": True, "plan_mode": True},
+        )
+        plan_tools = {t["function"]["name"] for t in (self.fake_llm.calls[-1]["tools"] or [])}
+        self.assertIn("ask_user_question", plan_tools)
+        self.assertIn("update_task_plan", plan_tools)
+
+        # 2) Calls to ask_user_question / update_task_plan are partitioned into local_tool_calls for browser UI handling
+        self.fake_llm.scripted_responses = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_plan_1",
+                        "type": "function",
+                        "function": {
+                            "name": "update_task_plan",
+                            "arguments": json.dumps(
+                                {
+                                    "title": "Id-Vg 검증",
+                                    "steps": [
+                                        {"title": "Netlist 점검", "status": "completed"},
+                                        {"title": "시뮬레이션 실행", "status": "in_progress"},
+                                    ],
+                                }
+                            ),
+                        },
+                    },
+                    {
+                        "id": "call_q_1",
+                        "type": "function",
+                        "function": {
+                            "name": "ask_user_question",
+                            "arguments": json.dumps(
+                                {
+                                    "title": "코너 선택",
+                                    "questions": [
+                                        {
+                                            "header": "코너",
+                                            "question": "어느 코너를 먼저 돌릴까요?",
+                                            "options": [{"label": "TT"}, {"label": "FF/SS"}],
+                                        }
+                                    ],
+                                }
+                            ),
+                        },
+                    },
+                ],
+            }
+        ]
+        turn_res = self.client.post(
+            "/api/chat/turn",
+            json={"messages": [{"role": "user", "content": "Id-Vg 돌려줘"}], "harness_connected": False},
+        )
+        self.assertEqual(turn_res.status_code, 200)
+        body = turn_res.json()
+        self.assertEqual(body["status"], "tool_calls")
+        names = [tc["function"]["name"] for tc in body["local_tool_calls"]]
+        self.assertEqual(names, ["update_task_plan", "ask_user_question"])
 
 
 if __name__ == "__main__":

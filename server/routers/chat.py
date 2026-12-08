@@ -29,6 +29,10 @@ LOCAL_TOOL_NAMES = {
     "save_local_skill",
     HYBRID_INSTALL_TOOL,
 }
+BROWSER_UI_TOOL_NAMES = {
+    "ask_user_question",
+    "update_task_plan",
+}
 
 # Hardcoded context window & auto-compact thresholds
 MAX_CONTEXT_TOKENS = 256_000
@@ -249,6 +253,79 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_user_question",
+            "description": "사용자에게 선택지 버튼과 직접 입력란이 포함된 구조화된 질문 카드를 띄워 명확한 조건(예: 공정 노드, 코너, 측정 항목, 방향 선택 등)을 빠르게 확인받습니다.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "질문 카드 상단 제목 (예: 시뮬레이션 조건 확인)",
+                    },
+                    "questions": {
+                        "type": "array",
+                        "description": "사용자에게 확인할 질문 항목 목록 (1~5개)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "header": {"type": "string", "description": "짧은 항목 라벨 (예: 코너 조건, 측정 항목)"},
+                                "question": {"type": "string", "description": "구체적인 질문 문장"},
+                                "options": {
+                                    "type": "array",
+                                    "description": "선택지 버튼 목록 (선택 사항)",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "label": {"type": "string", "description": "버튼에 표시할 선택지 이름"},
+                                            "description": {"type": "string", "description": "선택지 부연 설명(선택)"},
+                                        },
+                                        "required": ["label"],
+                                    },
+                                },
+                                "multiple": {"type": "boolean", "description": "다중 선택 허용 여부 (기본 false)"},
+                                "allow_custom": {"type": "boolean", "description": "직접 입력란 표시 여부 (기본 true)"},
+                            },
+                            "required": ["question"],
+                        },
+                    },
+                },
+                "required": ["questions"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_task_plan",
+            "description": "3단계 이상의 복잡한 다단계 작업(예: netlist 분석 -> 수정 -> 시뮬레이션 -> 결과 파싱/플롯) 진행 시 작업 단계 체크리스트와 완료 상태를 UI에 실시간 표시합니다.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "작업 체크리스트 제목 (선택)"},
+                    "steps": {
+                        "type": "array",
+                        "description": "전체 작업 단계 목록 (최신 전체 상태를 배열로 전달)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string", "description": "단계 설명 (짧고 명확하게)"},
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "completed", "skipped"],
+                                    "description": "단계 상태",
+                                },
+                            },
+                            "required": ["title", "status"],
+                        },
+                    },
+                },
+                "required": ["steps"],
+            },
+        },
+    },
 ]
 
 
@@ -388,7 +465,7 @@ def _build_active_tools(
 ) -> List[Dict[str, Any]]:
     """Build OpenAI tool definitions: server tools + built-in local tools + dynamic local MCP tools."""
     if not payload.harness_connected:
-        allowed = set(SERVER_TOOL_NAMES)
+        allowed = set(SERVER_TOOL_NAMES) | set(BROWSER_UI_TOOL_NAMES)
         if active_defaults:
             allowed.add("load_skill")
         return [t for t in TOOL_DEFINITIONS if t["function"]["name"] in allowed]
@@ -448,6 +525,8 @@ def _build_system_prompt(
         "- 파일 읽기/쓰기 및 명령 실행은 반드시 로컬 툴(read_file, write_file, list_dir, run_cmd)을 통해 사용자 PC에서 수행합니다.",
         "- 서로 독립적인 여러 파일 읽기(read_file/grep_file/list_dir)나 독립적인 다수 시뮬레이션 제출은 한 턴에 여러 툴을 동시에 호출하면 로컬에서 병렬로 빠르게 처리됩니다.",
         "- 파이썬(matplotlib 등)으로 그래프·플롯 이미지를 생성한 경우, Workspace 내부에 .png(또는 .svg) 파일로 저장하고 응답 본문에 Markdown 이미지 문법(예: `![그래프 제목](상대경로.png)`)으로 포함해 주세요. 웹 UI가 해당 이미지를 채팅창에 바로 렌더링합니다.",
+        "- 사용자에게 여러 선택지나 누락된 SPICE 조건(노드명·Version·코너·측정항목 등)을 확인해야 할 때는 `ask_user_question` 툴을 활용해 선택 버튼 + 직접 입력 카드로 빠르게 응답받을 수 있습니다.",
+        "- 3단계 이상의 복합 작업(분석 → 수정 → 실행 → 검증/플롯 등)을 수행할 때는 `update_task_plan` 툴로 단계별 진행 체크리스트를 시작·중간·완료 시점에 갱신해 주세요.",
         "- 사내 공용 Skill Hub 탐색 요청이 오면 search_skill_hub, get_hub_skill 툴을 사용해 정확한 ID·제목·작성자·좋아요 수를 안내하고, 사용자가 설치를 원하면 install_hub_skill(skill_id) 툴로 즉시 로컬에 설치해 주세요.",
         "",
         "## SPICE 작업 기본 하네스 (사전 필수 정보 확인)",

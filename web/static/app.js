@@ -580,8 +580,8 @@
       return `\uE000${id}\uE001`;
     };
     let src = String(raw || "");
-    // Extract Markdown images ![alt](src) first so underscores/asterisks inside paths are never mangled
-    src = src.replace(/!\[([^\]]*)\]\(([^)\n]+)\)/g, (_, alt, url) => saveTok(buildChatImageCardHtml(alt, url)));
+    // Extract Markdown images ![alt](src) first (supports balanced parentheses in filenames/SVG URLs)
+    src = src.replace(/!\[([^\]]*)\]\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)/g, (_, alt, url) => saveTok(buildChatImageCardHtml(alt, url)));
     // Extract inline code before escaping/formatting
     src = src.replace(/`([^`]+)`/g, (_, code) => saveTok(`<code>${escapeHtml(code)}</code>`));
     let s = escapeHtml(src);
@@ -2265,7 +2265,7 @@
   function renderHelpVersionInfo() {
     const webEl = $("helpWebUiVersion");
     if (webEl) {
-      const wv = state.config.web_ui_version || "1.7.0";
+      const wv = state.config.web_ui_version || "1.7.1";
       const sha = state.config.git_commit ? ` (${state.config.git_commit})` : "";
       webEl.textContent = `v${wv}${sha}`;
     }
@@ -3643,22 +3643,55 @@
     updatePowerModeButtons();
   }
 
+  function toggleComposerOptionsMenu(forceOpen = null) {
+    const menu = $("composerOptionsMenu");
+    const btn = $("composerOptionsBtn");
+    if (!menu || !btn) return;
+    const willOpen = forceOpen !== null ? Boolean(forceOpen) : menu.classList.contains("hidden");
+    menu.classList.toggle("hidden", !willOpen);
+    btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+  }
+
   function updatePowerModeButtons() {
     const planBtn = $("planModeBtn");
+    const planPill = $("planModeStatePill");
     const planBanner = $("planBanner");
     if (planBtn) planBtn.classList.toggle("is-active", state.planMode);
+    if (planPill) {
+      planPill.textContent = state.planMode ? "ON" : "OFF";
+      planPill.classList.toggle("is-on", state.planMode);
+    }
     if (planBanner) planBanner.classList.toggle("hidden", !state.planMode);
 
     const appBtn = $("approvalModeBtn");
-    if (appBtn) {
-      const active = state.approvalGate && !state.sessionAutoApprove;
-      appBtn.classList.toggle("is-active", active);
-      appBtn.textContent = state.sessionAutoApprove
-        ? "승인: 세션자동"
-        : state.approvalGate
-          ? "승인: 확인"
-          : "승인: 자동";
+    const appPill = $("approvalModeStatePill");
+    const approvalActive = state.approvalGate && !state.sessionAutoApprove;
+    const approvalText = state.sessionAutoApprove
+      ? "세션자동"
+      : state.approvalGate
+        ? "확인"
+        : "자동";
+    if (appBtn) appBtn.classList.toggle("is-active", !approvalActive);
+    if (appPill) {
+      appPill.textContent = approvalText;
+      appPill.classList.toggle("is-on", approvalActive);
     }
+
+    const optBtn = $("composerOptionsBtn");
+    const optLabel = $("composerOptionsLabel");
+    const nightActive = Boolean(state.nightRun && state.nightRun.active);
+    const nightPill = $("nightRunStatePill");
+    if (nightPill) {
+      nightPill.textContent = nightActive ? "실행 중" : "열기";
+      nightPill.classList.toggle("is-on", nightActive);
+    }
+    const badges = [];
+    if (state.planMode) badges.push("Plan");
+    if (!approvalActive) badges.push(approvalText);
+    if (nightActive) badges.push("자율실행");
+    if (optBtn) optBtn.classList.toggle("is-active", badges.length > 0);
+    if (optLabel) optLabel.textContent = badges.length ? `실행 옵션 · ${badges.join("·")}` : "실행 옵션";
+
     const acCheck = $("autoCompactCheck");
     if (acCheck) acCheck.checked = state.autoCompact;
   }
@@ -5877,10 +5910,12 @@
     if (!nr || !nr.active) {
       banner.classList.add("hidden");
       if (openBtn) openBtn.classList.remove("is-active");
+      updatePowerModeButtons();
       return;
     }
     banner.classList.remove("hidden");
     if (openBtn) openBtn.classList.add("is-active");
+    updatePowerModeButtons();
     const endLabel = formatShortTime(nr.endAt);
     const remainMin = Math.max(0, Math.ceil((nr.endAt - Date.now()) / 60000));
     txt.textContent = `반복 ${nr.currentIter}/${nr.maxIter} 진행 중 · 종료 예정 ${endLabel} (약 ${remainMin}분 남음)`;
@@ -7410,9 +7445,28 @@
   $("stopBtn").onclick = stopGeneration;
   $("contextMeterBtn").onclick = openContextModal;
   $("closeBtwBtn").onclick = () => $("btwOverlay").classList.add("hidden");
-  $("planModeBtn").onclick = () => togglePlanMode();
+  $("composerOptionsBtn").onclick = (e) => {
+    e.stopPropagation();
+    toggleComposerOptionsMenu();
+  };
+  document.addEventListener("click", (e) => {
+    const wrap = $("composerOptionsWrap");
+    if (wrap && !wrap.contains(e.target)) {
+      toggleComposerOptionsMenu(false);
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") toggleComposerOptionsMenu(false);
+  });
+  $("planModeBtn").onclick = () => {
+    togglePlanMode();
+    toggleComposerOptionsMenu(false);
+  };
   $("exitPlanBtn").onclick = () => togglePlanMode(false);
-  $("openNightRunBtn").onclick = openNightRunModal;
+  $("openNightRunBtn").onclick = () => {
+    toggleComposerOptionsMenu(false);
+    openNightRunModal();
+  };
   $("stopNightRunBtn").onclick = stopNightRun;
   $("nightRunForm").addEventListener("submit", startNightRunFromModal);
   $("approvalModeBtn").onclick = () => {

@@ -248,9 +248,41 @@
                       </svg>
                       Skill화
                     </button>
-                    <button type="button" id="planModeBtn" class="btn btn-xs mode-toggle-btn" title="읽기 전용 계획 수립 모드 전환 (/plan)">Plan</button>
-                    <button type="button" id="approvalModeBtn" class="btn btn-xs mode-toggle-btn" title="파일 수정(Diff)·명령·Job 실행 전 승인 확인 켜기/끄기">승인: 확인</button>
-                    <button type="button" id="openNightRunBtn" class="btn btn-xs mode-toggle-btn" title="목표·종료시각·반복 횟수를 지정해 장시간 자율 반복 실행">🌙 자율실행</button>
+                    <div id="composerOptionsWrap" class="composer-options-wrap">
+                      <button type="button" id="composerOptionsBtn" class="btn btn-xs mode-toggle-btn" aria-haspopup="menu" aria-expanded="false" title="실행 옵션 (Plan 모드 · 승인 확인 · 야간 자율실행)">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+                          <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+                          <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+                          <line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
+                        </svg>
+                        <span id="composerOptionsLabel">실행 옵션</span>
+                      </button>
+                      <div id="composerOptionsMenu" class="composer-options-menu hidden" role="menu">
+                        <button type="button" id="planModeBtn" class="composer-opt-item" role="menuitem">
+                          <span class="composer-opt-main">
+                            <strong>Plan 모드</strong>
+                            <small>읽기 전용 계획 수립 (/plan)</small>
+                          </span>
+                          <span id="planModeStatePill" class="composer-opt-pill">OFF</span>
+                        </button>
+                        <button type="button" id="approvalModeBtn" class="composer-opt-item" role="menuitem">
+                          <span class="composer-opt-main">
+                            <strong>실행 전 승인</strong>
+                            <small>파일 수정·명령·Job 실행 확인</small>
+                          </span>
+                          <span id="approvalModeStatePill" class="composer-opt-pill is-on">확인</span>
+                        </button>
+                        <div class="composer-opt-sep"></div>
+                        <button type="button" id="openNightRunBtn" class="composer-opt-item" role="menuitem">
+                          <span class="composer-opt-main">
+                            <strong>🌙 야간 · 자율 실행</strong>
+                            <small>종료 시각·반복 횟수 지정 자동 수행</small>
+                          </span>
+                          <span id="nightRunStatePill" class="composer-opt-pill">열기</span>
+                        </button>
+                      </div>
+                    </div>
                     <span class="hint-sep">·</span>
                     <span class="hint-key"><code>/</code> <code>@</code></span>
                   </div>
@@ -798,7 +830,7 @@
           <div class="help-version-grid">
             <div class="help-version-row">
               <span class="help-contact-label">Web UI</span>
-              <code id="helpWebUiVersion" class="help-version-val">v1.7.0</code>
+              <code id="helpWebUiVersion" class="help-version-val">v1.7.1</code>
             </div>
             <div class="help-version-row">
               <span class="help-contact-label">Local Agent</span>

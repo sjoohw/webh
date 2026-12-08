@@ -577,8 +577,11 @@ class HarnessRelay {
       const rawSvg = String(res?.content || "");
       if (!rawSvg.trim()) throw new Error("SVG 파일이 비어 있습니다.");
       const safeSvg = rawSvg.replace(/<script[\s\S]*?<\/script>/gi, "");
+      const svgBytes = new TextEncoder().encode(safeSvg);
+      let bin = "";
+      for (let i = 0; i < svgBytes.length; i++) bin += String.fromCharCode(svgBytes[i]);
       result = {
-        dataUrl: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(safeSvg)}`,
+        dataUrl: `data:image/svg+xml;base64,${btoa(bin)}`,
         size: Number(res?.size) || rawSvg.length,
         mime,
         path: relPath,

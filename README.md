@@ -2,7 +2,7 @@
 
 폐쇄망 환경에서 **단일 중앙 웹 서버**로 사내 다중 LLM과 공용 Skill Hub를 제공하되, **모든 파일 작업·명령 실행·로컬 MCP(`hspice-mcp`)는 사용자 본인의 OS 계정과 지정 Workspace 경로**에서 수행하는 3단 브라우저 릴레이 플랫폼입니다.
 
-> **현재 버전**: Web UI `v1.9.0` (`server/config.py:WEB_UI_VERSION`) · Go 로컬 에이전트 `v1.6.0` (`harness/main.go:agentVersion`)
+> **현재 버전**: Web UI `v1.9.0` (`server/config.py:WEB_UI_VERSION`) · Go 로컬 에이전트 `v1.6.1` (`harness/main.go:agentVersion`)
 
 ---
 
@@ -56,7 +56,7 @@ webh/
 │   ├── relay.js               # HarnessRelay: 로컬 WS 릴레이, per-call workspace_path, cancelBucket, 이미지 로드
 │   └── app.js                 # 메인 SPA 상태(state.sessionRuns), SSE 소비, 마크다운/플롯/CoT/Q&A/마일스톤 UI
 ├── harness/                   # Go 로컬 에이전트 (외부 의존성 0%)
-│   ├── main.go                # WS/HTTP 루프백 서버, agentVersion="1.6.0", resolveCallWorkspace, tool.cancel
+│   ├── main.go                # WS/HTTP 루프백 서버, agentVersion="1.6.1", resolveCallWorkspace, tool.cancel
 │   ├── tools.go               # read_file(스마트 구간/tail), grep_file, write_file, list_dir, run_cmd, open_gedit
 │   ├── mcp.go                 # 로컬 stdio MCP 프로세스 풀 & JSON-RPC 2.0 브리지
 │   ├── skills.go              # ~/.agent-harness/skills 로컬 스킬 CRUD

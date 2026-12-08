@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const agentVersion = "1.6.0"
+const agentVersion = "1.6.1"
 
 type rpcRequest struct {
 	ID     string         `json:"id"`

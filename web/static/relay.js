@@ -444,8 +444,16 @@ class HarnessRelay {
     }
   }
 
+  _normalizeWorkspacePath(workspacePath) {
+    if (workspacePath && typeof workspacePath === "object") {
+      const extracted = workspacePath.workspacePath ?? workspacePath.workspace_path ?? "";
+      return typeof extracted === "string" ? extracted.trim() : "";
+    }
+    return typeof workspacePath === "string" ? workspacePath.trim() : "";
+  }
+
   async _runInWorkspace(workspacePath, fn) {
-    const target = String(workspacePath || "").trim();
+    const target = this._normalizeWorkspacePath(workspacePath);
     if (!target || this.supportsPerCallWorkspace()) {
       return fn(target);
     }
@@ -509,16 +517,17 @@ class HarnessRelay {
   }
 
   async setWorkspace(path) {
-    const res = await this.call("session.set_workspace", { workspace_path: path });
-    this.requestedWorkspacePath = path;
-    this.workspacePath = res.workspace_path || path;
+    const target = this._normalizeWorkspacePath(path);
+    const res = await this.call("session.set_workspace", { workspace_path: target });
+    this.requestedWorkspacePath = target;
+    this.workspacePath = res.workspace_path || target;
     this.workspaceWarning = "";
     this._notify();
     return res;
   }
 
   async validateWorkspace(path, { apply = false } = {}) {
-    const target = String(path || "").trim();
+    const target = this._normalizeWorkspacePath(path);
     if (!target) {
       throw new Error("Path를 입력해 주세요.");
     }
@@ -564,13 +573,14 @@ class HarnessRelay {
   }
 
   async readFile(path, opts = {}) {
-    const targetWs = (opts && opts.workspacePath) || "";
+    const isObj = opts && typeof opts === "object";
+    const targetWs = this._normalizeWorkspacePath(opts);
     return this._runInWorkspace(targetWs, (wp) => {
       const params = { path };
-      if (opts && opts.full) params.full = true;
-      if (opts && opts.start_line) params.start_line = Number(opts.start_line);
-      if (opts && opts.end_line) params.end_line = Number(opts.end_line);
-      if (opts && opts.tail_lines) params.tail_lines = Number(opts.tail_lines);
+      if (isObj && opts.full) params.full = true;
+      if (isObj && opts.start_line) params.start_line = Number(opts.start_line);
+      if (isObj && opts.end_line) params.end_line = Number(opts.end_line);
+      if (isObj && opts.tail_lines) params.tail_lines = Number(opts.tail_lines);
       if (wp) params.workspace_path = wp;
       return this.call("tool.read_file", params);
     });
@@ -696,11 +706,14 @@ class HarnessRelay {
     return { relPath: p, mime };
   }
 
-  async readWorkspaceImage(rawPath, { forceRefresh = false, workspacePath = "" } = {}) {
+  async readWorkspaceImage(rawPath, opts = {}) {
     if (!this.connected) {
       throw new Error("로컬 에이전트가 연결되어 있지 않습니다.");
     }
-    const targetWs = String(workspacePath || this.workspacePath || "").trim();
+    const isObj = opts && typeof opts === "object";
+    const forceRefresh = Boolean(isObj && opts.forceRefresh);
+    const targetWs =
+      this._normalizeWorkspacePath(opts) || this._normalizeWorkspacePath(this.workspacePath);
     const { relPath, mime } = this.normalizeWorkspaceImagePath(rawPath, targetWs);
     const cacheKey = `${targetWs}::${relPath}`;
     if (!forceRefresh && this._imageCache.has(cacheKey)) {

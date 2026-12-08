@@ -21,6 +21,7 @@
   const STORAGE_LOCAL_SKILL_VERS = "spicemate_local_skill_vers_v1";
   const STORAGE_THOUGHT_MODE = "spicemate_thought_mode_v1";
   const STORAGE_NOTIFY = "spicemate_job_notify_v1";
+  const STORAGE_WATCHED_JOB_ALERTS = "spicemate_watched_job_alerts_v1";
   const STORAGE_ACTIVE_RUN = "spicemate_active_run_v1";
   const THOUGHT_MODE_DESCS = {
     off: "중간 사고 흐름을 표시하지 않고 최종 답변과 툴 칩만 간결하게 보여줍니다.",
@@ -83,7 +84,13 @@
     hspiceSchedulers: [],
     trackedSchedulerJobs: {},
     dismissedSchedulerJobs: [],
+    watchedNotifyJobIds: new Set(),
+    jobLastStatusMap: {},
+    audioCtx: null,
     hspiceLoading: false,
+    hspicePolling: false,
+    hspiceLastPolledAt: 0,
+    hspiceNextPollAt: 0,
     hspiceAutoPollTimer: null,
     mcpConfiguredPort: null,
     wasHarnessConnected: false,
@@ -483,8 +490,6 @@
       : "개인 설정 (Settings)";
     $("firstUseNoticeBox").classList.toggle("hidden", !isFirstUse);
     $("cfgKnoxId").value = state.userConfig.knox_id || "";
-    $("cfgWorkspacePath").value =
-      state.userConfig.default_workspace || getActiveWorkspacePath() || "";
     renderSettingsThoughtModeUI(state.thoughtMode);
     $("settingsInstallSection").classList.toggle("hidden", relay.connected);
     $("settingsConnectStatus").textContent = relay.connected
@@ -501,37 +506,22 @@
 
   async function saveSettingsFromModal() {
     const knoxId = $("cfgKnoxId").value.trim();
-    const defaultWs = $("cfgWorkspacePath").value.trim();
     if (!knoxId) {
       showToast("KNOX ID를 입력해 주세요.");
       $("cfgKnoxId").focus();
       return;
     }
 
-    if (defaultWs) {
-      const check = await verifyWorkspacePath(defaultWs, { apply: !hasAnyLocalToolRunning() });
-      if (!check.ok) {
-        showToast(check.message, true);
-        $("cfgWorkspacePath").focus();
-        return;
-      }
-    }
-
     state.userConfig.knox_id = knoxId;
-    state.userConfig.default_workspace = defaultWs;
     state.userConfig.onboarded = true;
     saveUserConfigLocal();
     setThoughtMode(state.pendingSettingsThoughtMode, true);
-
-    if (defaultWs) {
-      registerWorkspace(defaultWs, "", true);
-    }
 
     if (relay.connected) {
       try {
         await relay.saveUserConfig({
           knox_id: knoxId,
-          default_workspace: defaultWs,
+          default_workspace: state.userConfig.default_workspace || "",
         });
         showToast(`개인 설정(~/.agent-harness/config.json)에 KNOX ID '${knoxId}' 저장 완료`);
       } catch (e) {
@@ -1020,7 +1010,7 @@
     { id: "kakao",    group: "Retro",  name: "카카오톡",    sub: "노랑 말풍선",       tone: "light", bg: "#b2c7d9", b1: "#fee500", b2: "#ffffff", dot: "#fee500" },
     { id: "nateon",   group: "Retro",  name: "네이트온",    sub: "레드 클래식",       tone: "light", bg: "#ecebe6", b1: "#d93829", b2: "#ffffff", dot: "#d93829" },
     { id: "buddy",    group: "Retro",  name: "버디버디",    sub: "2000s 스카이블루",  tone: "light", bg: "#d6eeff", b1: "#2ca0f6", b2: "#ff9d1a", dot: "#35a8ff" },
-    { id: "cyworld",  group: "Retro",  name: "싸이월드",    sub: "미니홈피 점선",     tone: "light", bg: "#edeae4", b1: "#ff6b00", b2: "#ffffff", dot: "#ff6b00" },
+    { id: "cyworld",  group: "Retro",  name: "싸이월드",    sub: "2000s 미니홈피",    tone: "light", bg: "#dfe4e8", b1: "#238db3", b2: "#ffffff", dot: "#7fb7d6" },
     { id: "win98",    group: "Retro",  name: "Win98",       sub: "윈도우98 입체창",   tone: "light", bg: "#c0c0c0", b1: "#000080", b2: "#ffffff", dot: "#1084d0" },
     { id: "hitel",    group: "Retro",  name: "PC통신 블루", sub: "하이텔·이야기5.3",  tone: "dark",  bg: "#0000aa", b1: "#ffff55", b2: "#00aaaa", dot: "#55ffff" },
   ];
@@ -1731,22 +1721,107 @@
     }
   }
 
+  const HSPICE_POLL_INTERVAL_MS = 10000;
+
+  function formatHms(ts) {
+    if (!ts) return "";
+    const d = new Date(ts);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function updateHspicePollMetaUI() {
+    const metaEl = $("hspicePollMeta");
+    const progWrap = $("hspicePollProgress");
+    const progFill = $("hspicePollProgressFill");
+    if (!metaEl) return;
+
+    const enabled = $("hspiceAutoPollCheck") ? $("hspiceAutoPollCheck").checked : false;
+    const isActivePanel = state.rightSidebarOpen && state.rightTab === "hspice" && relay.connected;
+
+    if (!relay.connected) {
+      metaEl.classList.remove("is-polling");
+      metaEl.textContent = "미연결";
+      if (progWrap) progWrap.classList.add("hidden");
+      return;
+    }
+
+    if (state.hspicePolling) {
+      metaEl.classList.add("is-polling");
+      metaEl.innerHTML = `<span class="spinner hspice-poll-spinner" aria-hidden="true"></span><span>갱신 중...</span>`;
+      if (progWrap && progFill) {
+        progWrap.classList.toggle("hidden", !enabled);
+        progFill.style.width = "100%";
+      }
+      return;
+    }
+
+    metaEl.classList.remove("is-polling");
+    const lastStr = state.hspiceLastPolledAt ? formatHms(state.hspiceLastPolledAt) : "";
+
+    if (enabled && isActivePanel && state.hspiceNextPollAt > 0) {
+      const remainMs = Math.max(0, state.hspiceNextPollAt - Date.now());
+      const remainSec = Math.ceil(remainMs / 1000);
+      const pct = Math.min(100, Math.max(0, Math.round(((HSPICE_POLL_INTERVAL_MS - remainMs) / HSPICE_POLL_INTERVAL_MS) * 100)));
+      metaEl.textContent = lastStr ? `${lastStr} · ${remainSec}초 후` : `${remainSec}초 후 갱신`;
+      if (progWrap && progFill) {
+        progWrap.classList.remove("hidden");
+        progFill.style.width = `${pct}%`;
+      }
+    } else {
+      metaEl.textContent = lastStr ? `${lastStr} 갱신` : "자동 갱신 꺼짐";
+      if (progWrap) progWrap.classList.add("hidden");
+    }
+  }
+
   function stopHspiceAutoPoll() {
     if (state.hspiceAutoPollTimer) {
       clearInterval(state.hspiceAutoPollTimer);
       state.hspiceAutoPollTimer = null;
     }
+    state.hspiceNextPollAt = 0;
+    updateHspicePollMetaUI();
   }
 
   function syncHspiceAutoPoll() {
     stopHspiceAutoPoll();
     const enabled = $("hspiceAutoPollCheck") ? $("hspiceAutoPollCheck").checked : false;
-    if (enabled && state.rightSidebarOpen && state.rightTab === "hspice" && relay.connected) {
+    const panelActive = enabled && state.rightSidebarOpen && state.rightTab === "hspice" && relay.connected;
+    const hasArmedJobAlerts = state.watchedNotifyJobIds.size > 0 && relay.connected;
+
+    if (panelActive) {
+      state.hspiceNextPollAt = Date.now() + HSPICE_POLL_INTERVAL_MS;
+      updateHspicePollMetaUI();
       state.hspiceAutoPollTimer = setInterval(() => {
-        if (state.rightSidebarOpen && state.rightTab === "hspice" && relay.connected && !state.hspiceLoading) {
+        if (!state.rightSidebarOpen || state.rightTab !== "hspice" || !relay.connected) {
+          syncHspiceAutoPoll();
+          return;
+        }
+        if (state.hspicePolling) {
+          updateHspicePollMetaUI();
+          return;
+        }
+        if (Date.now() >= state.hspiceNextPollAt) {
+          pollHspiceJobs(true);
+        } else {
+          updateHspicePollMetaUI();
+        }
+      }, 500);
+    } else if (hasArmedJobAlerts) {
+      // Keep lightweight background polling while any individual LSF Job alert is armed
+      state.hspiceNextPollAt = Date.now() + 15000;
+      updateHspicePollMetaUI();
+      state.hspiceAutoPollTimer = setInterval(() => {
+        if (!relay.connected || state.watchedNotifyJobIds.size === 0) {
+          stopHspiceAutoPoll();
+          return;
+        }
+        if (!state.hspicePolling) {
           pollHspiceJobs(true);
         }
-      }, 10000);
+      }, 15000);
+    } else {
+      updateHspicePollMetaUI();
     }
   }
 
@@ -1909,10 +1984,16 @@
       if (job.exec_host) metaParts.push(`@${job.exec_host}`);
       if (job.attempt_count) metaParts.push(`#${job.attempt_count}`);
       const metaLabel = metaParts.join(" · ");
+      const jidStr = String(job.job_id || "");
+      const isArmed = state.watchedNotifyJobIds.has(jidStr);
+      const isTerminal = /^(DONE|COMP|SUCC|FINISH|EXIT|FAIL|ERR|KILL|ABORT|CANC)/i.test(String(mainStatus));
       li.innerHTML = `
         <div class="hspice-job-head">
           <span class="hspice-job-id" title="${escapeHtml(job.job_id)}">${escapeHtml(job.job_id)}</span>
-          <button type="button" class="btn-icon hspice-job-rm" title="추적 목록에서 제거">×</button>
+          <span class="hspice-job-head-actions">
+            <button type="button" class="btn-icon hspice-job-bell${isArmed ? " is-armed" : ""}" title="${isArmed ? "이 Job 완료/오류 알림 켜짐 (클릭해 끄기)" : isTerminal ? "이미 종료된 Job입니다" : "이 Job 완료/오류 시 개별 알림 켜기"}" aria-pressed="${isArmed ? "true" : "false"}">${isArmed ? "🔔" : "🔕"}</button>
+            <button type="button" class="btn-icon hspice-job-rm" title="추적 목록에서 제거">×</button>
+          </span>
         </div>
         <div class="hspice-job-pills">
           <span class="hspice-pill ${hspiceStatusBadgeClass(mainStatus)}">${escapeHtml(mainStatus)}</span>
@@ -1929,8 +2010,15 @@
           </div>
         ` : ""}
       `;
+      const bellBtn = li.querySelector(".hspice-job-bell");
+      if (bellBtn) {
+        bellBtn.onclick = () => {
+          toggleWatchedJobAlert(jidStr, { name: job.name || "", status: mainStatus });
+        };
+      }
       li.querySelector(".hspice-job-rm").onclick = async () => {
         try {
+          if (state.watchedNotifyJobIds.delete(jidStr)) saveWatchedJobAlerts();
           untrackSchedulerJobLocal(job.job_id);
           if (job.scheduler_job_id) untrackSchedulerJobLocal(job.scheduler_job_id);
           if (job.source !== "scheduler" && state.hspiceMcpReady) {
@@ -1978,13 +2066,19 @@
       state.hspiceJobs = [];
       state.hspiceMcpReady = false;
       state.hspiceSchedulers = [];
+      state.hspicePolling = false;
+      state.hspiceNextPollAt = 0;
       renderHspiceJobsList();
+      updateHspicePollMetaUI();
       return;
     }
+    if (state.hspicePolling) return;
+    state.hspicePolling = true;
     if (!silent) {
       state.hspiceLoading = true;
       renderHspiceJobsList();
     }
+    updateHspicePollMetaUI();
     try {
       const trackedIds = Object.keys(state.trackedSchedulerJobs || {});
       const [schedSettled, mcpSettled] = await Promise.allSettled([
@@ -2093,11 +2187,21 @@
       };
       merged.sort((a, b) => rank(a) - rank(b));
       state.hspiceJobs = merged;
+      checkWatchedJobAlerts(merged);
     } catch (e) {
       if (!silent) showToast(`Jobs 상태 조회 실패: ${e.message}`);
     } finally {
       state.hspiceLoading = false;
+      state.hspicePolling = false;
+      state.hspiceLastPolledAt = Date.now();
+      const autoEnabled = $("hspiceAutoPollCheck") ? $("hspiceAutoPollCheck").checked : false;
+      if (autoEnabled && state.rightSidebarOpen && state.rightTab === "hspice" && relay.connected) {
+        state.hspiceNextPollAt = Date.now() + HSPICE_POLL_INTERVAL_MS;
+      } else {
+        state.hspiceNextPollAt = 0;
+      }
       renderHspiceJobsList();
+      updateHspicePollMetaUI();
     }
   }
 
@@ -2544,7 +2648,10 @@
             syncHspiceAutoPoll();
           } else {
             loadWorkspaceFiles(state.fileExplorerSubPath);
+            if (state.watchedNotifyJobIds.size > 0) syncHspiceAutoPoll();
           }
+        } else if (state.watchedNotifyJobIds.size > 0) {
+          syncHspiceAutoPoll();
         }
       } else if (state.rightSidebarOpen && state.rightTab === "hspice") {
         renderHspiceStatusBanner();
@@ -4088,42 +4195,187 @@
     });
   }
 
+  function unlockAudioContext() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!state.audioCtx) state.audioCtx = new AC();
+      if (state.audioCtx.state === "suspended") {
+        state.audioCtx.resume().catch(() => {});
+      }
+      return state.audioCtx;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function playNotificationSound(kind = "done") {
+    try {
+      const ctx = unlockAudioContext();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const notes =
+        kind === "urgent"
+          ? [
+              { freq: 659.25, start: 0.0, dur: 0.11, vol: 0.14, type: "triangle" },
+              { freq: 880.0, start: 0.11, dur: 0.12, vol: 0.15, type: "triangle" },
+              { freq: 659.25, start: 0.24, dur: 0.16, vol: 0.13, type: "sine" },
+            ]
+          : [
+              { freq: 523.25, start: 0.0, dur: 0.11, vol: 0.12, type: "sine" },
+              { freq: 659.25, start: 0.11, dur: 0.18, vol: 0.13, type: "sine" },
+            ];
+      for (const n of notes) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = n.type;
+        osc.frequency.setValueAtTime(n.freq, now + n.start);
+        gain.gain.setValueAtTime(0.0001, now + n.start);
+        gain.gain.exponentialRampToValueAtTime(n.vol, now + n.start + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + n.start + n.dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + n.start);
+        osc.stop(now + n.start + n.dur + 0.02);
+      }
+    } catch (_) {}
+  }
+
+  function loadWatchedJobAlerts() {
+    try {
+      const raw = localStorage.getItem(STORAGE_WATCHED_JOB_ALERTS);
+      const arr = raw ? JSON.parse(raw) : [];
+      state.watchedNotifyJobIds = new Set(Array.isArray(arr) ? arr.map(String).filter(Boolean) : []);
+    } catch (_) {
+      state.watchedNotifyJobIds = new Set();
+    }
+  }
+
+  function saveWatchedJobAlerts() {
+    try {
+      localStorage.setItem(STORAGE_WATCHED_JOB_ALERTS, JSON.stringify([...state.watchedNotifyJobIds]));
+    } catch (_) {}
+  }
+
+  function toggleWatchedJobAlert(jobId, { name = "", status = "" } = {}) {
+    const jid = String(jobId || "").trim();
+    if (!jid) return;
+    unlockAudioContext();
+    if (state.watchedNotifyJobIds.has(jid)) {
+      state.watchedNotifyJobIds.delete(jid);
+      saveWatchedJobAlerts();
+      renderHspiceJobsList();
+      syncHspiceAutoPoll();
+      showToast(`Job ${jid} 개별 알림을 껐습니다.`);
+      return;
+    }
+    const isTerminal = /^(DONE|COMP|SUCC|FINISH|EXIT|FAIL|ERR|KILL|ABORT|CANC)/i.test(String(status || ""));
+    if (isTerminal) {
+      showToast(`Job ${jid}은(는) 이미 종료된 상태(${status})입니다.`);
+      return;
+    }
+    state.watchedNotifyJobIds.add(jid);
+    saveWatchedJobAlerts();
+    renderHspiceJobsList();
+    syncHspiceAutoPoll();
+    const label = name ? `${jid} (${name})` : jid;
+    showToast(`🔔 Job ${label} 완료/오류 시 알림이 울립니다.`);
+  }
+
+  function checkWatchedJobAlerts(jobs = []) {
+    if (!Array.isArray(jobs)) return;
+    let changed = false;
+    const isDoneStatus = (st) => /^(DONE|COMP|SUCC|FINISH)/i.test(String(st || ""));
+    const isErrStatus = (st) => /^(EXIT|FAIL|ERR|KILL|ABORT|CANC)/i.test(String(st || ""));
+
+    for (const job of jobs) {
+      const jid = String(job?.job_id || "");
+      if (!jid) continue;
+      const curStatus = String(job.status || "");
+      state.jobLastStatusMap[jid] = curStatus;
+
+      if (!state.watchedNotifyJobIds.has(jid)) continue;
+      const done = isDoneStatus(curStatus);
+      const err = isErrStatus(curStatus);
+      if (!done && !err) continue;
+
+      state.watchedNotifyJobIds.delete(jid);
+      changed = true;
+      const namePart = job.name ? ` · ${job.name}` : "";
+      if (err) {
+        notifyUserEvent(
+          `LSF Job ${jid} 오류 종료`,
+          `상태: ${curStatus}${namePart}`,
+          { urgent: true, force: true, sound: "urgent" }
+        );
+      } else {
+        notifyUserEvent(
+          `LSF Job ${jid} 완료`,
+          `상태: ${curStatus}${namePart}`,
+          { urgent: false, force: true, sound: "done" }
+        );
+      }
+    }
+
+    if (changed) {
+      saveWatchedJobAlerts();
+      syncHspiceAutoPoll();
+    }
+  }
+
   async function toggleJobNotifications() {
     state.notifyEnabled = !state.notifyEnabled;
     try { localStorage.setItem(STORAGE_NOTIFY, state.notifyEnabled ? "1" : "0"); } catch (_) {}
-    if (state.notifyEnabled && typeof Notification !== "undefined" && Notification.permission === "default") {
-      try { await Notification.requestPermission(); } catch (_) {}
+    if (state.notifyEnabled) {
+      unlockAudioContext();
+      if (typeof Notification !== "undefined" && Notification.permission === "default") {
+        try { await Notification.requestPermission(); } catch (_) {}
+      }
     }
     updateNotifyBtnUI();
     if (state.notifyEnabled) {
+      playNotificationSound("done");
       const granted = typeof Notification !== "undefined" && Notification.permission === "granted";
+      const hasLinuxDesktop = relay.connected && relay.supportsDesktopNotify();
       showToast(
         granted
-          ? "🔔 작업 완료 · 승인 대기 바탕화면 알림을 켰습니다."
-          : "🔔 작업 완료 · 승인 대기 알림을 켰습니다. (브라우저 알림 미허용 환경에서는 탭 제목/화면 알림으로 안내합니다)"
+          ? "🔔 알림을 켰습니다 (효과음 + 바탕화면 팝업)."
+          : hasLinuxDesktop
+            ? "🔔 알림을 켰습니다 (효과음 + 리눅스 데스크톱 알림)."
+            : "🔔 알림을 켰습니다 (효과음 + 탭 제목/토스트)."
       );
     } else {
       showToast("작업 완료 알림을 껐습니다.");
     }
   }
 
-  function notifyUserEvent(title, body = "", { urgent = false } = {}) {
-    if (!state.notifyEnabled) return;
+  function notifyUserEvent(title, body = "", { urgent = false, force = false, sound = null } = {}) {
+    if (!state.notifyEnabled && !force) return;
     const shortTitle = String(title || "SPICEmate 알림");
     const shortBody = String(body || "").slice(0, 160);
+
+    playNotificationSound(sound || (urgent ? "urgent" : "done"));
+
     if (document.hidden) {
       document.title = `[${shortTitle}] ${state.baseDocumentTitle}`;
     }
-    if (typeof Notification !== "undefined" && Notification.permission === "granted" && (document.hidden || urgent)) {
+
+    let browserNotified = false;
+    if (typeof Notification !== "undefined" && Notification.permission === "granted" && (document.hidden || urgent || force)) {
       try {
         const n = new Notification(`SPICEmate · ${shortTitle}`, { body: shortBody });
         n.onclick = () => { try { window.focus(); } catch (_) {} n.close(); };
-        return;
+        browserNotified = true;
       } catch (_) {}
     }
-    if (urgent && !document.hidden) {
-      showToast(`🔔 ${shortTitle}${shortBody ? ` — ${shortBody}` : ""}`);
+
+    // Native Linux desktop toast via local Go agent (works on plain HTTP, other browser tabs, and minimized Firefox!)
+    if (!browserNotified && relay.connected && relay.supportsDesktopNotify() && (document.hidden || urgent || force)) {
+      relay.sendDesktopNotify(`SPICEmate · ${shortTitle}`, shortBody, { urgent });
     }
+
+    // Always show in-page toast so switching tabs (within SPICEmate or returning from another tab) surfaces it cleanly
+    showToast(`🔔 ${shortTitle}${shortBody ? ` — ${shortBody}` : ""}`);
   }
 
   // ---- Editable Prompt & Steer Queue Bar (#8) ----
@@ -5569,6 +5821,7 @@
   async function sendChatMessage(overrideText = null, opts = {}) {
     const rawText = (overrideText !== null ? overrideText : $("chatInput").value).trim();
     if (!rawText) return;
+    if (overrideText === null && state.notifyEnabled) unlockAudioContext();
     const hasExplicitTarget = Boolean(opts && (opts.targetWsId || opts.targetSessionId));
 
     // Built-in slash commands that work anytime (even while agent is running!)
@@ -8428,6 +8681,7 @@
     loadPowerPreferences();
     loadThoughtMode();
     loadJobNotifications();
+    loadWatchedJobAlerts();
     loadWorkspacesState();
     loadTrackedSchedulerJobs();
     loadLocalSkillCategories();

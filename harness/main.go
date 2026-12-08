@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-const agentVersion = "1.6.2"
+const agentVersion = "1.6.3"
 
 type rpcRequest struct {
 	ID     string         `json:"id"`
@@ -532,6 +532,12 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			} else {
 				res, callErr = toolOpenGedit(wp, getStr(req.Params, "path"))
 			}
+		case "desktop.notify":
+			res, callErr = toolDesktopNotify(
+				getStr(req.Params, "title"),
+				getStr(req.Params, "body"),
+				getBool(req.Params, "urgent", false),
+			)
 		case "config.get":
 			userCfg, cfgPath, err := loadUserConfig()
 			if err != nil {

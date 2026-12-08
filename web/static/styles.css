@@ -806,6 +806,40 @@ html, body {
   color: var(--ink-secondary);
   cursor: pointer;
 }
+.hspice-poll-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+.hspice-poll-meta.is-polling {
+  color: var(--accent);
+  font-weight: 600;
+}
+.hspice-poll-spinner {
+  width: 9px;
+  height: 9px;
+  border-width: 1.5px;
+}
+.hspice-poll-progress {
+  width: 100%;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+  margin-top: -2px;
+}
+.hspice-poll-progress-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  transition: width 0.35s linear;
+}
 .hspice-add-form {
   display: flex;
   align-items: center;
@@ -825,6 +859,29 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+}
+.hspice-job-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.hspice-job-bell {
+  font-size: 12px;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  opacity: 0.55;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+.hspice-job-bell:hover {
+  opacity: 1;
+}
+.hspice-job-bell.is-armed {
+  opacity: 1;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
 }
 .hspice-job-id {
   font-family: var(--mono);
@@ -4941,67 +4998,126 @@ html, body {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 1px 2px rgba(217, 112, 0, 0.3);
 }
 
-/* ---- Retro: 싸이월드 (Cyworld Mini-Hompy) ---- */
+/* ---- Retro: 싸이월드 (2004~2008 원조 미니홈피 하늘색 기본 스킨) ---- */
 [data-theme="cyworld"] {
-  --canvas: #edeae4;
+  --canvas: #dfe5ea;
   --chat-bg: #ffffff;
-  --chat-bg-image: radial-gradient(rgba(255, 107, 0, 0.08) 1px, transparent 1px);
+  --chat-bg-image:
+    linear-gradient(to right, rgba(145, 168, 186, 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(145, 168, 186, 0.08) 1px, transparent 1px);
   --chat-bg-size: 16px 16px;
   --surface: #ffffff;
-  --sidebar-bg: #fbfaf7;
-  --header-bg: #ff6b00;
-  --header-ink: #ffffff;
-  --header-border: #d95a00;
-  --surface-subtle: #f5f2ec;
-  --surface-hover: #fff1e6;
-  --border: #d6d0c4;
-  --border-strong: #b8b0a0;
-  --ink: #333333;
-  --ink-secondary: #5f5b54;
-  --ink-muted: #8a847a;
-  --accent: #2b8cc4;
-  --accent-hover: #1f73a6;
-  --accent-soft: #e6f4fb;
-  --accent-border: #9bd0ee;
-  --signal: #ff6b00;
-  --user-bubble-bg: #fff4ea;
-  --user-bubble-ink: #333333;
-  --user-bubble-border: #ffb680;
-  --user-bubble-radius: 8px;
+  --sidebar-bg: #f3f7fa;
+  --header-bg: linear-gradient(180deg, #b8d8ea 0%, #8ec0db 100%);
+  --header-ink: #173f57;
+  --header-border: #76adc9;
+  --surface-subtle: #edf3f7;
+  --surface-hover: #e1edf5;
+  --border: #c5d6e2;
+  --border-strong: #9bb9cc;
+  --ink: #2f353b;
+  --ink-secondary: #536471;
+  --ink-muted: #7b8e9c;
+  --accent: #238db3;
+  --accent-hover: #1a7294;
+  --accent-soft: #e4f4fa;
+  --accent-border: #8ec9df;
+  --signal: #e05a2b;
+  --signal-soft: #fff2ec;
+  --signal-border: #f5bfa9;
+  --user-bubble-bg: #edf7fb;
+  --user-bubble-ink: #224459;
+  --user-bubble-border: #9ec8dc;
+  --user-bubble-radius: 6px;
   --assistant-bubble-bg: #ffffff;
-  --assistant-bubble-border: #b8cde0;
-  --assistant-bubble-radius: 8px;
+  --assistant-bubble-border: #c9d9e4;
+  --assistant-bubble-radius: 6px;
   --radius: 6px;
+  --radius-sm: 4px;
+  --radius-lg: 8px;
+  --sans: "Dotum", "Gulim", "Malgun Gothic", sans-serif;
 }
-[data-theme="cyworld"] .topbar .brand-spice,
-[data-theme="cyworld"] .topbar .brand-mate,
+[data-theme="cyworld"] .topbar {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+[data-theme="cyworld"] .topbar .brand-spice {
+  color: #173f57;
+}
+[data-theme="cyworld"] .topbar .brand-mate {
+  color: #e05a2b;
+}
 [data-theme="cyworld"] .topbar .btn,
 [data-theme="cyworld"] .topbar .btn-icon {
-  color: #ffffff;
-}
-[data-theme="cyworld"] .topbar .btn,
-[data-theme="cyworld"] .topbar .btn-icon {
-  background: rgba(255, 255, 255, 0.16);
-  border-color: rgba(255, 255, 255, 0.35);
+  background: rgba(255, 255, 255, 0.78);
+  border-color: #7eb0cb;
+  color: #1c4a66;
 }
 [data-theme="cyworld"] .topbar .btn:hover,
 [data-theme="cyworld"] .topbar .btn-icon:hover {
-  background: rgba(255, 255, 255, 0.28);
+  background: #ffffff;
+  border-color: #238db3;
 }
 [data-theme="cyworld"] .topbar .status-pill {
   background: #ffffff;
-  color: #c25100;
+  border-color: #7eb0cb;
+  color: #238db3;
 }
 [data-theme="cyworld"] .topbar .status-pill.status-online {
   color: #15803d;
 }
-[data-theme="cyworld"] .sidebar,
-[data-theme="cyworld"] .right-sidebar,
-[data-theme="cyworld"] .ws-group,
-[data-theme="cyworld"] .msg-assistant .msg-bubble,
-[data-theme="cyworld"] .msg-user .msg-bubble,
+/* 원조 미니홈피 하늘색 외곽 커버 + 청록색 책갈피 탭 */
+[data-theme="cyworld"] .sidebar {
+  background: #f4f8fb;
+  border-right: 4px solid #a8cfe3;
+}
+[data-theme="cyworld"] .right-sidebar {
+  background: #f4f8fb;
+  border-left: 4px solid #a8cfe3;
+}
+[data-theme="cyworld"] .tabs {
+  background: #a8cfe3;
+  border-bottom: 1px solid #7aaec9;
+  padding-top: 4px;
+  gap: 4px;
+}
+[data-theme="cyworld"] .tab-btn {
+  background: #238db3;
+  color: #ffffff;
+  border: 1px solid #1b7394;
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+}
+[data-theme="cyworld"] .tab-btn:hover {
+  background: #2c9ec7;
+  color: #ffffff;
+}
+[data-theme="cyworld"] .tab-btn.active {
+  background: #ffffff;
+  color: #1b4965;
+  border-color: #7aaec9;
+  font-weight: 700;
+}
+[data-theme="cyworld"] .chat-messages {
+  box-shadow: inset 0 0 0 8px #a8cfe3, inset 0 0 0 9px #7caeca;
+}
+[data-theme="cyworld"] .msg-assistant .msg-meta {
+  color: #238db3;
+}
+[data-theme="cyworld"] .composer-wrap {
+  background: #e6eff5;
+  border-top: 2px solid #a8cfe3;
+}
 [data-theme="cyworld"] .composer-box {
-  border-style: dashed;
+  background: #ffffff;
+  border-color: #9bbcd1;
+}
+[data-theme="cyworld"] .btn-primary {
+  background: #238db3;
+  border-color: #1b7394;
+  color: #ffffff;
+}
+[data-theme="cyworld"] .btn-primary:hover {
+  background: #1a7294;
 }
 
 /* ---- Retro: Win98 (Windows 98) ---- */

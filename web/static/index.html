@@ -38,6 +38,11 @@
       </div>
 
       <div class="topbar-right">
+        <button id="harnessBadge" class="status-pill status-offline" title="로컬 에이전트(파일/명령 실행 브릿지) 연결 상태 — 중앙 서버 LLM 대화와는 별개">
+          <span class="status-indicator" aria-hidden="true"></span>
+          <span id="harnessStatusText">로컬 에이전트 미연결</span>
+        </button>
+
         <button id="openSettingsBtn" class="btn btn-sm" title="초기 설정 및 KNOX ID 관리">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3"/>
@@ -53,11 +58,6 @@
           </svg>
           Skill
           <span id="skillBtnCount" class="btn-count-pill">0</span>
-        </button>
-
-        <button id="harnessBadge" class="status-pill status-offline" title="로컬 에이전트(파일/명령 실행 브릿지) 연결 상태 — 중앙 서버 LLM 대화와는 별개">
-          <span class="status-indicator" aria-hidden="true"></span>
-          <span id="harnessStatusText">로컬 에이전트 미연결</span>
         </button>
 
         <button id="openHelpBtn" class="btn btn-sm" title="도움말 및 담당자 문의 (Contact)">
@@ -407,7 +407,10 @@
                 <input id="hspiceAutoPollCheck" type="checkbox" checked />
                 <span>10초 자동 갱신</span>
               </label>
-              <span class="field-hint">bjobs · jjobs · MCP</span>
+              <span id="hspicePollMeta" class="hspice-poll-meta" title="마지막 갱신 시각 및 다음 자동 갱신까지 남은 시간">bjobs · jjobs · MCP</span>
+            </div>
+            <div id="hspicePollProgress" class="hspice-poll-progress hidden" aria-hidden="true">
+              <span id="hspicePollProgressFill" class="hspice-poll-progress-fill"></span>
             </div>
             <form id="addHspiceJobForm" class="hspice-add-form">
               <input id="addHspiceJobInput" type="text" class="file-custom-filter" spellcheck="false" placeholder="Job ID 추가 추적 (bjobs/jjobs/MCP)..." />
@@ -457,17 +460,6 @@
         <div class="install-step">
           <span class="step-num">02</span>
           <div class="step-body">
-            <label class="form-row">
-              <span>기본 Workspace 경로 (선택)</span>
-              <input id="cfgWorkspacePath" type="text" class="mono-input" placeholder="예: /user/<계정>/work" spellcheck="false" />
-            </label>
-            <div class="field-hint">입력 시 좌측 Workspace 목록에 자동 등록됩니다. 나중에 좌측에서 여러 개 추가할 수 있습니다.</div>
-          </div>
-        </div>
-
-        <div class="install-step">
-          <span class="step-num">03</span>
-          <div class="step-body">
             <div class="step-title">사고 흐름 표시 (Chain of Thought)</div>
             <div id="cfgThoughtModeSeg" class="thought-mode-seg" role="radiogroup" aria-label="사고 흐름 표시 수준">
               <button type="button" class="thought-seg-btn" data-thought-mode="off">생략</button>
@@ -479,7 +471,7 @@
         </div>
 
         <div id="settingsInstallSection" class="install-step">
-          <span class="step-num">04</span>
+          <span class="step-num">03</span>
           <div class="step-body">
             <div class="step-title">로컬 에이전트 1회 설치 (<code>sudo</code> 불필요)</div>
             <div class="code-copy-box">

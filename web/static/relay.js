@@ -380,6 +380,31 @@ class HarnessRelay {
     return maj > 1 || (maj === 1 && min >= 6);
   }
 
+  supportsDesktopNotify() {
+    const parts = String(this.version || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+    const maj = parts[0] || 0;
+    const min = parts[1] || 0;
+    const pat = parts[2] || 0;
+    return maj > 1 || (maj === 1 && (min > 6 || (min === 6 && pat >= 3)));
+  }
+
+  async sendDesktopNotify(title, body = "", { urgent = false } = {}) {
+    if (!this.connected || !this.supportsDesktopNotify()) return { sent: false };
+    try {
+      return await this.call(
+        "desktop.notify",
+        {
+          title: String(title || "SPICEmate").slice(0, 120),
+          body: String(body || "").slice(0, 280),
+          urgent: Boolean(urgent),
+        },
+        false
+      );
+    } catch (_) {
+      return { sent: false };
+    }
+  }
+
   async _runInWorkspace(workspacePath, fn) {
     const target = String(workspacePath || "").trim();
     if (!target || this.supportsPerCallWorkspace()) {

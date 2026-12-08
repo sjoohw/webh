@@ -576,6 +576,60 @@ func toolOpenGedit(workspaceRoot, relPath string) (map[string]any, error) {
 	}, nil
 }
 
+func cleanNotifyText(s string, maxLen int) string {
+	cleaned := strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+	runes := []rune(cleaned)
+	if len(runes) > maxLen {
+		return string(runes[:maxLen]) + "…"
+	}
+	return cleaned
+}
+
+// toolDesktopNotify sends a native Linux desktop notification (notify-send / zenity)
+// so notifications work over plain HTTP intranet URLs and even when the browser is minimized.
+func toolDesktopNotify(title, body string, urgent bool) (map[string]any, error) {
+	if strings.TrimSpace(os.Getenv("DISPLAY")) == "" && strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) == "" {
+		return map[string]any{"sent": false, "reason": "no_display"}, nil
+	}
+	t := cleanNotifyText(title, 120)
+	if t == "" {
+		t = "SPICEmate"
+	}
+	b := cleanNotifyText(body, 280)
+
+	if notifyPath, err := exec.LookPath("notify-send"); err == nil {
+		urgency := "normal"
+		expireMs := "6000"
+		if urgent {
+			urgency = "critical"
+			expireMs = "10000"
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, notifyPath, "-a", "SPICEmate", "-u", urgency, "-t", expireMs, "--", t, b)
+			_ = cmd.Run()
+		}()
+		return map[string]any{"sent": true, "backend": "notify-send"}, nil
+	}
+
+	if zenityPath, err := exec.LookPath("zenity"); err == nil {
+		text := t
+		if b != "" {
+			text = t + "\n" + b
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, zenityPath, "--notification", "--text="+text)
+			_ = cmd.Run()
+		}()
+		return map[string]any{"sent": true, "backend": "zenity"}, nil
+	}
+
+	return map[string]any{"sent": false, "reason": "no_notifier"}, nil
+}
+
 type limitedBuffer struct {
 	buf       bytes.Buffer
 	limit     int

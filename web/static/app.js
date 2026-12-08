@@ -93,33 +93,70 @@
     autoCompact: true,
     thoughtMode: "summary",
     pendingSettingsThoughtMode: "summary",
-    activeTurnView: null,
     notifyEnabled: false,
     baseDocumentTitle: "SPICEmate for DVC/SRAM2",
     editingQueueItem: null,
-    pendingQuestionResolve: null,
     nightRun: null,
     lastUsagePromptTokens: 0,
     lastBtw: null,
-    steerQueue: [],
-    promptQueue: [],
+    sessionRuns: new Map(), // Map<sessionId, SessionRunState>
+    compactingSessions: new Set(),
+    sessionDrafts: {},      // { [sessionId]: string }
     promptHistory: [],
     promptHistoryIdx: -1,
     mentionMatches: [],
     mentionIndex: 0,
     mentionRange: null,
     workspaceMentionCache: [],
-    pendingApprovalResolve: null,
-    sending: false,
-    abortController: null,
-    activeRunId: null,
-    localToolRunning: false,
     pageUnloading: false,
     slashIndex: 0,
     slashMatches: [],
     autoPollTimer: null,
     bannerDismissed: false,
   };
+
+  function getSessionRun(sessionId = state.activeSessionId) {
+    return sessionId ? state.sessionRuns.get(sessionId) || null : null;
+  }
+
+  function isSessionRunning(sessionId = state.activeSessionId) {
+    return Boolean(getSessionRun(sessionId));
+  }
+
+  function hasAnySessionRunning() {
+    return state.sessionRuns.size > 0;
+  }
+
+  function hasAnyLocalToolRunning() {
+    for (const run of state.sessionRuns.values()) {
+      if (run && run.localToolRunning) return true;
+    }
+    return false;
+  }
+
+  function findWorkspaceAndSession(wsId, sessionId) {
+    const ws = state.workspaces.find((w) => w.id === wsId) || null;
+    const sess = ws ? (ws.sessions || []).find((s) => s.id === sessionId) || null : null;
+    return { ws, sess };
+  }
+
+  function detachAllSessionRunViews() {
+    for (const run of state.sessionRuns.values()) {
+      if (run && run.view) {
+        run.view.stopElapsedTimer?.();
+        run.view = null;
+      }
+    }
+  }
+
+  function syncComposerForActiveSession() {
+    const activeRun = getSessionRun(state.activeSessionId);
+    if ($("sendBtnLabel")) $("sendBtnLabel").textContent = activeRun ? "보정/예약" : "전송";
+    if ($("steerModeSelect")) $("steerModeSelect").classList.toggle("hidden", !activeRun);
+    if ($("stopBtn")) $("stopBtn").classList.toggle("hidden", !activeRun);
+    state.editingQueueItem = null;
+    renderQueueBar();
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -336,9 +373,10 @@
     if (persist) {
       try { localStorage.setItem(STORAGE_THOUGHT_MODE, norm); } catch (_) {}
     }
-    if (state.activeTurnView && typeof state.activeTurnView.refreshThoughtMode === "function") {
-      state.activeTurnView.refreshThoughtMode();
-    } else if (!state.sending) {
+    const activeRun = getSessionRun(state.activeSessionId);
+    if (activeRun && activeRun.view && typeof activeRun.view.refreshThoughtMode === "function") {
+      activeRun.view.refreshThoughtMode();
+    } else if (!activeRun) {
       const sess = getActiveSession();
       if (sess && Array.isArray(sess.uiTurns) && sess.uiTurns.length) {
         renderSessionChatTranscript(sess);
@@ -469,7 +507,7 @@
     }
 
     if (defaultWs) {
-      const check = await verifyWorkspacePath(defaultWs, { apply: !state.sending });
+      const check = await verifyWorkspacePath(defaultWs, { apply: !hasAnyLocalToolRunning() });
       if (!check.ok) {
         showToast(check.message, true);
         $("cfgWorkspacePath").focus();
@@ -826,11 +864,13 @@
     }
   }
 
-  async function loadImageIntoCard(card, forceRefresh = false) {
+  async function loadImageIntoCard(card, forceRefresh = false, workspacePath = "") {
     const src = card.dataset.imgSrc || "";
     const alt = card.dataset.imgAlt || basenameOfPath(src);
+    const wsPath = workspacePath || card.dataset.wsPath || getActiveWorkspacePath();
     const stage = card.querySelector(".chat-img-stage");
     if (!src || !stage) return;
+    if (wsPath) card.dataset.wsPath = wsPath;
     if (!relay.connected) {
       card.classList.remove("is-loading");
       card.classList.add("is-error");
@@ -841,7 +881,7 @@
     card.classList.add("is-loading");
     stage.innerHTML = `<span class="chat-img-loading"><span class="spinner"></span><span>이미지 불러오는 중 (${escapeHtml(basenameOfPath(src))})...</span></span>`;
     try {
-      const res = await relay.readWorkspaceImage(src, { forceRefresh });
+      const res = await relay.readWorkspaceImage(src, { forceRefresh, workspacePath: wsPath });
       wireLoadedImageCard(card, { title: alt, path: res.path || src, dataUrl: res.dataUrl, size: res.size });
     } catch (e) {
       card.classList.remove("is-loading");
@@ -850,7 +890,7 @@
         `<span class="chat-img-error">이미지를 불러올 수 없습니다 (${escapeHtml(src)}): ${escapeHtml(e.message)} ` +
         `<button type="button" class="btn btn-xs chat-img-retry">다시 시도</button></span>`;
       const retryBtn = stage.querySelector(".chat-img-retry");
-      if (retryBtn) retryBtn.onclick = () => loadImageIntoCard(card, true);
+      if (retryBtn) retryBtn.onclick = () => loadImageIntoCard(card, true, wsPath);
     }
   }
 
@@ -885,7 +925,7 @@
     });
   }
 
-  function extractCandidatePlotPaths(text, traces = []) {
+  function extractCandidatePlotPaths(text, traces = [], workspacePath = "") {
     const alreadyEmbedded = new Set();
     const imgMdRe = /!\[[^\]]*\]\(([^)\n]+)\)/g;
     let m;
@@ -905,6 +945,7 @@
     const pathRe = /(?:^|[\s'"`(,:])((?:\/?[A-Za-z0-9가-힣_.+-]+(?:\/[A-Za-z0-9가-힣_.+-]+)*)\.(?:png|jpe?g|gif|webp|svg))(?=$|[\s'"`),:;])/gi;
     const candidates = [];
     const seen = new Set();
+    const ws = String(workspacePath || getActiveWorkspacePath() || relay.workspacePath || "").replace(/\\/g, "/").replace(/\/+$/, "");
     for (const src of sources) {
       pathRe.lastIndex = 0;
       let match;
@@ -913,7 +954,6 @@
         if (!raw || /^https?:\/\//i.test(raw)) continue;
         let normalized = raw;
         if (normalized.startsWith("/")) {
-          const ws = String(relay.workspacePath || "").replace(/\\/g, "/").replace(/\/+$/, "");
           if (ws && normalized.startsWith(`${ws}/`)) {
             normalized = normalized.slice(ws.length + 1);
           } else {
@@ -930,14 +970,15 @@
     return candidates;
   }
 
-  async function attachAutoDetectedPlots(container, text, traces = [], { forceRefresh = false } = {}) {
+  async function attachAutoDetectedPlots(container, text, traces = [], { forceRefresh = false, workspacePath = "" } = {}) {
     if (!container || !relay.connected) return;
-    const candidates = extractCandidatePlotPaths(text, traces);
+    const wsPath = workspacePath || getActiveWorkspacePath();
+    const candidates = extractCandidatePlotPaths(text, traces, wsPath);
     if (!candidates.length) return;
     const found = [];
     for (const p of candidates) {
       try {
-        const res = await relay.readWorkspaceImage(p, { forceRefresh });
+        const res = await relay.readWorkspaceImage(p, { forceRefresh, workspacePath: wsPath });
         if (res && res.dataUrl) found.push(res);
       } catch (_) {
         // Ignore non-existent filenames mentioned in prose
@@ -954,11 +995,12 @@
       const card = tpl.content.firstElementChild;
       if (!card) return;
       card.dataset.imgWired = "1";
+      if (wsPath) card.dataset.wsPath = wsPath;
       wireLoadedImageCard(card, { title: basenameOfPath(res.path), path: res.path, dataUrl: res.dataUrl, size: res.size });
       const refBtn = card.querySelector(".chat-img-refresh");
       if (refBtn) {
         refBtn.dataset.wired = "1";
-        refBtn.onclick = () => loadImageIntoCard(card, true);
+        refBtn.onclick = () => loadImageIntoCard(card, true, wsPath);
       }
       wrap.appendChild(card);
     });
@@ -1128,17 +1170,21 @@
   }
 
   function goToHomeScreen() {
-    if (state.sending) {
-      showToast("응답 생성 중에는 첫 화면으로 이동할 수 없습니다. 먼저 중단해 주세요.");
-      return;
+    if (state.activeSessionId && $("chatInput")) {
+      state.sessionDrafts[state.activeSessionId] = $("chatInput").value;
     }
+    detachAllSessionRunViews();
     state.activeSessionId = null;
     state.messages = [];
     state.activeExplicitSkill = null;
+    state.sessionAutoApprove = false;
+    updatePowerModeButtons();
     $("activeSkillChip").classList.add("hidden");
+    if ($("chatInput")) $("chatInput").value = "";
     switchTab("chat");
     renderWorkspaceTree();
     renderSessionChatTranscript(null);
+    syncComposerForActiveSession();
     $("chatInput").focus();
   }
 
@@ -1223,10 +1269,21 @@
         const isActiveSess = isActiveWs && sess.id === state.activeSessionId;
         li.className = `session-item ${isActiveSess ? "is-active" : ""}`;
         const turnCount = (sess.uiTurns || []).filter((t) => t.role === "user").length;
+        const liveRun = getSessionRun(sess.id);
+        let runBadgeHtml = "";
+        if (liveRun) {
+          if (liveRun.pendingApproval) {
+            runBadgeHtml = `<span class="sess-run-badge is-wait">승인 대기</span>`;
+          } else if (liveRun.pendingQuestion) {
+            runBadgeHtml = `<span class="sess-run-badge is-wait">응답 대기</span>`;
+          } else {
+            runBadgeHtml = `<span class="sess-run-badge is-running"><span class="sess-run-dot"></span>생성 중</span>`;
+          }
+        }
         li.innerHTML = `
           <div class="session-main">
             <span class="session-title" title="${escapeHtml(sess.title)}">${escapeHtml(sess.title)}</span>
-            <span class="session-meta">${turnCount}턴 · ${escapeHtml(formatShortTime(sess.updatedAt))}</span>
+            <span class="session-meta">${turnCount}턴 · ${escapeHtml(formatShortTime(sess.updatedAt))}${runBadgeHtml}</span>
           </div>
           <div class="session-actions">
             <button type="button" class="btn-icon session-edit-btn" title="세션 이름 변경">${ICONS.edit}</button>
@@ -1269,15 +1326,17 @@
   }
 
   function renderSessionChatTranscript(session) {
+    detachAllSessionRunViews();
     const container = $("chatMessages");
     container.querySelectorAll(".msg, .compact-divider").forEach((m) => m.remove());
     const welcome = $("chatWelcome");
     const turns = session?.uiTurns || [];
+    const liveRun = session ? getSessionRun(session.id) : null;
     state.promptHistory = turns.filter((t) => t.role === "user" && t.text).map((t) => t.text);
     state.promptHistoryIdx = -1;
-    state.lastUsagePromptTokens = 0;
-    updateContextMeterUI();
-    if (!turns.length) {
+    state.lastUsagePromptTokens = Number(session?.lastUsagePromptTokens) || 0;
+    updateContextMeterUI(state.lastUsagePromptTokens);
+    if (!turns.length && !liveRun) {
       if (welcome) welcome.classList.remove("hidden");
       return;
     }
@@ -1302,32 +1361,48 @@
         view.setFinalText(turn.text || "", turn.traces || [], { forceRefreshImages: false });
       }
     });
+    if (liveRun) {
+      attachSessionRunView(liveRun);
+    }
     scrollChatBottom();
   }
 
   async function selectSession(wsId, sessionId, syncHarness = true) {
-    if (state.sending) {
-      showToast("응답 생성 중에는 세션을 전환할 수 없습니다. 먼저 중단해 주세요.");
-      return;
-    }
     const ws = state.workspaces.find((w) => w.id === wsId);
     if (!ws) return;
     if (!ws.sessions.length) ws.sessions.push(createEmptySession());
     const sess = ws.sessions.find((s) => s.id === sessionId) || ws.sessions[0];
 
+    const prevSessionId = state.activeSessionId;
+    if (prevSessionId && prevSessionId !== sess.id && $("chatInput")) {
+      state.sessionDrafts[prevSessionId] = $("chatInput").value;
+    }
+
     const wsChanged = state.activeWorkspaceId !== ws.id;
     state.activeWorkspaceId = ws.id;
     state.activeSessionId = sess.id;
-    state.sessionAutoApprove = false;
+    state.sessionAutoApprove = Boolean(sess._autoApprove);
+    updatePowerModeButtons();
     ws.expanded = true;
     state.messages = Array.isArray(sess.messages) ? sess.messages : (sess.messages = []);
+
+    if (prevSessionId !== sess.id && $("chatInput")) {
+      $("chatInput").value = state.sessionDrafts[sess.id] || "";
+    }
 
     saveWorkspacesState();
     renderWorkspaceTree();
     renderSessionChatTranscript(sess);
+    syncComposerForActiveSession();
     switchTab("chat");
 
-    if (syncHarness && relay.connected && ws.path && !isRelayWorkspaceSynced(ws.path)) {
+    if (
+      syncHarness &&
+      relay.connected &&
+      ws.path &&
+      !isRelayWorkspaceSynced(ws.path) &&
+      (relay.supportsPerCallWorkspace() || !hasAnyLocalToolRunning())
+    ) {
       try {
         await relay.setWorkspace(ws.path);
         showToast(`Workspace 전환: ${ws.name}`);
@@ -1338,6 +1413,7 @@
     if (wsChanged) {
       state.fileExplorerSubPath = "";
       state.fileExplorerRenderLimit = 200;
+      state.workspaceMentionCache = [];
     }
     if (state.rightSidebarOpen && state.rightTab === "files") {
       loadWorkspaceFiles(state.fileExplorerSubPath);
@@ -1408,10 +1484,6 @@
   }
 
   function createSessionInWorkspace(wsId, switchImmediately = true) {
-    if (state.sending) {
-      showToast("응답 생성 중에는 새 세션을 만들 수 없습니다.");
-      return;
-    }
     const ws = state.workspaces.find((w) => w.id === wsId);
     if (!ws) return;
     const sess = createEmptySession("새 세션");
@@ -1426,13 +1498,14 @@
   }
 
   function deleteSession(wsId, sessionId) {
-    if (state.sending && state.activeSessionId === sessionId) {
-      showToast("응답 생성 중인 세션은 삭제할 수 없습니다.");
+    if (isSessionRunning(sessionId)) {
+      showToast("응답 생성 중인 세션은 삭제할 수 없습니다. 먼저 해당 세션을 중단해 주세요.");
       return;
     }
     const ws = state.workspaces.find((w) => w.id === wsId);
     if (!ws) return;
     ws.sessions = ws.sessions.filter((s) => s.id !== sessionId);
+    delete state.sessionDrafts[sessionId];
     if (!ws.sessions.length) {
       ws.sessions.push(createEmptySession("새 세션"));
     }
@@ -1447,7 +1520,12 @@
   function deleteWorkspace(wsId) {
     const ws = state.workspaces.find((w) => w.id === wsId);
     if (!ws) return;
+    if ((ws.sessions || []).some((s) => isSessionRunning(s.id))) {
+      showToast("응답 생성 중인 세션이 포함된 Workspace는 삭제할 수 없습니다.");
+      return;
+    }
     if (!confirm(`Workspace '${ws.name}'과(와) 하위 세션 ${ws.sessions.length}개를 삭제할까요?`)) return;
+    (ws.sessions || []).forEach((s) => delete state.sessionDrafts[s.id]);
     state.workspaces = state.workspaces.filter((w) => w.id !== wsId);
     if (state.activeWorkspaceId === wsId) {
       const next = state.workspaces[0];
@@ -1459,6 +1537,7 @@
       state.activeSessionId = null;
       state.messages = [];
       renderSessionChatTranscript(null);
+      syncComposerForActiveSession();
     }
     saveWorkspacesState();
     renderWorkspaceTree();
@@ -1797,7 +1876,7 @@
     }
     // Outside current workspace: verify before registering/switching to runDir
     if (relay.connected) {
-      const check = await verifyWorkspacePath(cleanDir, { apply: !state.sending });
+      const check = await verifyWorkspacePath(cleanDir, { apply: !hasAnyLocalToolRunning() });
       if (!check.ok) {
         showToast(check.message);
         return;
@@ -2164,8 +2243,12 @@
       renderWorkspaceFileList();
     }
 
-    const targetWsPath = getActiveWorkspace()?.path;
-    if (targetWsPath && !isRelayWorkspaceSynced(targetWsPath)) {
+    const targetWsPath = getActiveWorkspace()?.path || "";
+    if (
+      targetWsPath &&
+      !isRelayWorkspaceSynced(targetWsPath) &&
+      (relay.supportsPerCallWorkspace() || !hasAnyLocalToolRunning())
+    ) {
       try {
         await relay.setWorkspace(targetWsPath);
       } catch (e) {
@@ -2180,7 +2263,7 @@
     if (reqId !== state.fileExplorerReqSeq) return;
 
     try {
-      const res = await relay.listDir(state.fileExplorerSubPath || ".");
+      const res = await relay.listDir(state.fileExplorerSubPath || ".", { workspacePath: targetWsPath });
       if (reqId !== state.fileExplorerReqSeq) return;
       state.fileExplorerEntries = Array.isArray(res?.items) ? res.items : [];
       if (!state.fileExplorerSubPath) {
@@ -2204,7 +2287,7 @@
       return;
     }
     try {
-      await relay.openInGedit(relPath);
+      await relay.openInGedit(relPath, { workspacePath: getActiveWorkspacePath() });
       showToast(`gedit으로 '${basenameOfPath(relPath)}'을(를) 열었습니다.`);
     } catch (e) {
       showToast(`gedit 실행 실패: ${e.message}`);
@@ -2213,8 +2296,9 @@
 
   async function previewWorkspaceFile(relPath) {
     try {
+      const wsPath = getActiveWorkspacePath();
       if (window.HarnessRelay && window.HarnessRelay.imageMimeForPath(relPath)) {
-        const imgRes = await relay.readWorkspaceImage(relPath, { forceRefresh: true });
+        const imgRes = await relay.readWorkspaceImage(relPath, { forceRefresh: true, workspacePath: wsPath });
         openImagePreviewModal({
           title: basenameOfPath(relPath),
           path: imgRes.path || relPath,
@@ -2223,7 +2307,7 @@
         });
         return;
       }
-      const res = await relay.readFile(relPath, { full: true });
+      const res = await relay.readFile(relPath, { full: true, workspacePath: wsPath });
       state.previewSkill = {
         slug: basenameOfPath(relPath),
         title: relPath,
@@ -2265,7 +2349,7 @@
   function renderHelpVersionInfo() {
     const webEl = $("helpWebUiVersion");
     if (webEl) {
-      const wv = state.config.web_ui_version || "1.7.1";
+      const wv = state.config.web_ui_version || "1.8.0";
       const sha = state.config.git_commit ? ` (${state.config.git_commit})` : "";
       webEl.textContent = `v${wv}${sha}`;
     }
@@ -3756,55 +3840,93 @@
     }
   }
 
-  function appendCompactDivider(text, shouldScroll = true) {
+  function appendCompactDivider(text, shouldScroll = true, insertBeforeEl = null) {
     hideWelcome();
     const div = document.createElement("div");
     div.className = "compact-divider";
     div.innerHTML = `<span class="compact-divider-pill">${escapeHtml(text)}</span>`;
-    $("chatMessages").appendChild(div);
+    const container = $("chatMessages");
+    let anchor = insertBeforeEl && insertBeforeEl.parentNode === container ? insertBeforeEl : null;
+    if (!anchor && insertBeforeEl) {
+      const userBubbles = container.querySelectorAll(".msg.msg-user");
+      if (userBubbles.length) anchor = userBubbles[userBubbles.length - 1];
+    }
+    if (anchor) {
+      container.insertBefore(div, anchor);
+    } else {
+      container.appendChild(div);
+    }
     if (shouldScroll) scrollChatBottom();
+    return div;
   }
 
-  async function runCompactChat(focus = "", isAuto = false) {
-    if (!state.messages.length) {
+  async function runCompactChat(focus = "", isAuto = false, targetSession = null, opts = {}) {
+    const session = targetSession || ensureActiveSessionForChat();
+    const targetMsgs = session ? (Array.isArray(session.messages) ? session.messages : (session.messages = [])) : state.messages;
+    if (!targetMsgs.length) {
       if (!isAuto) showToast("압축할 대화가 없습니다.");
       return false;
     }
+    const compactKey = session?.id || "__default__";
+    if (state.compactingSessions.has(compactKey)) {
+      if (!isAuto) showToast("이미 컨텍스트 압축이 진행 중입니다.");
+      return false;
+    }
+    state.compactingSessions.add(compactKey);
     showToast(isAuto ? "컨텍스트 200K 도달 → 자동 압축 중..." : "대화를 핵심 요약으로 압축하는 중...");
     try {
-      const res = await fetch("/api/chat/compact", {
+      const fetchOpts = {
         method: "POST",
         headers: apiHeaders(),
         body: JSON.stringify({
-          messages: state.messages,
+          messages: targetMsgs,
           focus: focus || "",
           knox_id: state.userConfig.knox_id || "",
           model: $("modelSelect") ? $("modelSelect").value : "",
         }),
-      });
+      };
+      if (opts.signal) fetchOpts.signal = opts.signal;
+      const res = await fetch("/api/chat/compact", fetchOpts);
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.detail || "압축 실패");
       }
       const data = await res.json();
-      const session = ensureActiveSessionForChat();
-      state.messages = data.compacted_messages || [];
-      state.lastUsagePromptTokens = data.after_tokens || 0;
+      const compacted = Array.isArray(data.compacted_messages) ? data.compacted_messages : [];
       const noticeText = `${isAuto ? "자동 " : ""}컨텍스트 압축 완료: ${formatKTokens(data.before_tokens)} → ${formatKTokens(data.after_tokens)} tokens`;
+      // Mutate in-place so session.messages / state.messages / run loop references stay identical
+      targetMsgs.splice(0, targetMsgs.length, ...compacted);
       if (session) {
-        session.messages = state.messages;
+        session.lastUsagePromptTokens = data.after_tokens || 0;
         session.uiTurns = session.uiTurns || [];
-        session.uiTurns.push({ role: "compact", text: noticeText });
+        const compactTurn = { role: "compact", text: noticeText };
+        const insertRefTurn = opts.insertBeforeTurnObj || null;
+        const refIdx = insertRefTurn ? session.uiTurns.indexOf(insertRefTurn) : -1;
+        if (refIdx >= 0) {
+          session.uiTurns.splice(refIdx, 0, compactTurn);
+        } else {
+          session.uiTurns.push(compactTurn);
+        }
         session.updatedAt = Date.now();
         saveWorkspacesState();
       }
-      appendCompactDivider(noticeText);
-      updateContextMeterUI(data.after_tokens);
+      const isViewingNow = !session || session.id === state.activeSessionId;
+      if (isViewingNow) {
+        state.messages = targetMsgs;
+        state.lastUsagePromptTokens = data.after_tokens || 0;
+        appendCompactDivider(noticeText, !opts.insertBeforeEl, opts.insertBeforeEl || null);
+        updateContextMeterUI(data.after_tokens);
+      }
       showToast(noticeText);
       return true;
     } catch (e) {
+      if (e && e.name === "AbortError") {
+        throw e;
+      }
       showToast(`대화 압축 실패: ${e.message}`);
       return false;
+    } finally {
+      state.compactingSessions.delete(compactKey);
     }
   }
 
@@ -3921,9 +4043,12 @@
   function renderQueueBar() {
     const bar = $("queueBar");
     if (!bar) return;
+    const activeRun = getSessionRun(state.activeSessionId);
+    const steerQueue = activeRun ? activeRun.steerQueue : [];
+    const promptQueue = activeRun ? activeRun.promptQueue : [];
     const all = [
-      ...state.steerQueue.map((text, idx) => ({ kind: "steer", text, idx })),
-      ...state.promptQueue.map((text, idx) => ({ kind: "queue", text, idx })),
+      ...steerQueue.map((text, idx) => ({ kind: "steer", text, idx })),
+      ...promptQueue.map((text, idx) => ({ kind: "queue", text, idx })),
     ];
     if (!all.length) {
       state.editingQueueItem = null;
@@ -3950,7 +4075,7 @@
         const inp = chip.querySelector(".queue-edit-input");
         const commitEdit = () => {
           const next = inp.value.trim();
-          const arr = item.kind === "steer" ? state.steerQueue : state.promptQueue;
+          const arr = item.kind === "steer" ? steerQueue : promptQueue;
           if (!next) arr.splice(item.idx, 1);
           else arr[item.idx] = next;
           state.editingQueueItem = null;
@@ -3980,8 +4105,8 @@
         chip.querySelector(".queue-text").onclick = startEdit;
         chip.querySelector(".queue-edit-btn").onclick = startEdit;
         chip.querySelector(".queue-del").onclick = () => {
-          if (item.kind === "steer") state.steerQueue.splice(item.idx, 1);
-          else state.promptQueue.splice(item.idx, 1);
+          if (item.kind === "steer") steerQueue.splice(item.idx, 1);
+          else promptQueue.splice(item.idx, 1);
           if (state.editingQueueItem && state.editingQueueItem.kind === item.kind) {
             state.editingQueueItem = null;
           }
@@ -4015,8 +4140,9 @@
     return out;
   }
 
-  async function requestToolApproval(turnView, fnName, fnArgs) {
-    if (!state.approvalGate || state.sessionAutoApprove || !APPROVAL_REQUIRED_TOOLS.has(fnName)) {
+  async function requestToolApproval(sRun, fnName, fnArgs) {
+    const sessAutoApprove = Boolean(sRun?.session?._autoApprove) || (sRun?.sessionId === state.activeSessionId && state.sessionAutoApprove);
+    if (!state.approvalGate || sessAutoApprove || !APPROVAL_REQUIRED_TOOLS.has(fnName)) {
       return { allowed: true };
     }
     let detailHtml = "";
@@ -4024,7 +4150,7 @@
       let existingContent = "";
       let isNew = false;
       try {
-        const prev = await relay.readFile(fnArgs.path, { full: true });
+        const prev = await relay.readFile(fnArgs.path, { full: true, workspacePath: sRun.workspacePath });
         existingContent = prev?.content || "";
       } catch (_) {
         isNew = true;
@@ -4043,24 +4169,41 @@
     }
 
     return new Promise((resolve) => {
-      state.pendingApprovalResolve = resolve;
-      notifyUserEvent("실행 승인 대기", `${fnName} 실행 승인이 필요합니다.`, { urgent: true });
-      turnView.showApprovalCard(fnName, detailHtml, (decision) => {
-        state.pendingApprovalResolve = null;
+      let settled = false;
+      const onDecision = (decision) => {
+        if (settled) return;
+        settled = true;
+        sRun.pendingApproval = null;
+        renderWorkspaceTree();
         if (decision === "auto") {
-          state.sessionAutoApprove = true;
-          updatePowerModeButtons();
+          if (sRun.session) sRun.session._autoApprove = true;
+          if (state.activeSessionId === sRun.sessionId) {
+            state.sessionAutoApprove = true;
+            updatePowerModeButtons();
+          }
           resolve({ allowed: true });
         } else {
           resolve({ allowed: decision === "allow" });
         }
-      });
+      };
+      sRun.statusLabel = `승인 대기 중 (${fnName})...`;
+      sRun.lastActivityAt = Date.now();
+      sRun.pendingApproval = { toolName: fnName, detailHtml, onDecision, resolve };
+      renderWorkspaceTree();
+      const sessTag = sRun.session?.title ? `[${sRun.session.title}] ` : "";
+      notifyUserEvent("실행 승인 대기", `${sessTag}${fnName} 실행 승인이 필요합니다.`, { urgent: true });
+      if (state.activeSessionId !== sRun.sessionId) {
+        showToast(`${sessTag}${fnName} 실행 승인이 필요합니다. 좌측 세션을 클릭해 승인해 주세요.`);
+      }
+      if (sRun.view) {
+        sRun.view.showApprovalCard(fnName, detailHtml, onDecision);
+      }
     });
   }
 
   function rewindOrForkAtTurn(turnIndex, mode = "rewind") {
-    if (state.sending) {
-      showToast("응답 생성 중에는 되감기/분기를 할 수 없습니다.");
+    if (isSessionRunning(state.activeSessionId)) {
+      showToast("응답 생성 중인 세션은 되감기/분기를 할 수 없습니다.");
       return;
     }
     const ws = getActiveWorkspace();
@@ -4141,23 +4284,99 @@
     const wrap = document.createElement("div");
     wrap.className = `msg msg-user${opts.isSteer ? " msg-steer" : ""}`;
     const steerBadge = opts.isSteer ? `<span class="steer-tag">STEER</span> ` : "";
-    const actionsHtml =
-      typeof opts.turnIndex === "number"
-        ? `<div class="msg-user-actions">` +
-            `<button type="button" class="btn-msg-act rewind-btn" title="이 질문 이전으로 되감고 수정">되감기</button>` +
-            `<button type="button" class="btn-msg-act fork-btn" title="이 시점에서 새 세션으로 분기">분기</button>` +
-          `</div>`
-        : "";
+    const hasTurnAction = typeof opts.turnIndex === "number" || typeof opts.getTurnIndex === "function";
+    const actionsHtml = hasTurnAction
+      ? `<div class="msg-user-actions">` +
+          `<button type="button" class="btn-msg-act rewind-btn" title="이 질문 이전으로 되감고 수정">되감기</button>` +
+          `<button type="button" class="btn-msg-act fork-btn" title="이 시점에서 새 세션으로 분기">분기</button>` +
+        `</div>`
+      : "";
     wrap.innerHTML = `<div class="msg-bubble">${steerBadge}${escapeHtml(text)}</div>${actionsHtml}`;
-    if (typeof opts.turnIndex === "number") {
-      wrap.querySelector(".rewind-btn").onclick = () => rewindOrForkAtTurn(opts.turnIndex, "rewind");
-      wrap.querySelector(".fork-btn").onclick = () => rewindOrForkAtTurn(opts.turnIndex, "fork");
+    if (hasTurnAction) {
+      const resolveIdx = () => (typeof opts.getTurnIndex === "function" ? opts.getTurnIndex() : opts.turnIndex);
+      wrap.querySelector(".rewind-btn").onclick = () => {
+        const idx = resolveIdx();
+        if (typeof idx === "number" && idx >= 0) rewindOrForkAtTurn(idx, "rewind");
+      };
+      wrap.querySelector(".fork-btn").onclick = () => {
+        const idx = resolveIdx();
+        if (typeof idx === "number" && idx >= 0) rewindOrForkAtTurn(idx, "fork");
+      };
     }
     $("chatMessages").appendChild(wrap);
     if (shouldScroll) scrollChatBottom();
+    return wrap;
   }
 
-  function createAssistantTurnView(shouldScroll = true) {
+  function buildCommittedThoughtStep(currentLiveReasoning, tools = [], rawNarration = "", nextStepNum = 1) {
+    const { thinkText, cleanText } = splitInlineThinkTags(rawNarration);
+    const rParts = [];
+    if (String(currentLiveReasoning || "").trim()) rParts.push(String(currentLiveReasoning).trim());
+    if (thinkText) rParts.push(thinkText);
+    const reasoning = rParts.join("\n\n");
+    const narration = cleanText.trim();
+    const cleanTools = Array.isArray(tools) ? tools.filter(Boolean).map(String) : [];
+    if (!reasoning && !narration && !cleanTools.length) return null;
+    const headline = extractThoughtHeadline(narration || reasoning, cleanTools);
+    return {
+      step: nextStepNum,
+      reasoning,
+      narration,
+      tools: cleanTools,
+      headline,
+    };
+  }
+
+  function commitRunThoughtStep(sRun, tools = [], rawNarration = "") {
+    const step = buildCommittedThoughtStep(sRun.liveReasoning, tools, rawNarration, sRun.thoughts.length + 1);
+    sRun.liveReasoning = "";
+    sRun.streamedText = "";
+    if (step) {
+      sRun.thoughts.push(step);
+    }
+    if (sRun.view) {
+      sRun.view.commitThoughtStep(tools, rawNarration);
+      sRun.view.resetStreamBuffer();
+    }
+  }
+
+  function attachSessionRunView(sRun) {
+    if (!sRun) return null;
+    if (sRun.view) {
+      sRun.view.stopElapsedTimer?.();
+      sRun.view = null;
+    }
+    const view = createAssistantTurnView(true, {
+      startedAt: sRun.startedAt,
+      lastActivityAt: sRun.lastActivityAt,
+    });
+    sRun.view = view;
+    if (sRun.milestones && Array.isArray(sRun.milestones.steps) && sRun.milestones.steps.length) {
+      view.setMilestones(sRun.milestones, false);
+    }
+    if (Array.isArray(sRun.thoughts) && sRun.thoughts.length) {
+      view.setThoughtSteps(sRun.thoughts, false);
+    }
+    for (const tr of sRun.traces || []) {
+      view.addToolTrace(tr.scope || "local", tr.tool, tr.arguments || {}, tr.result || "");
+    }
+    if (sRun.streamedText || sRun.liveReasoning) {
+      view.restoreLiveStream(sRun.streamedText || "", sRun.liveReasoning || "");
+    }
+    if (sRun.statusLabel) {
+      view.setStatus(sRun.statusLabel);
+    }
+    if (sRun.pendingApproval) {
+      const pa = sRun.pendingApproval;
+      view.showApprovalCard(pa.toolName, pa.detailHtml, pa.onDecision);
+    } else if (sRun.pendingQuestion) {
+      const pq = sRun.pendingQuestion;
+      view.showQuestionCard(pq.payload, pq.onDone);
+    }
+    return view;
+  }
+
+  function createAssistantTurnView(shouldScroll = true, initialTimes = null) {
     hideWelcome();
     const wrap = document.createElement("div");
     wrap.className = "msg msg-assistant";
@@ -4198,8 +4417,8 @@
     let plainAppendedLen = 0;
 
     // Live elapsed & idle activity indicator (#2)
-    const startedAt = Date.now();
-    let lastActivityAt = startedAt;
+    const startedAt = Number(initialTimes?.startedAt) || Date.now();
+    let lastActivityAt = Number(initialTimes?.lastActivityAt) || startedAt;
     let elapsedTimer = null;
     function formatElapsedSec(sec) {
       const s = Math.max(0, Math.floor(sec));
@@ -4991,11 +5210,12 @@
         approvalSlot.innerHTML = "";
         mdBody.innerHTML = renderMarkdown(streamedText || "(빈 응답)");
         const forceRefresh = Boolean(opts.forceRefreshImages);
+        const wsPath = opts.workspacePath || "";
         wireCopyCodeButtons(mdBody);
         if (forceRefresh) {
           hydrateChatImages(mdBody, { forceRefresh: true });
         }
-        attachAutoDetectedPlots(mdBody, streamedText, traces, { forceRefresh });
+        attachAutoDetectedPlots(mdBody, streamedText, traces, { forceRefresh, workspacePath: wsPath });
         renderEvidenceBar(mdBody, traces);
         if (streamedText) copyMsgBtn.classList.remove("hidden");
         if (shouldScroll) scrollChatBottom();
@@ -5047,6 +5267,20 @@
         renderHermesTraceBar();
         if (shouldScroll) scrollChatBottom();
       },
+      restoreLiveStream(text = "", reasoning = "") {
+        cancelStreamRender();
+        cancelThoughtRender();
+        plainStreamNode = null;
+        plainAppendedLen = 0;
+        streamedText = String(text || "");
+        liveReasoning = String(reasoning || "");
+        if (liveReasoning.trim()) {
+          renderThoughtPanel();
+        }
+        if (streamedText) {
+          flushStreamRender();
+        }
+      },
       resetStreamBuffer() {
         cancelStreamRender();
         plainStreamNode = null;
@@ -5065,7 +5299,7 @@
         btn.className = "btn btn-primary btn-xs";
         btn.textContent = label || "계속 진행";
         btn.onclick = () => {
-          if (state.sending) return;
+          if (isSessionRunning(state.activeSessionId)) return;
           bar.remove();
           onContinue();
         };
@@ -5112,132 +5346,190 @@
     }
   }
 
-  async function sendChatMessage(overrideText = null) {
+  async function sendChatMessage(overrideText = null, opts = {}) {
     const rawText = (overrideText !== null ? overrideText : $("chatInput").value).trim();
     if (!rawText) return;
+    const hasExplicitTarget = Boolean(opts && (opts.targetWsId || opts.targetSessionId));
 
     // Built-in slash commands that work anytime (even while agent is running!)
-    const btwMatch = rawText.match(/^\/btw(?:\s+([\s\S]*))?$/i);
-    if (btwMatch) {
-      if (overrideText === null) $("chatInput").value = "";
-      hideSlashMenu();
-      hideMentionMenu();
-      await runBtwQuestion(btwMatch[1] || "");
-      return;
-    }
-    if (/^\/context$/i.test(rawText)) {
-      if (overrideText === null) $("chatInput").value = "";
-      hideSlashMenu();
-      hideMentionMenu();
-      await openContextModal();
-      return;
-    }
-
-    // Mid-flight Steer or Queue when agent is already running
-    if (state.sending) {
-      if (overrideText === null) $("chatInput").value = "";
-      hideSlashMenu();
-      hideMentionMenu();
-      const mode = $("steerModeSelect") ? $("steerModeSelect").value : "steer";
-      if (mode === "queue") {
-        state.promptQueue.push(rawText);
-        showToast("현재 응답 완료 후 자동 전송되도록 예약했습니다.");
-      } else {
-        state.steerQueue.push(rawText);
-        showToast("실행 중 방향 보정(Steer)을 등록했습니다. 다음 단계에 즉시 반영됩니다.");
+    if (!hasExplicitTarget) {
+      const btwMatch = rawText.match(/^\/btw(?:\s+([\s\S]*))?$/i);
+      if (btwMatch) {
+        if (overrideText === null) $("chatInput").value = "";
+        hideSlashMenu();
+        hideMentionMenu();
+        await runBtwQuestion(btwMatch[1] || "");
+        return;
       }
-      renderQueueBar();
-      return;
-    }
-
-    // Built-in slash commands when idle
-    const compactMatch = rawText.match(/^\/compact(?:\s+([\s\S]*))?$/i);
-    if (compactMatch) {
-      if (overrideText === null) $("chatInput").value = "";
-      hideSlashMenu();
-      hideMentionMenu();
-      await runCompactChat(compactMatch[1] || "", false);
-      return;
-    }
-    if (/^\/plan$/i.test(rawText)) {
-      if (overrideText === null) $("chatInput").value = "";
-      hideSlashMenu();
-      hideMentionMenu();
-      togglePlanMode();
-      return;
-    }
-    if (/^\/clear$/i.test(rawText)) {
-      if (overrideText === null) $("chatInput").value = "";
-      hideSlashMenu();
-      hideMentionMenu();
-      $("clearChatBtn").click();
-      return;
-    }
-    if (/^\/rewind$/i.test(rawText)) {
-      if (overrideText === null) $("chatInput").value = "";
-      hideSlashMenu();
-      hideMentionMenu();
-      const sess = getActiveSession();
-      const turns = sess?.uiTurns || [];
-      let lastUserIdx = -1;
-      for (let i = turns.length - 1; i >= 0; i--) {
-        if (turns[i].role === "user") { lastUserIdx = i; break; }
+      if (/^\/context$/i.test(rawText)) {
+        if (overrideText === null) $("chatInput").value = "";
+        hideSlashMenu();
+        hideMentionMenu();
+        await openContextModal();
+        return;
       }
-      if (lastUserIdx >= 0) rewindOrForkAtTurn(lastUserIdx, "rewind");
-      else showToast("되감을 이전 질문이 없습니다.");
-      return;
     }
 
-    const session = ensureActiveSessionForChat();
-
-    // Auto-Compact check before sending (200K / 256K hardcoded threshold)
-    if (state.autoCompact && state.messages.length >= 4 && estimateCurrentContextTokens() >= AUTO_COMPACT_TOKENS) {
-      await runCompactChat("", true);
+    // Mid-flight Steer or Queue when the target session is already running
+    if (!hasExplicitTarget) {
+      const activeRun = getSessionRun(state.activeSessionId);
+      if (activeRun) {
+        if (overrideText === null) $("chatInput").value = "";
+        hideSlashMenu();
+        hideMentionMenu();
+        const mode = $("steerModeSelect") ? $("steerModeSelect").value : "steer";
+        if (mode === "queue") {
+          activeRun.promptQueue.push(rawText);
+          showToast("현재 응답 완료 후 자동 전송되도록 예약했습니다.");
+        } else {
+          activeRun.steerQueue.push(rawText);
+          showToast("실행 중 방향 보정(Steer)을 등록했습니다. 다음 단계에 즉시 반영됩니다.");
+        }
+        renderQueueBar();
+        return;
+      }
     }
 
-    // Auto-sync active workspace path before sending
-    const inputWorkspace = getActiveWorkspacePath();
-    if (relay.connected && inputWorkspace && !isRelayWorkspaceSynced(inputWorkspace)) {
+    // Built-in slash commands when active session is idle
+    if (!hasExplicitTarget) {
+      const compactMatch = rawText.match(/^\/compact(?:\s+([\s\S]*))?$/i);
+      if (compactMatch) {
+        if (overrideText === null) $("chatInput").value = "";
+        hideSlashMenu();
+        hideMentionMenu();
+        await runCompactChat(compactMatch[1] || "", false);
+        return;
+      }
+      if (/^\/plan$/i.test(rawText)) {
+        if (overrideText === null) $("chatInput").value = "";
+        hideSlashMenu();
+        hideMentionMenu();
+        togglePlanMode();
+        return;
+      }
+      if (/^\/clear$/i.test(rawText)) {
+        if (overrideText === null) $("chatInput").value = "";
+        hideSlashMenu();
+        hideMentionMenu();
+        $("clearChatBtn").click();
+        return;
+      }
+      if (/^\/rewind$/i.test(rawText)) {
+        if (overrideText === null) $("chatInput").value = "";
+        hideSlashMenu();
+        hideMentionMenu();
+        const sess = getActiveSession();
+        const turns = sess?.uiTurns || [];
+        let lastUserIdx = -1;
+        for (let i = turns.length - 1; i >= 0; i--) {
+          if (turns[i].role === "user") { lastUserIdx = i; break; }
+        }
+        if (lastUserIdx >= 0) rewindOrForkAtTurn(lastUserIdx, "rewind");
+        else showToast("되감을 이전 질문이 없습니다.");
+        return;
+      }
+    }
+
+    let ws = null;
+    let session = null;
+    if (hasExplicitTarget) {
+      const found = findWorkspaceAndSession(opts.targetWsId, opts.targetSessionId);
+      ws = found.ws;
+      session = found.sess;
+      if (!session) return;
+      const existingTargetRun = getSessionRun(session.id);
+      if (existingTargetRun) {
+        existingTargetRun.promptQueue.push(rawText);
+        if (state.activeSessionId === session.id) renderQueueBar();
+        return;
+      }
+    } else {
+      session = ensureActiveSessionForChat();
+      ws = getActiveWorkspace();
+    }
+
+    const sessionMessages = session
+      ? (Array.isArray(session.messages) ? session.messages : (session.messages = []))
+      : state.messages;
+    const isViewingTarget = !session || state.activeSessionId === session.id;
+
+    // Decide whether Auto-Compact is needed BEFORE clearing/submitting, but execute it INSIDE
+    // runChatTurnLoop so the input box clears, user bubble renders, and spinner + Stop button
+    // appear immediately (preventing users from thinking Enter didn't work and double-sending!).
+    const approxTokens = isViewingTarget
+      ? estimateCurrentContextTokens()
+      : Math.max(
+          Number(session?.lastUsagePromptTokens) || 0,
+          Math.ceil(JSON.stringify(sessionMessages).length / 3.2)
+        );
+    const needsPreCompact = Boolean(
+      state.autoCompact && sessionMessages.length >= 4 && approxTokens >= AUTO_COMPACT_TOKENS
+    );
+
+    // Clear input immediately so the user gets instant submission feedback
+    if (overrideText === null && isViewingTarget) {
+      $("chatInput").value = "";
+      if (session) delete state.sessionDrafts[session.id];
+    }
+    if (isViewingTarget) {
+      hideSlashMenu();
+      hideMentionMenu();
+    }
+
+    // Auto-sync workspace path when safe (on legacy v1.5.0 when another tool is running, relay.js mutex handles per-call switching)
+    const inputWorkspace = ws?.path || getActiveWorkspacePath();
+    if (
+      relay.connected &&
+      inputWorkspace &&
+      !isRelayWorkspaceSynced(inputWorkspace) &&
+      (relay.supportsPerCallWorkspace() || !hasAnyLocalToolRunning())
+    ) {
       try {
         await relay.setWorkspace(inputWorkspace);
       } catch (e) {
+        if (overrideText === null && isViewingTarget) $("chatInput").value = rawText;
         showToast(`Workspace 적용 실패: ${e.message}`);
         return;
       }
     }
 
     let promptText = rawText;
-    const slashMatch = rawText.match(/^\/([\p{L}\p{N}._\/-]+)\s*([\s\S]*)$/u);
-    if (slashMatch && !state.activeExplicitSkill) {
-      const localCandidate = relay.connected
-        ? relay.localSkills.find((s) => s.slug === slashMatch[1])
-        : null;
-      if (localCandidate) {
-        await activateExplicitSkill(localCandidate.slug);
-        promptText = slashMatch[2].trim() || `/${localCandidate.slug} 스킬을 적용해 주세요.`;
-      } else {
-        const defaultCandidate = getEnabledDefaultSkills().find((s) => s.slug === slashMatch[1]);
-        if (defaultCandidate) {
-          await activateExplicitDefaultSkill(defaultCandidate.slug);
-          promptText = slashMatch[2].trim() || `/${defaultCandidate.slug} 스킬을 적용해 주세요.`;
+    if (!hasExplicitTarget) {
+      const slashMatch = rawText.match(/^\/([\p{L}\p{N}._\/-]+)\s*([\s\S]*)$/u);
+      if (slashMatch && !state.activeExplicitSkill) {
+        const localCandidate = relay.connected
+          ? relay.localSkills.find((s) => s.slug === slashMatch[1])
+          : null;
+        if (localCandidate) {
+          await activateExplicitSkill(localCandidate.slug);
+          promptText = slashMatch[2].trim() || `/${localCandidate.slug} 스킬을 적용해 주세요.`;
+        } else {
+          const defaultCandidate = getEnabledDefaultSkills().find((s) => s.slug === slashMatch[1]);
+          if (defaultCandidate) {
+            await activateExplicitDefaultSkill(defaultCandidate.slug);
+            promptText = slashMatch[2].trim() || `/${defaultCandidate.slug} 스킬을 적용해 주세요.`;
+          }
         }
       }
     }
 
-    if (overrideText === null) $("chatInput").value = "";
-    hideSlashMenu();
-    hideMentionMenu();
+    // If not pre-compacting, push the user message to history now; if pre-compacting, push it
+    // right after compacting previous history so the new prompt itself is never summarized away.
+    const msgIdxBeforePush = sessionMessages.length;
+    if (!needsPreCompact) {
+      sessionMessages.push({ role: "user", content: promptText });
+    }
+    if (isViewingTarget) {
+      state.messages = sessionMessages;
+      state.promptHistory.push(rawText);
+      state.promptHistoryIdx = -1;
+    }
 
-    const msgIdxBeforePush = state.messages.length;
-    state.messages.push({ role: "user", content: promptText });
-    state.promptHistory.push(rawText);
-    state.promptHistoryIdx = -1;
-
-    let userTurnIdx = undefined;
+    let userTurnObj = null;
     if (session) {
       session.uiTurns = session.uiTurns || [];
-      userTurnIdx = session.uiTurns.length;
-      session.uiTurns.push({ role: "user", text: rawText, msgIndex: msgIdxBeforePush });
+      userTurnObj = { role: "user", text: rawText, msgIndex: msgIdxBeforePush };
+      session.uiTurns.push(userTurnObj);
       if (session.title === "새 세션") {
         session.title = rawText.replace(/\s+/g, " ").slice(0, 28) + (rawText.length > 28 ? "…" : "");
       }
@@ -5245,14 +5537,22 @@
       saveWorkspacesState();
       renderWorkspaceTree();
     }
-    appendUserBubble(rawText, true, { turnIndex: userTurnIdx });
-    updateContextMeterUI();
+    let userBubbleEl = null;
+    if (isViewingTarget) {
+      userBubbleEl = appendUserBubble(rawText, true, {
+        getTurnIndex: session && userTurnObj ? () => session.uiTurns.indexOf(userTurnObj) : undefined,
+      });
+      updateContextMeterUI();
+    }
 
-    const explicitForThisTurn = state.activeExplicitSkill;
-    state.activeExplicitSkill = null;
-    $("activeSkillChip").classList.add("hidden");
+    const explicitForThisTurn = hasExplicitTarget ? null : state.activeExplicitSkill;
+    if (!hasExplicitTarget) {
+      state.activeExplicitSkill = null;
+      $("activeSkillChip").classList.add("hidden");
+    }
 
     await runChatTurnLoop({
+      ws,
       session,
       inputWorkspace,
       promptText,
@@ -5263,67 +5563,104 @@
       initialThoughts: [],
       initialMilestones: null,
       savedPartialText: "",
+      needsPreCompact,
+      pendingUserTurnObj: needsPreCompact ? userTurnObj : null,
+      pendingUserBubbleEl: needsPreCompact ? userBubbleEl : null,
     });
   }
 
-  function saveActiveRunState(info) {
+  function saveActiveRunsSnapshot() {
     try {
-      sessionStorage.setItem(
-        STORAGE_ACTIVE_RUN,
-        JSON.stringify({ ...info, updatedAt: Date.now() })
-      );
+      const runs = [];
+      for (const sRun of state.sessionRuns.values()) {
+        if (!sRun || !sRun.runId) continue;
+        runs.push({
+          wsId: sRun.wsId,
+          sessionId: sRun.sessionId,
+          runId: sRun.runId,
+          hop: sRun.hop || 0,
+          traces: sRun.traces || [],
+          thoughts: compactThoughtStepsForStorage(sRun.thoughts || []),
+          milestones: sRun.milestones || null,
+          promptText: sRun.promptText || "",
+          streamedText: sRun.streamedText || "",
+          startedAt: sRun.startedAt || Date.now(),
+          updatedAt: Date.now(),
+        });
+      }
+      if (!runs.length) {
+        sessionStorage.removeItem(STORAGE_ACTIVE_RUN);
+      } else {
+        sessionStorage.setItem(STORAGE_ACTIVE_RUN, JSON.stringify({ runs, updatedAt: Date.now() }));
+      }
     } catch (_) {}
   }
 
-  function loadActiveRunState() {
+  function loadActiveRunsSnapshot() {
     try {
       const raw = sessionStorage.getItem(STORAGE_ACTIVE_RUN);
-      if (!raw) return null;
+      if (!raw) return [];
       const parsed = JSON.parse(raw);
-      if (!parsed || !parsed.runId) return null;
-      if (Date.now() - (parsed.updatedAt || 0) > 10 * 60 * 1000) {
+      const list = Array.isArray(parsed?.runs)
+        ? parsed.runs
+        : parsed && parsed.runId
+          ? [parsed]
+          : [];
+      const now = Date.now();
+      const valid = list.filter((item) => item && item.runId && now - (item.updatedAt || 0) <= 10 * 60 * 1000);
+      if (!valid.length) {
         sessionStorage.removeItem(STORAGE_ACTIVE_RUN);
-        return null;
       }
-      return parsed;
+      return valid;
     } catch (_) {
-      return null;
+      return [];
     }
   }
 
-  function clearActiveRunState() {
+  function clearActiveRunsSnapshot() {
     try {
       sessionStorage.removeItem(STORAGE_ACTIVE_RUN);
     } catch (_) {}
   }
 
   async function resumeActiveChatRunIfAny() {
-    const saved = loadActiveRunState();
-    if (!saved || state.sending) return;
-    const ws = state.workspaces.find((w) => w.id === saved.wsId);
-    const sess = ws?.sessions?.find((s) => s.id === saved.sessionId);
-    if (!ws || !sess) {
-      clearActiveRunState();
+    const savedRuns = loadActiveRunsSnapshot();
+    if (!savedRuns.length) return;
+    const validTargets = [];
+    for (const saved of savedRuns) {
+      const { ws, sess } = findWorkspaceAndSession(saved.wsId, saved.sessionId);
+      if (!ws || !sess || isSessionRunning(sess.id)) continue;
+      validTargets.push({ saved, ws, sess });
+    }
+    if (!validTargets.length) {
+      clearActiveRunsSnapshot();
       return;
     }
-    if (state.activeWorkspaceId !== ws.id || state.activeSessionId !== sess.id) {
-      await selectSession(ws.id, sess.id, false);
+    // If active session isn't one of the resumed runs, focus the first resumed session
+    if (!validTargets.some((t) => t.sess.id === state.activeSessionId)) {
+      await selectSession(validTargets[0].ws.id, validTargets[0].sess.id, false);
     }
-    await runChatTurnLoop({
-      session: sess,
-      inputWorkspace: ws.path || getActiveWorkspacePath(),
-      promptText: saved.promptText || "",
-      explicitForThisTurn: null,
-      resumeRunId: saved.runId,
-      startHop: Number(saved.hop || 0),
-      initialTraces: Array.isArray(saved.traces) ? saved.traces : [],
-      initialThoughts: Array.isArray(saved.thoughts) ? saved.thoughts : [],
-      initialMilestones: saved.milestones || null,
-      savedPartialText: saved.streamedText || "",
+    // Resume all saved runs concurrently!
+    validTargets.forEach(({ saved, ws, sess }) => {
+      runChatTurnLoop({
+        ws,
+        session: sess,
+        inputWorkspace: ws.path || getActiveWorkspacePath(),
+        promptText: saved.promptText || "",
+        explicitForThisTurn: null,
+        resumeRunId: saved.runId,
+        startHop: Number(saved.hop || 0),
+        initialTraces: Array.isArray(saved.traces) ? saved.traces : [],
+        initialThoughts: Array.isArray(saved.thoughts) ? saved.thoughts : [],
+        initialMilestones: saved.milestones || null,
+        savedPartialText: saved.streamedText || "",
+        startedAt: saved.startedAt || Date.now(),
+      });
     });
   }
 
   async function runChatTurnLoop({
+    ws = null,
     session,
     inputWorkspace = "",
     promptText = "",
@@ -5334,41 +5671,104 @@
     initialThoughts = [],
     initialMilestones = null,
     savedPartialText = "",
+    startedAt = null,
+    needsPreCompact = false,
+    pendingUserTurnObj = null,
+    pendingUserBubbleEl = null,
   }) {
-    state.sending = true;
-    state.localToolRunning = false;
-    if ($("sendBtnLabel")) $("sendBtnLabel").textContent = "보정/예약";
-    if ($("steerModeSelect")) $("steerModeSelect").classList.remove("hidden");
-    $("stopBtn").classList.remove("hidden");
+    const sessionId = session?.id || state.activeSessionId || uid("sess");
+    const wsId = ws?.id || state.activeWorkspaceId;
+    const runWorkspacePath = inputWorkspace || ws?.path || relay.workspacePath || "";
+    const sessionMessages = session
+      ? (Array.isArray(session.messages) ? session.messages : (session.messages = []))
+      : state.messages;
 
-    const turnView = createAssistantTurnView();
-    state.activeTurnView = turnView;
-    if (initialMilestones && Array.isArray(initialMilestones.steps) && initialMilestones.steps.length) {
-      turnView.setMilestones(initialMilestones, false);
+    const sRun = {
+      wsId,
+      sessionId,
+      session,
+      workspacePath: runWorkspacePath,
+      runId: resumeRunId || null,
+      hop: startHop,
+      promptText,
+      startedAt: Number(startedAt) || Date.now(),
+      lastActivityAt: Date.now(),
+      statusLabel: needsPreCompact
+        ? "컨텍스트 200K 도달 → 이전 대화 자동 압축 중..."
+        : resumeRunId
+          ? "새로고침 후 진행 중인 응답에 다시 연결하는 중..."
+          : "응답 준비 중...",
+      streamedText: savedPartialText || "",
+      liveReasoning: "",
+      traces: Array.isArray(initialTraces) ? initialTraces.slice() : [],
+      thoughts: Array.isArray(initialThoughts) ? initialThoughts.slice() : [],
+      milestones: initialMilestones ? JSON.parse(JSON.stringify(initialMilestones)) : null,
+      steerQueue: [],
+      promptQueue: [],
+      abortController: null,
+      localToolRunning: false,
+      activeReqIds: new Set(),
+      pendingApproval: null,
+      pendingQuestion: null,
+      view: null,
+    };
+
+    state.sessionRuns.set(sessionId, sRun);
+    renderWorkspaceTree();
+    if (state.activeSessionId === sessionId) {
+      attachSessionRunView(sRun);
+      syncComposerForActiveSession();
     }
-    if (Array.isArray(initialThoughts) && initialThoughts.length) {
-      turnView.setThoughtSteps(initialThoughts, false);
-    }
-    const collectedTraces = [];
-    for (const tr of initialTraces) {
-      collectedTraces.push(tr);
-      turnView.addToolTrace(tr.scope || "local", tr.tool, tr.arguments || {}, tr.result || "");
-    }
+
     let finalAssistantText = "";
+    let finalSetOpts = { forceRefreshImages: false, workspacePath: runWorkspacePath };
+    let continueBtnConfig = null;
     let finished = false;
     let retriedOverflowCompact = false;
     let activeExplicit = explicitForThisTurn;
     let pendingResumeRunId = resumeRunId;
 
+    const setRunStatus = (label) => {
+      sRun.statusLabel = label || "";
+      sRun.lastActivityAt = Date.now();
+      if (sRun.view) sRun.view.setStatus(sRun.statusLabel);
+    };
+
     try {
+      // Pre-turn Auto-Compact runs here (inside sRun) so the user immediately sees their prompt
+      // bubble, spinner, elapsed timer, and Stop button while summarization runs.
+      if (needsPreCompact) {
+        sRun.abortController = new AbortController();
+        setRunStatus("컨텍스트 200K 도달 → 이전 대화 자동 압축 중...");
+        try {
+          await runCompactChat("", true, session, {
+            signal: sRun.abortController.signal,
+            insertBeforeTurnObj: pendingUserTurnObj,
+            insertBeforeEl: pendingUserBubbleEl,
+          });
+        } finally {
+          // Always append the new user prompt right after compaction (even if compact fails)
+          const idxAfterCompact = sessionMessages.length;
+          sessionMessages.push({ role: "user", content: promptText });
+          if (pendingUserTurnObj) {
+            pendingUserTurnObj.msgIndex = idxAfterCompact;
+            saveWorkspacesState();
+          }
+          if (state.activeSessionId === sessionId) {
+            state.messages = sessionMessages;
+            updateContextMeterUI();
+          }
+        }
+        setRunStatus("자동 압축 완료 → 응답 생성 중...");
+      }
       const maxHops = Math.max(1, Number(state.config.max_local_tool_hops) || MAX_LOCAL_TOOL_HOPS);
       let lastToolSig = "";
       let repeatToolSigCount = 0;
       let stoppedByRepeatLoop = false;
-      let currentHop = startHop;
+
       for (let hop = startHop; hop < maxHops; hop++) {
-        currentHop = hop;
-        state.abortController = new AbortController();
+        sRun.hop = hop;
+        sRun.abortController = new AbortController();
         let currentRunId = pendingResumeRunId;
         pendingResumeRunId = null;
 
@@ -5376,10 +5776,10 @@
           const createResp = await fetch("/api/chat/runs", {
             method: "POST",
             headers: apiHeaders(),
-            signal: state.abortController.signal,
+            signal: sRun.abortController.signal,
             body: JSON.stringify({
-              messages: state.messages,
-              workspace_path: relay.workspacePath || inputWorkspace,
+              messages: sessionMessages,
+              workspace_path: runWorkspacePath,
               user_id: relay.userId,
               knox_id: state.userConfig.knox_id || "",
               model: $("modelSelect") ? $("modelSelect").value : "",
@@ -5396,33 +5796,22 @@
           if (!createResp.ok) {
             const err = await createResp.json().catch(() => ({}));
             finalAssistantText = `**오류:** ${err.detail || createResp.statusText}`;
-            turnView.setFinalText(finalAssistantText);
             finished = true;
             break;
           }
           const created = await createResp.json();
           currentRunId = created.run_id;
         } else {
-          turnView.setStatus("새로고침 후 진행 중인 응답에 다시 연결하는 중...");
+          setRunStatus("새로고침 후 진행 중인 응답에 다시 연결하는 중...");
         }
 
-        state.activeRunId = currentRunId;
-        saveActiveRunState({
-          wsId: state.activeWorkspaceId,
-          sessionId: session?.id || state.activeSessionId,
-          runId: currentRunId,
-          hop,
-          traces: collectedTraces,
-          thoughts: turnView.getThoughtSteps ? turnView.getThoughtSteps() : [],
-          milestones: turnView.getMilestones ? turnView.getMilestones() : null,
-          promptText,
-          streamedText: turnView.getStreamedText ? turnView.getStreamedText() : "",
-        });
+        sRun.runId = currentRunId;
+        saveActiveRunsSnapshot();
 
         const resp = await fetch(`/api/chat/runs/${encodeURIComponent(currentRunId)}/events?after=0`, {
           method: "GET",
           headers: apiHeaders(),
-          signal: state.abortController.signal,
+          signal: sRun.abortController.signal,
         });
 
         if (!resp.ok) {
@@ -5431,48 +5820,60 @@
             finalAssistantText = savedPartialText
               ? `${savedPartialText}\n\n---\n*(서버 재시작 또는 세션 만료로 이전 스트림이 종료되었습니다. 아래 버튼으로 이어서 진행할 수 있습니다.)*`
               : "서버 재시작 또는 세션 만료로 이전 응답 스트림이 종료되었습니다. 아래 버튼으로 이어서 진행할 수 있습니다.";
-            turnView.setFinalText(finalAssistantText);
-            turnView.showContinueButton("이어서 계속 진행", () => {
-              sendChatMessage("방금 중단된 작업을 이어서 계속 진행해 주세요.");
-            });
+            continueBtnConfig = {
+              label: "이어서 계속 진행",
+              prompt: "방금 중단된 작업을 이어서 계속 진행해 주세요.",
+            };
             finished = true;
             break;
           }
           finalAssistantText = `**오류:** ${err.detail || resp.statusText}`;
-          turnView.setFinalText(finalAssistantText);
           finished = true;
           break;
         }
 
         let turnResult = null;
         let streamError = null;
-        turnView.resetStreamBuffer();
+        sRun.streamedText = "";
+        if (sRun.view) sRun.view.resetStreamBuffer();
 
         await consumeSSEStream(resp, {
-          status: (p) => turnView.setStatus(p.label || "처리 중..."),
+          status: (p) => setRunStatus(p.label || "처리 중..."),
           reasoning: (p) => {
-            if (p && p.content) turnView.appendReasoning(p.content);
+            if (p && p.content) {
+              sRun.liveReasoning += p.content;
+              sRun.lastActivityAt = Date.now();
+              if (sRun.view) sRun.view.appendReasoning(p.content);
+            }
           },
           delta: (p) => {
-            if (p.content) turnView.appendDelta(p.content);
+            if (p && p.content) {
+              sRun.streamedText += p.content;
+              sRun.lastActivityAt = Date.now();
+              if (sRun.view) sRun.view.appendDelta(p.content);
+            }
           },
           step_end: (p) => {
-            turnView.commitThoughtStep(
+            commitRunThoughtStep(
+              sRun,
               Array.isArray(p?.tools) ? p.tools : [],
-              (p && p.narration) || turnView.getStreamedText()
+              (p && p.narration) || sRun.streamedText
             );
-            turnView.resetStreamBuffer();
           },
           usage: (p) => {
             if (p && typeof p.prompt_tokens === "number" && p.prompt_tokens > 0) {
-              state.lastUsagePromptTokens = p.prompt_tokens;
-              updateContextMeterUI(p.prompt_tokens);
+              if (session) session.lastUsagePromptTokens = p.prompt_tokens;
+              if (state.activeSessionId === sessionId) {
+                state.lastUsagePromptTokens = p.prompt_tokens;
+                updateContextMeterUI(p.prompt_tokens);
+              }
             }
           },
           server_tool_result: (p) => {
             const tr = { scope: "server", tool: p.tool, arguments: p.arguments || {}, result: p.result || "" };
-            collectedTraces.push(tr);
-            turnView.addToolTrace(tr.scope, tr.tool, tr.arguments, tr.result);
+            sRun.traces.push(tr);
+            sRun.lastActivityAt = Date.now();
+            if (sRun.view) sRun.view.addToolTrace(tr.scope, tr.tool, tr.arguments, tr.result);
           },
           tool_calls: (p) => {
             turnResult = { kind: "tool_calls", data: p };
@@ -5493,36 +5894,33 @@
             /(context.?length|maximum context|too many tokens|prompt is too long|token limit)/i.test(streamError)
           ) {
             retriedOverflowCompact = true;
-            turnView.setStatus("컨텍스트 초과 감지 → 자동 압축 후 재시도 중...");
-            const ok = await runCompactChat("", true);
+            setRunStatus("컨텍스트 초과 감지 → 자동 압축 후 재시도 중...");
+            const ok = await runCompactChat("", true, session, { signal: sRun.abortController.signal });
             if (ok) {
-              state.messages.push({ role: "user", content: promptText });
+              sessionMessages.push({ role: "user", content: promptText });
               continue;
             }
           }
           finalAssistantText = `**오류:** ${streamError}`;
-          turnView.setFinalText(finalAssistantText);
           finished = true;
           break;
         }
 
         if (!turnResult) {
           finalAssistantText = "응답 스트림이 예기치 않게 종료되었습니다.";
-          turnView.setFinalText(finalAssistantText);
           finished = true;
           break;
         }
 
         const { data } = turnResult;
-        if (data.appended_messages) state.messages.push(...data.appended_messages);
+        if (data.appended_messages) sessionMessages.push(...data.appended_messages);
 
         if (turnResult.kind === "tool_calls" && data.local_tool_calls && data.local_tool_calls.length) {
           const stepToolNames = data.local_tool_calls
             .map((tc) => tc.function?.name)
             .filter(Boolean);
-          const stepNarration = (data.assistant_message?.content || turnView.getStreamedText() || "").trim();
-          turnView.commitThoughtStep(stepToolNames, stepNarration);
-          turnView.resetStreamBuffer();
+          const stepNarration = (data.assistant_message?.content || sRun.streamedText || "").trim();
+          commitRunThoughtStep(sRun, stepToolNames, stepNarration);
 
           const hopSig = data.local_tool_calls
             .map((tc) => `${tc.function?.name || ""}:${tc.function?.arguments || "{}"}`)
@@ -5543,7 +5941,17 @@
             let fnArgs = {};
             try { fnArgs = JSON.parse(tc.function?.arguments || "{}"); } catch (_) {}
             if (fnName === "update_task_plan") {
-              const planRes = turnView.setMilestones(fnArgs, false);
+              const rawSteps = Array.isArray(fnArgs?.steps) ? fnArgs.steps : [];
+              sRun.milestones = {
+                title: String(fnArgs?.title || "작업 단계").trim() || "작업 단계",
+                steps: rawSteps.slice(0, 30).map((s) => ({
+                  title: String(s?.title || "").trim(),
+                  status: ["pending", "in_progress", "completed", "skipped"].includes(s?.status) ? s.status : "pending",
+                })).filter((s) => s.title),
+              };
+              const total = sRun.milestones.steps.length;
+              const completed = sRun.milestones.steps.filter((s) => s.status === "completed").length;
+              const planRes = sRun.view ? sRun.view.setMilestones(sRun.milestones, false) : { ok: true, completed, total };
               preparedCalls.push({
                 idx,
                 tc,
@@ -5555,13 +5963,27 @@
               continue;
             }
             if (fnName === "ask_user_question") {
-              notifyUserEvent("추가 조건 확인", fnArgs?.title || "에이전트가 질문 카드를 보냈습니다.", { urgent: true });
+              const sessTag = session?.title ? `[${session.title}] ` : "";
+              notifyUserEvent("추가 조건 확인", `${sessTag}${fnArgs?.title || "에이전트가 질문 카드를 보냈습니다."}`, { urgent: true });
+              if (state.activeSessionId !== sessionId) {
+                showToast(`${sessTag}추가 조건 확인 질문이 도착했습니다. 좌측 세션을 클릭해 답변해 주세요.`);
+              }
               const qRes = await new Promise((resolve) => {
-                state.pendingQuestionResolve = resolve;
-                turnView.showQuestionCard(fnArgs, (ans) => {
-                  state.pendingQuestionResolve = null;
+                let settled = false;
+                const onDone = (ans) => {
+                  if (settled) return;
+                  settled = true;
+                  sRun.pendingQuestion = null;
+                  renderWorkspaceTree();
                   resolve(ans);
-                });
+                };
+                sRun.statusLabel = `사용자 응답 대기 중 (${String(fnArgs?.title || "추가 조건 확인").trim()})...`;
+                sRun.lastActivityAt = Date.now();
+                sRun.pendingQuestion = { payload: fnArgs, onDone, resolve };
+                renderWorkspaceTree();
+                if (sRun.view) {
+                  sRun.view.showQuestionCard(fnArgs, onDone);
+                }
               });
               preparedCalls.push({
                 idx,
@@ -5573,15 +5995,11 @@
               });
               continue;
             }
-            const approval = await requestToolApproval(turnView, fnName, fnArgs);
+            const approval = await requestToolApproval(sRun, fnName, fnArgs);
             preparedCalls.push({ idx, tc, fnName, fnArgs, allowed: Boolean(approval.allowed) });
           }
 
           // Phase 2: Partition allowed local-agent calls into safe parallel execution waves
-          // - Browser UI tools with presetResult skip relay execution entirely.
-          // - Independent reads run together; writes to distinct paths run together;
-          // - Independent run_cmd / MCP job submits run together;
-          // - Barriers prevent read/run_cmd racing with write_file or two writes to the same file.
           const getToolWaveKind = (fnName) => {
             if (fnName === "write_file" || fnName === "save_local_skill" || fnName === "install_hub_skill") return "write";
             if (fnName === "run_cmd" || (fnName && /submit|monitor|cancel|delete|remove/i.test(fnName))) return "exec";
@@ -5631,87 +6049,90 @@
           let shouldPollJobsAfterHop = false;
           const newlySubmittedJobIds = [];
           const stepLabel = hop > 0 ? ` · ${hop + 1}/${maxHops}` : "";
-          state.localToolRunning = true;
+          sRun.localToolRunning = true;
           try {
             for (const wave of waves) {
-            const uniqueNames = [...new Set(wave.items.map((it) => it.fnName))];
-            if (wave.items.length > 1) {
-              turnView.setStatus(`로컬 에이전트 병렬 실행 중 (${wave.items.length}개: ${uniqueNames.slice(0, 3).join(", ")}${stepLabel})...`);
-            } else {
-              turnView.setStatus(`로컬 에이전트 실행 중 (${wave.items[0].fnName}${stepLabel})...`);
-            }
+              const uniqueNames = [...new Set(wave.items.map((it) => it.fnName))];
+              if (wave.items.length > 1) {
+                setRunStatus(`로컬 에이전트 병렬 실행 중 (${wave.items.length}개: ${uniqueNames.slice(0, 3).join(", ")}${stepLabel})...`);
+              } else {
+                setRunStatus(`로컬 에이전트 실행 중 (${wave.items[0].fnName}${stepLabel})...`);
+              }
 
-            await Promise.all(
-              wave.items.map(async (item) => {
-                const { idx, fnName, fnArgs } = item;
-                try {
-                  const localRes = await relay.executeLocalTool(fnName, fnArgs);
-                  const resultContent = JSON.stringify(localRes);
-                  resultsByIdx[idx] = { resultContent, localRes };
+              await Promise.all(
+                wave.items.map(async (item) => {
+                  const { idx, fnName, fnArgs } = item;
+                  try {
+                    const localRes = await relay.executeLocalTool(fnName, fnArgs, {
+                      workspacePath: runWorkspacePath,
+                      cancelBucket: sRun.activeReqIds,
+                    });
+                    const resultContent = JSON.stringify(localRes);
+                    resultsByIdx[idx] = { resultContent, localRes };
 
-                  if (fnName === "install_hub_skill") {
-                    showToast(`Hub 스킬 '${fnArgs.slug}'을 로컬에 설치했습니다.`);
-                  } else if (fnName === "save_local_skill") {
-                    const savedSlug = localRes?.slug || fnArgs.slug || "";
-                    const fm = parseLocalSkillFrontmatter(fnArgs.content_md || "");
-                    const savedCat = fnArgs.category || fm.category || "Default";
-                    const savedVer = normalizeVersionClient(fm.version || "1.0");
-                    if (savedSlug) {
-                      setLocalSkillCategory(savedSlug, savedCat);
-                      setLocalSkillVersion(savedSlug, savedVer);
-                      renderDefaultSkills();
-                      renderLocalSkills(relay.localSkills || []);
-                      renderHubCards();
-                      renderTop5();
-                    }
-                    showToast(`내 스킬 목록에 '${fnArgs.title || savedSlug}' (/${savedSlug}) [${savedCat}] v${savedVer} 저장 완료!`);
-                  } else if (fnName === "run_cmd") {
-                    const submittedIds = window.HarnessRelay.extractSubmittedJobIds(
-                      fnArgs.command || "",
-                      localRes?.stdout || "",
-                      localRes?.stderr || ""
-                    );
-                    const cmdText = String(fnArgs.command || "").trim();
-                    const wsDir = getActiveWorkspacePath();
-                    const jobFilters = Array.isArray(state.config.job_monitor_filters) ? state.config.job_monitor_filters : [];
-                    if (submittedIds.length > 0) {
-                      const outSample = `${cmdText}\n${localRes?.stdout || ""}\n${localRes?.stderr || ""}`;
-                      const allowedByFilter =
-                        !jobFilters.length ||
-                        window.HarnessRelay.matchesJobFilter({ command: cmdText, raw_line: outSample }, jobFilters);
-                      if (allowedByFilter) {
-                        submittedIds.forEach((jid) => {
-                          trackSchedulerJobLocal(jid, {
-                            run_directory: wsDir,
-                            command: cmdText.slice(0, 80),
-                          });
-                          newlySubmittedJobIds.push(jid);
-                        });
+                    if (fnName === "install_hub_skill") {
+                      showToast(`Hub 스킬 '${fnArgs.slug}'을 로컬에 설치했습니다.`);
+                    } else if (fnName === "save_local_skill") {
+                      const savedSlug = localRes?.slug || fnArgs.slug || "";
+                      const fm = parseLocalSkillFrontmatter(fnArgs.content_md || "");
+                      const savedCat = fnArgs.category || fm.category || "Default";
+                      const savedVer = normalizeVersionClient(fm.version || "1.0");
+                      if (savedSlug) {
+                        setLocalSkillCategory(savedSlug, savedCat);
+                        setLocalSkillVersion(savedSlug, savedVer);
+                        renderDefaultSkills();
+                        renderLocalSkills(relay.localSkills || []);
+                        renderHubCards();
+                        renderTop5();
                       }
-                      shouldPollJobsAfterHop = true;
-                    } else if (/\b(?:bsub|jsub|qsub|sbatch|spicex|hspice)\b/i.test(cmdText)) {
+                      showToast(`내 스킬 목록에 '${fnArgs.title || savedSlug}' (/${savedSlug}) [${savedCat}] v${savedVer} 저장 완료!`);
+                    } else if (fnName === "run_cmd") {
+                      const submittedIds = window.HarnessRelay.extractSubmittedJobIds(
+                        fnArgs.command || "",
+                        localRes?.stdout || "",
+                        localRes?.stderr || ""
+                      );
+                      const cmdText = String(fnArgs.command || "").trim();
+                      const wsDir = runWorkspacePath;
+                      const jobFilters = Array.isArray(state.config.job_monitor_filters) ? state.config.job_monitor_filters : [];
+                      if (submittedIds.length > 0) {
+                        const outSample = `${cmdText}\n${localRes?.stdout || ""}\n${localRes?.stderr || ""}`;
+                        const allowedByFilter =
+                          !jobFilters.length ||
+                          window.HarnessRelay.matchesJobFilter({ command: cmdText, raw_line: outSample }, jobFilters);
+                        if (allowedByFilter) {
+                          submittedIds.forEach((jid) => {
+                            trackSchedulerJobLocal(jid, {
+                              run_directory: wsDir,
+                              command: cmdText.slice(0, 80),
+                            });
+                            newlySubmittedJobIds.push(jid);
+                          });
+                        }
+                        shouldPollJobsAfterHop = true;
+                      } else if (/\b(?:bsub|jsub|qsub|sbatch|spicex|hspice)\b/i.test(cmdText)) {
+                        shouldPollJobsAfterHop = true;
+                      }
+                    } else if (fnName && /hspice_job/i.test(fnName)) {
+                      const mcpIds = window.HarnessRelay.extractSubmittedJobIds(
+                        "",
+                        typeof localRes === "string" ? localRes : JSON.stringify(localRes || {}),
+                        ""
+                      );
+                      mcpIds.forEach((jid) => trackSchedulerJobLocal(jid, { run_directory: runWorkspacePath }));
                       shouldPollJobsAfterHop = true;
                     }
-                  } else if (fnName && /hspice_job/i.test(fnName)) {
-                    const mcpIds = window.HarnessRelay.extractSubmittedJobIds(
-                      "",
-                      typeof localRes === "string" ? localRes : JSON.stringify(localRes || {}),
-                      ""
-                    );
-                    mcpIds.forEach((jid) => trackSchedulerJobLocal(jid, { run_directory: getActiveWorkspacePath() }));
-                    shouldPollJobsAfterHop = true;
+                  } catch (err) {
+                    resultsByIdx[idx] = {
+                      resultContent: JSON.stringify({ error: err.message }),
+                      localRes: null,
+                    };
                   }
-                } catch (err) {
-                  resultsByIdx[idx] = {
-                    resultContent: JSON.stringify({ error: err.message }),
-                    localRes: null,
-                  };
-                }
-              })
-            );
+                })
+              );
             }
           } finally {
-            state.localToolRunning = false;
+            sRun.localToolRunning = false;
           }
 
           if (newlySubmittedJobIds.length > 0) {
@@ -5729,21 +6150,19 @@
               ? { skill_id: fnArgs.skill_id, slug: fnArgs.slug, title: fnArgs.title }
               : fnArgs;
             const tr = { scope: "local", tool: fnName, arguments: displayArgs, result: resultContent.slice(0, 1200) };
-            collectedTraces.push(tr);
-            turnView.addToolTrace(tr.scope, tr.tool, tr.arguments, tr.result);
-            state.messages.push({
+            sRun.traces.push(tr);
+            if (sRun.view) sRun.view.addToolTrace(tr.scope, tr.tool, tr.arguments, tr.result);
+            sessionMessages.push({
               role: "tool",
               tool_call_id: tc.id,
               name: fnName,
               content: resultContent,
             });
           }
-          // Persist completed tool step immediately so a refresh never loses completed work
           saveWorkspacesState();
 
-          // Guard against genuine infinite loops calling the exact same tool+args repeatedly
           if (repeatToolSigCount === 3) {
-            state.messages.push({
+            sessionMessages.push({
               role: "user",
               content: "[시스템 안내] 동일한 로컬 툴을 같은 인자로 3회 연속 호출했습니다. 같은 호출을 반복하지 말고, 다른 방법을 시도하거나 현재까지 확인된 결과를 사용자에게 정리해 답변해 주세요.",
             });
@@ -5753,29 +6172,33 @@
           }
 
           // Inject any mid-flight Steer instructions immediately before the next hop!
-          if (state.steerQueue.length > 0) {
-            const steers = state.steerQueue.splice(0, state.steerQueue.length);
-            renderQueueBar();
+          if (sRun.steerQueue.length > 0) {
+            const steers = sRun.steerQueue.splice(0, sRun.steerQueue.length);
+            if (state.activeSessionId === sessionId) renderQueueBar();
             const combinedSteer = steers.join("\n");
-            const steerMsgIdx = state.messages.length;
-            state.messages.push({
+            const steerMsgIdx = sessionMessages.length;
+            sessionMessages.push({
               role: "user",
               content: `[실행 중 사용자 방향 보정(Steer)]\n${combinedSteer}`,
             });
             if (session) {
               const idx = session.uiTurns.length;
               session.uiTurns.push({ role: "user", text: combinedSteer, msgIndex: steerMsgIdx, isSteer: true });
-              appendUserBubble(combinedSteer, true, { turnIndex: idx, isSteer: true });
+              if (state.activeSessionId === sessionId) {
+                appendUserBubble(combinedSteer, true, { turnIndex: idx, isSteer: true });
+              }
             }
             lastToolSig = "";
             repeatToolSigCount = 0;
           }
-          updateContextMeterUI();
+          if (state.activeSessionId === sessionId) {
+            updateContextMeterUI();
+          }
           continue;
         }
 
         finalAssistantText = data.assistant_message?.content || "(빈 응답)";
-        turnView.setFinalText(finalAssistantText, collectedTraces, { forceRefreshImages: true });
+        finalSetOpts = { forceRefreshImages: true, workspacePath: runWorkspacePath };
         finished = true;
         break;
       }
@@ -5784,105 +6207,119 @@
         finalAssistantText = stoppedByRepeatLoop
           ? "동일한 로컬 툴 호출이 연속 반복되어 자동 중단했습니다. 추가 지시사항을 입력하거나 아래 **계속 진행** 버튼으로 이어서 진행할 수 있습니다."
           : `연속 로컬 툴 호출 한도(${maxHops}회)에 도달해 잠시 멈췄습니다. 지금까지의 작업 맥락은 유지되어 있으며, 아래 **계속 진행** 버튼이나 채팅 입력으로 이어서 진행할 수 있습니다.`;
-        state.messages.push({ role: "assistant", content: finalAssistantText });
-        turnView.setFinalText(finalAssistantText);
-        turnView.showContinueButton("계속 진행", () => {
-          sendChatMessage("방금 멈춘 지점부터 작업을 이어서 계속 진행해 주세요.");
-        });
+        sessionMessages.push({ role: "assistant", content: finalAssistantText });
+        continueBtnConfig = {
+          label: "계속 진행",
+          prompt: "방금 멈춘 지점부터 작업을 이어서 계속 진행해 주세요.",
+        };
       }
     } catch (e) {
       if (state.pageUnloading) return;
-      const partial = (turnView.getStreamedText ? turnView.getStreamedText() : "").trim();
+      const partial = String(sRun.streamedText || "").trim();
       if (e.name === "AbortError") {
         finalAssistantText = partial
           ? `${partial}\n\n---\n*(사용자가 실행을 중단했습니다.)*`
           : "사용자가 실행을 중단했습니다.";
-        if (state.messages.length && state.messages[state.messages.length - 1].role === "tool") {
-          state.messages.push({ role: "assistant", content: finalAssistantText });
+        if (sessionMessages.length && sessionMessages[sessionMessages.length - 1].role === "tool") {
+          sessionMessages.push({ role: "assistant", content: finalAssistantText });
         }
-        turnView.setFinalText(finalAssistantText);
       } else {
         finalAssistantText = partial
           ? `${partial}\n\n---\n**통신 오류:** ${e.message}`
           : `**통신 오류:** ${e.message}`;
-        turnView.setFinalText(finalAssistantText);
       }
     } finally {
       if (state.pageUnloading) {
-        // Page is unloading/refreshing: preserve active run in sessionStorage for seamless resume!
-        if (state.activeRunId) {
-          saveActiveRunState({
-            wsId: state.activeWorkspaceId,
-            sessionId: session?.id || state.activeSessionId,
-            runId: state.activeRunId,
-            hop: currentHop,
-            traces: collectedTraces,
-            thoughts: turnView.getThoughtSteps ? turnView.getThoughtSteps() : [],
-            milestones: turnView.getMilestones ? turnView.getMilestones() : null,
-            promptText,
-            streamedText: turnView.getStreamedText ? turnView.getStreamedText() : "",
-          });
-        }
-        turnView.stopElapsedTimer?.();
-        state.activeTurnView = null;
+        saveActiveRunsSnapshot();
+        sRun.view?.stopElapsedTimer?.();
+        sRun.view = null;
         return;
       }
-      turnView.stopElapsedTimer?.();
-      clearActiveRunState();
-      const savedThoughts = turnView.getThoughtSteps ? turnView.getThoughtSteps() : [];
-      const savedMilestones = turnView.getMilestones ? turnView.getMilestones() : null;
+
+      // Preserve any trailing reasoning or inline <think> tags even when completed in background
+      const { thinkText, cleanText } = splitInlineThinkTags(finalAssistantText || "");
+      if (sRun.liveReasoning.trim() || thinkText) {
+        const trailingStep = buildCommittedThoughtStep(
+          sRun.liveReasoning,
+          [],
+          thinkText ? `<think>${thinkText}</think>` : "",
+          sRun.thoughts.length + 1
+        );
+        if (trailingStep) sRun.thoughts.push(trailingStep);
+        sRun.liveReasoning = "";
+      }
+
+      const savedThoughts = compactThoughtStepsForStorage(sRun.thoughts);
+      const savedMilestones = sRun.milestones ? JSON.parse(JSON.stringify(sRun.milestones)) : null;
+      const nextFollowup = sRun.steerQueue.shift() || sRun.promptQueue.shift();
+
+      if (sRun.view && state.activeSessionId === sessionId) {
+        sRun.view.setFinalText(finalAssistantText, sRun.traces, finalSetOpts);
+        if (continueBtnConfig) {
+          const cfg = continueBtnConfig;
+          sRun.view.showContinueButton(cfg.label, () => {
+            sendChatMessage(cfg.prompt, { targetWsId: wsId, targetSessionId: sessionId });
+          });
+        }
+      }
+      sRun.view?.stopElapsedTimer?.();
+      sRun.view = null;
+
+      state.sessionRuns.delete(sessionId);
+      saveActiveRunsSnapshot();
+
       if (session) {
-        const cleanSavedText = splitInlineThinkTags(finalAssistantText).cleanText || finalAssistantText;
+        const cleanSavedText = cleanText || finalAssistantText;
         session.uiTurns.push({
           role: "assistant",
           text: cleanSavedText,
-          traces: collectedTraces,
+          traces: sRun.traces,
           thoughts: savedThoughts,
           milestones: savedMilestones,
         });
         session.updatedAt = Date.now();
         saveWorkspacesState();
-        renderWorkspaceTree();
       }
-      state.sending = false;
-      state.activeTurnView = null;
-      state.abortController = null;
-      state.activeRunId = null;
-      state.localToolRunning = false;
-      if ($("sendBtnLabel")) $("sendBtnLabel").textContent = "전송";
-      if ($("steerModeSelect")) $("steerModeSelect").classList.add("hidden");
-      $("stopBtn").classList.add("hidden");
-      updateContextMeterUI();
+      renderWorkspaceTree();
 
-      if (!state.nightRun || !state.nightRun.active) {
-        const preview = String(finalAssistantText || "").replace(/\s+/g, " ").slice(0, 80);
+      if (state.activeSessionId === sessionId) {
+        syncComposerForActiveSession();
+        updateContextMeterUI(session?.lastUsagePromptTokens || 0);
+      } else if (session) {
+        showToast(`'${session.title}' 응답이 완료되었습니다.`);
+      }
+
+      if (!state.nightRun || !state.nightRun.active || state.nightRun.sessionId !== sessionId) {
+        const sessTag = session?.title ? `[${session.title}] ` : "";
+        const preview = `${sessTag}${String(finalAssistantText || "").replace(/\s+/g, " ").slice(0, 80)}`;
         notifyUserEvent("응답 완료", preview);
       }
 
-      // Any remaining steer or queued message executes cleanly as the next turn
-      const nextFollowup = state.steerQueue.shift() || state.promptQueue.shift();
-      renderQueueBar();
       if (nextFollowup) {
-        setTimeout(() => sendChatMessage(nextFollowup), 120);
+        setTimeout(() => sendChatMessage(nextFollowup, { targetWsId: wsId, targetSessionId: sessionId }), 120);
       }
     }
   }
 
-  async function stopGeneration() {
-    const rid = state.activeRunId;
-    clearActiveRunState();
-    if (state.pendingApprovalResolve) {
-      const r = state.pendingApprovalResolve;
-      state.pendingApprovalResolve = null;
+  async function stopGeneration(targetSessionId = null) {
+    const sid = typeof targetSessionId === "string" && targetSessionId ? targetSessionId : state.activeSessionId;
+    const sRun = getSessionRun(sid);
+    if (!sRun) return;
+    const rid = sRun.runId;
+    if (sRun.pendingApproval) {
+      const r = sRun.pendingApproval.resolve;
+      sRun.pendingApproval = null;
+      renderWorkspaceTree();
       r({ allowed: false });
     }
-    if (state.pendingQuestionResolve) {
-      const r = state.pendingQuestionResolve;
-      state.pendingQuestionResolve = null;
+    if (sRun.pendingQuestion) {
+      const r = sRun.pendingQuestion.resolve;
+      sRun.pendingQuestion = null;
+      renderWorkspaceTree();
       r({ answered: false, skipped: true, cancelled: true });
     }
-    if (state.abortController) {
-      state.abortController.abort();
+    if (sRun.abortController) {
+      sRun.abortController.abort();
     }
     if (rid) {
       fetch(`/api/chat/runs/${encodeURIComponent(rid)}/cancel`, {
@@ -5891,7 +6328,7 @@
       }).catch(() => {});
     }
     if (relay.connected) {
-      await relay.cancelRunningTool();
+      await relay.cancelRunningTool(sRun.activeReqIds);
     }
   }
 
@@ -5926,8 +6363,8 @@
       showToast("이미 자율 실행이 진행 중입니다. 상단 배너에서 중지할 수 있습니다.");
       return;
     }
-    if (state.sending) {
-      showToast("현재 응답이 끝난 뒤 자율 실행을 시작해 주세요.");
+    if (isSessionRunning(state.activeSessionId)) {
+      showToast("현재 세션의 응답이 끝난 뒤 자율 실행을 시작해 주세요.");
       return;
     }
     const errEl = $("nightRunError");
@@ -5951,7 +6388,7 @@
     if (!state.nightRun || !state.nightRun.active) return;
     state.nightRun.cancelled = true;
     showToast("🌙 자율 실행 중지를 요청했습니다...");
-    await stopGeneration();
+    await stopGeneration(state.nightRun.sessionId);
   }
 
   async function startNightRunFromModal(e) {
@@ -5976,8 +6413,12 @@
 
     closeModal("nightRunModal");
     switchTab("chat");
-    const prevAutoApprove = state.sessionAutoApprove;
+    const targetSess = ensureActiveSessionForChat();
+    const targetWsId = state.activeWorkspaceId;
+    const targetSessionId = targetSess?.id || state.activeSessionId;
+    const prevAutoApprove = Boolean(targetSess?._autoApprove);
     if (autoApprove) {
+      if (targetSess) targetSess._autoApprove = true;
       state.sessionAutoApprove = true;
       updatePowerModeButtons();
     }
@@ -5985,6 +6426,8 @@
     const nr = {
       active: true,
       cancelled: false,
+      wsId: targetWsId,
+      sessionId: targetSessionId,
       task,
       endAt,
       maxIter,
@@ -6013,10 +6456,10 @@
             : `[야간·자율 실행 후속 점검 ${iter}/${maxIter}]\n` +
               `직전 결과를 검토하고 미완료 항목·수렴 오류·검증 누락이 있으면 수정 및 재실행을 이어서 진행해 주세요. 원래 목표가 모두 완료·검증되었다면 최종 요약 후 맨 마지막 줄에 \`[AUTONOMOUS_DONE]\`을 표기해 주세요.`;
 
-        await sendChatMessage(iterPrompt);
+        await sendChatMessage(iterPrompt, { targetWsId, targetSessionId });
 
         if (nr.cancelled) { stopReason = "사용자 중지"; break; }
-        const sess = getActiveSession();
+        const { sess } = findWorkspaceAndSession(targetWsId, targetSessionId);
         const lastTurn = (sess?.uiTurns || []).slice().reverse().find((t) => t.role === "assistant");
         const lastText = String(lastTurn?.text || "");
         if (/\[AUTONOMOUS_DONE\]/i.test(lastText)) {
@@ -6035,11 +6478,21 @@
       if (nr.timer) clearInterval(nr.timer);
       nr.active = false;
       state.nightRun = null;
-      state.sessionAutoApprove = prevAutoApprove;
+      if (targetSess) targetSess._autoApprove = prevAutoApprove;
+      if (state.activeSessionId === targetSessionId) {
+        state.sessionAutoApprove = prevAutoApprove;
+      }
       updatePowerModeButtons();
       updateNightRunBannerUI();
       const summaryMsg = `🌙 자율 실행 종료 (${nr.currentIter}/${nr.maxIter}회 · ${stopReason})`;
-      appendCompactDivider(summaryMsg);
+      if (targetSess) {
+        targetSess.uiTurns = targetSess.uiTurns || [];
+        targetSess.uiTurns.push({ role: "compact", text: summaryMsg });
+        saveWorkspacesState();
+      }
+      if (state.activeSessionId === targetSessionId) {
+        appendCompactDivider(summaryMsg);
+      }
       showToast(summaryMsg);
       notifyUserEvent("🌙 자율 실행 종료", summaryMsg, { urgent: true });
     }
@@ -6212,7 +6665,7 @@
     let source = state.workspaceMentionCache.length ? state.workspaceMentionCache : state.fileExplorerEntries;
     if (!source.length) {
       try {
-        const res = await relay.listDir(".");
+        const res = await relay.listDir(".", { workspacePath: getActiveWorkspacePath() });
         source = Array.isArray(res?.items) ? res.items : [];
         state.workspaceMentionCache = source.slice();
       } catch (_) {
@@ -6774,8 +7227,8 @@
       showToast("Skill화할 대화 내용이 없습니다.", true);
       return;
     }
-    if (state.sending) {
-      showToast("응답 생성이 끝난 뒤 Skill화를 진행해 주세요.", true);
+    if (isSessionRunning(state.activeSessionId)) {
+      showToast("현재 세션의 응답 생성이 끝난 뒤 Skill화를 진행해 주세요.", true);
       return;
     }
     const sess = getActiveSession();
@@ -7381,20 +7834,13 @@
     if (!path) return;
     setAddWsError("");
 
-    if (state.sending) {
-      const msg = "응답 생성 중에는 Workspace를 등록할 수 없습니다.";
-      setAddWsError(msg);
-      showToast(msg);
-      return;
-    }
-
     const submitBtn = $("submitAddWsBtn");
     const prevBtnText = submitBtn.textContent;
     addingWorkspace = true;
     submitBtn.disabled = true;
     submitBtn.textContent = "확인 중...";
     try {
-      const check = await verifyWorkspacePath(path, { apply: true });
+      const check = await verifyWorkspacePath(path, { apply: !hasAnyLocalToolRunning() });
       if (!check.ok) {
         setAddWsError(check.message);
         showToast(check.message, true);
@@ -7442,7 +7888,7 @@
     e.target.value = "";
   };
   $("sendBtn").onclick = () => sendChatMessage();
-  $("stopBtn").onclick = stopGeneration;
+  $("stopBtn").onclick = () => stopGeneration();
   $("contextMeterBtn").onclick = openContextModal;
   $("closeBtwBtn").onclick = () => $("btwOverlay").classList.add("hidden");
   $("composerOptionsBtn").onclick = (e) => {
@@ -7470,8 +7916,10 @@
   $("stopNightRunBtn").onclick = stopNightRun;
   $("nightRunForm").addEventListener("submit", startNightRunFromModal);
   $("approvalModeBtn").onclick = () => {
+    const activeSess = getActiveSession();
     if (state.sessionAutoApprove) {
       state.sessionAutoApprove = false;
+      if (activeSess) activeSess._autoApprove = false;
       state.approvalGate = true;
     } else {
       state.approvalGate = !state.approvalGate;
@@ -7492,7 +7940,7 @@
   };
 
   $("clearChatBtn").onclick = () => {
-    if (state.sending) stopGeneration();
+    if (isSessionRunning(state.activeSessionId)) stopGeneration(state.activeSessionId);
     const sess = getActiveSession();
     if (sess) {
       sess.messages = [];
@@ -7775,7 +8223,7 @@
     window.addEventListener("beforeunload", (e) => {
       state.pageUnloading = true;
       setTimeout(() => { state.pageUnloading = false; }, 1500);
-      if ((state.sending && state.localToolRunning) || (state.nightRun && state.nightRun.active)) {
+      if (hasAnyLocalToolRunning() || (state.nightRun && state.nightRun.active)) {
         e.preventDefault();
         e.returnValue = "";
       }

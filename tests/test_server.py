@@ -1259,8 +1259,8 @@ class TestWebHarnessPlatform(unittest.TestCase):
         # 1) /api/health and /api/config expose web_ui_version and git_commit
         health = self.client.get("/api/health").json()
         cfg = self.client.get("/api/config").json()
-        self.assertEqual(health["web_ui_version"], "1.7.1")
-        self.assertEqual(cfg["web_ui_version"], "1.7.1")
+        self.assertEqual(health["web_ui_version"], "1.8.0")
+        self.assertEqual(cfg["web_ui_version"], "1.8.0")
         self.assertIn("git_commit", health)
         self.assertIn("git_commit", cfg)
 

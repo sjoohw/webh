@@ -34,6 +34,7 @@ class HarnessRelay {
     this._reconnecting = false;
     this._wsOpening = false;
     this._imageCache = new Map();
+    this._wsMutex = Promise.resolve();
     this._storageKey = "spicemate_relay_session_v1";
 
     if (typeof document !== "undefined" && document.addEventListener) {
@@ -326,9 +327,10 @@ class HarnessRelay {
         try {
           const msg = JSON.parse(evt.data);
           if (msg.id && this.pending.has(msg.id)) {
-            const { resolve: res, reject: rej } = this.pending.get(msg.id);
+            const { resolve: res, reject: rej, cancelBucket } = this.pending.get(msg.id);
             this.pending.delete(msg.id);
             this.activeRunReqIds.delete(msg.id);
+            if (cancelBucket) cancelBucket.delete(msg.id);
             if (msg.error) rej(new Error(msg.error));
             else res(msg.result);
           }
@@ -355,7 +357,10 @@ class HarnessRelay {
         this.mcpTools = [];
         this.mcpServers = [];
         this.activeRunReqIds.clear();
-        for (const [, p] of this.pending) p.reject(new Error("로컬 에이전트 연결이 종료되었습니다."));
+        for (const [, p] of this.pending) {
+          if (p.cancelBucket) p.cancelBucket.clear();
+          p.reject(new Error("로컬 에이전트 연결이 종료되었습니다."));
+        }
         this.pending.clear();
         if (wasConnected) {
           this._notify();
@@ -365,7 +370,39 @@ class HarnessRelay {
     });
   }
 
-  call(method, params = {}, trackAsRun = false) {
+  supportsPerCallWorkspace() {
+    const parts = String(this.version || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+    const maj = parts[0] || 0;
+    const min = parts[1] || 0;
+    return maj > 1 || (maj === 1 && min >= 6);
+  }
+
+  async _runInWorkspace(workspacePath, fn) {
+    const target = String(workspacePath || "").trim();
+    if (!target || this.supportsPerCallWorkspace()) {
+      return fn(target);
+    }
+    // Legacy v1.5.0 agent fallback: serialize cross-workspace calls via session.set_workspace
+    const prev = this._wsMutex;
+    let release;
+    this._wsMutex = new Promise((r) => { release = r; });
+    await prev;
+    try {
+      const curReq = String(this.requestedWorkspacePath || "").replace(/[\\/]+$/, "");
+      const curRes = String(this.workspacePath || "").replace(/[\\/]+$/, "");
+      const normTarget = target.replace(/[\\/]+$/, "");
+      if (normTarget && normTarget !== curReq && normTarget !== curRes) {
+        const res = await this.call("session.set_workspace", { workspace_path: target });
+        this.requestedWorkspacePath = target;
+        this.workspacePath = res.workspace_path || target;
+      }
+      return await fn("");
+    } finally {
+      release();
+    }
+  }
+
+  call(method, params = {}, trackAsRun = false, cancelBucket = null) {
     return new Promise((resolve, reject) => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
         reject(new Error("로컬 에이전트가 연결되어 있지 않습니다."));
@@ -373,13 +410,28 @@ class HarnessRelay {
       }
       const id = String(this.reqSeq++);
       if (trackAsRun) this.activeRunReqIds.add(id);
-      this.pending.set(id, { resolve, reject });
+      if (cancelBucket) cancelBucket.add(id);
+      this.pending.set(id, { resolve, reject, cancelBucket });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
 
-  async cancelRunningTool() {
+  async cancelRunningTool(cancelBucket = null) {
     if (!this.connected) return { cancelled: 0 };
+    if (cancelBucket) {
+      const ids = Array.from(cancelBucket);
+      if (!ids.length) return { cancelled: 0 };
+      let total = 0;
+      await Promise.all(
+        ids.map(async (id) => {
+          try {
+            const r = await this.call("tool.cancel", { id });
+            total += Number(r?.cancelled || 0);
+          } catch (_) {}
+        })
+      );
+      return { cancelled: total };
+    }
     const ids = Array.from(this.activeRunReqIds);
     const params = ids.length === 1 ? { id: ids[0] } : {};
     try {
@@ -436,17 +488,25 @@ class HarnessRelay {
     return res;
   }
 
-  async listDir(path = "") {
-    return this.call("tool.list_dir", { path });
+  async listDir(path = "", workspacePath = "") {
+    return this._runInWorkspace(workspacePath, (wp) => {
+      const params = { path };
+      if (wp) params.workspace_path = wp;
+      return this.call("tool.list_dir", params);
+    });
   }
 
   async readFile(path, opts = {}) {
-    const params = { path };
-    if (opts && opts.full) params.full = true;
-    if (opts && opts.start_line) params.start_line = Number(opts.start_line);
-    if (opts && opts.end_line) params.end_line = Number(opts.end_line);
-    if (opts && opts.tail_lines) params.tail_lines = Number(opts.tail_lines);
-    return this.call("tool.read_file", params);
+    const targetWs = (opts && opts.workspacePath) || "";
+    return this._runInWorkspace(targetWs, (wp) => {
+      const params = { path };
+      if (opts && opts.full) params.full = true;
+      if (opts && opts.start_line) params.start_line = Number(opts.start_line);
+      if (opts && opts.end_line) params.end_line = Number(opts.end_line);
+      if (opts && opts.tail_lines) params.tail_lines = Number(opts.tail_lines);
+      if (wp) params.workspace_path = wp;
+      return this.call("tool.read_file", params);
+    });
   }
 
   _guardLegacyReadResult(res, args) {
@@ -487,42 +547,50 @@ class HarnessRelay {
     return res;
   }
 
-  async grepFile(args) {
-    try {
-      return await this.call("tool.grep_file", args);
-    } catch (err) {
-      if (err && /알 수 없는 메서드:\s*tool\.grep_file/i.test(String(err.message || ""))) {
-        const sq = (v) => "'" + String(v || "").replace(/'/g, "'\\''") + "'";
-        const ic = args.ignore_case === false ? "" : "-i";
-        const ctx = Math.max(0, Math.min(5, Number(args.context_lines ?? 2)));
-        const maxM = Math.max(1, Math.min(100, Number(args.max_matches || 40)));
-        const cmd = `grep -n -E ${ic} -C ${ctx} -m ${maxM} -- ${sq(args.pattern)} ${sq(args.path)} || true`;
-        const res = await this.call("tool.run_cmd", { command: cmd, timeout_sec: 20 });
-        return { path: args.path, pattern: args.pattern, output: (res?.stdout || "").slice(0, 32 * 1024) };
+  async grepFile(args, workspacePath = "") {
+    return this._runInWorkspace(workspacePath, async (wp) => {
+      const callArgs = wp ? { ...args, workspace_path: wp } : args;
+      try {
+        return await this.call("tool.grep_file", callArgs);
+      } catch (err) {
+        if (err && /알 수 없는 메서드:\s*tool\.grep_file/i.test(String(err.message || ""))) {
+          const sq = (v) => "'" + String(v || "").replace(/'/g, "'\\''") + "'";
+          const ic = args.ignore_case === false ? "" : "-i";
+          const ctx = Math.max(0, Math.min(5, Number(args.context_lines ?? 2)));
+          const maxM = Math.max(1, Math.min(100, Number(args.max_matches || 40)));
+          const cmd = `grep -n -E ${ic} -C ${ctx} -m ${maxM} -- ${sq(args.pattern)} ${sq(args.path)} || true`;
+          const runParams = wp ? { command: cmd, timeout_sec: 20, workspace_path: wp } : { command: cmd, timeout_sec: 20 };
+          const res = await this.call("tool.run_cmd", runParams);
+          return { path: args.path, pattern: args.pattern, output: (res?.stdout || "").slice(0, 32 * 1024) };
+        }
+        throw err;
       }
-      throw err;
-    }
+    });
   }
 
-  async openInGedit(path) {
-    try {
-      return await this.call("tool.open_gedit", { path });
-    } catch (err) {
-      // Graceful fallback for older v1.2.0 agent binaries without tool.open_gedit
-      if (err && /알 수 없는 메서드:\s*tool\.open_gedit/i.test(String(err.message || ""))) {
-        const safeQuoted = "'" + String(path).replace(/'/g, "'\\''") + "'";
-        const cmd =
-          `command -v gedit >/dev/null 2>&1 || { echo "gedit 명령어를 찾을 수 없습니다." >&2; exit 127; }; ` +
-          `[ -n "$DISPLAY" ] || [ -n "$WAYLAND_DISPLAY" ] || { echo "DISPLAY가 설정되지 않았습니다." >&2; exit 1; }; ` +
-          `nohup gedit -- ${safeQuoted} >/dev/null 2>&1 </dev/null &`;
-        const res = await this.call("tool.run_cmd", { command: cmd, timeout_sec: 10 });
-        if (res && res.exit_code !== 0) {
-          throw new Error((res.stderr || "gedit 실행 실패").trim());
+  async openInGedit(path, workspacePath = "") {
+    return this._runInWorkspace(workspacePath, async (wp) => {
+      const params = wp ? { path, workspace_path: wp } : { path };
+      try {
+        return await this.call("tool.open_gedit", params);
+      } catch (err) {
+        // Graceful fallback for older v1.2.0 agent binaries without tool.open_gedit
+        if (err && /알 수 없는 메서드:\s*tool\.open_gedit/i.test(String(err.message || ""))) {
+          const safeQuoted = "'" + String(path).replace(/'/g, "'\\''") + "'";
+          const cmd =
+            `command -v gedit >/dev/null 2>&1 || { echo "gedit 명령어를 찾을 수 없습니다." >&2; exit 127; }; ` +
+            `[ -n "$DISPLAY" ] || [ -n "$WAYLAND_DISPLAY" ] || { echo "DISPLAY가 설정되지 않았습니다." >&2; exit 1; }; ` +
+            `nohup gedit -- ${safeQuoted} >/dev/null 2>&1 </dev/null &`;
+          const runParams = wp ? { command: cmd, timeout_sec: 10, workspace_path: wp } : { command: cmd, timeout_sec: 10 };
+          const res = await this.call("tool.run_cmd", runParams);
+          if (res && res.exit_code !== 0) {
+            throw new Error((res.stderr || "gedit 실행 실패").trim());
+          }
+          return { opened: true, path };
         }
-        return { opened: true, path };
+        throw err;
       }
-      throw err;
-    }
+    });
   }
 
   static imageMimeForPath(rawPath) {
@@ -535,7 +603,7 @@ class HarnessRelay {
     return "";
   }
 
-  normalizeWorkspaceImagePath(rawPath) {
+  normalizeWorkspaceImagePath(rawPath, workspacePath = "") {
     let p = String(rawPath || "").trim().replace(/^['"`]|['"`]$/g, "");
     p = p.replace(/^file:\/\//i, "").split(/[?#]/)[0].trim();
     if (!p || /[\x00-\x1f]/.test(p)) {
@@ -547,7 +615,7 @@ class HarnessRelay {
     }
     p = p.replace(/\\/g, "/");
     if (p.startsWith("/")) {
-      const ws = String(this.workspacePath || "").replace(/\\/g, "/").replace(/\/+$/, "");
+      const ws = String(workspacePath || this.workspacePath || "").replace(/\\/g, "/").replace(/\/+$/, "");
       if (ws && p.startsWith(`${ws}/`)) {
         p = p.slice(ws.length + 1);
       } else {
@@ -561,19 +629,20 @@ class HarnessRelay {
     return { relPath: p, mime };
   }
 
-  async readWorkspaceImage(rawPath, { forceRefresh = false } = {}) {
+  async readWorkspaceImage(rawPath, { forceRefresh = false, workspacePath = "" } = {}) {
     if (!this.connected) {
       throw new Error("로컬 에이전트가 연결되어 있지 않습니다.");
     }
-    const { relPath, mime } = this.normalizeWorkspaceImagePath(rawPath);
-    const cacheKey = `${this.workspacePath || ""}::${relPath}`;
+    const targetWs = String(workspacePath || this.workspacePath || "").trim();
+    const { relPath, mime } = this.normalizeWorkspaceImagePath(rawPath, targetWs);
+    const cacheKey = `${targetWs}::${relPath}`;
     if (!forceRefresh && this._imageCache.has(cacheKey)) {
       return this._imageCache.get(cacheKey);
     }
 
     let result;
     if (mime === "image/svg+xml") {
-      const res = await this.readFile(relPath, { full: true });
+      const res = await this.readFile(relPath, { full: true, workspacePath: targetWs });
       const rawSvg = String(res?.content || "");
       if (!rawSvg.trim()) throw new Error("SVG 파일이 비어 있습니다.");
       const safeSvg = rawSvg.replace(/<script[\s\S]*?<\/script>/gi, "");
@@ -587,49 +656,51 @@ class HarnessRelay {
         path: relPath,
       };
     } else {
-      const CHUNK = 180000; // Multiple of 3 -> zero mid-stream base64 padding
-      const MAX_BYTES = 5 * 1024 * 1024;
-      const safeQuoted = `'${relPath.replace(/'/g, "'\\''")}'`;
-      const cmd0 =
-        `P=${safeQuoted}; [ -f "$P" ] || exit 44; ` +
-        `RP=$(readlink -f -- "$P" 2>/dev/null || true); WD=$(pwd -P); ` +
-        `if [ -n "$RP" ]; then case "$RP" in "$WD"/*) ;; *) exit 43;; esac; fi; ` +
-        `S=$(stat -c %s -- "$P" 2>/dev/null || wc -c < "$P" | tr -d ' '); ` +
-        `[ "$S" -gt 0 ] || exit 46; [ "$S" -le ${MAX_BYTES} ] || exit 45; ` +
-        `printf '__IMG_START__%s:' "$S"; ` +
-        `tail -c +1 -- "$P" | head -c ${CHUNK} | base64 | tr -d '\\r\\n'; ` +
-        `printf '__IMG_END__\\n'`;
-      const r0 = await this.call("tool.run_cmd", { command: cmd0, timeout_sec: 15 });
-      if (r0?.exit_code === 44) throw new Error("이미지 파일을 찾을 수 없습니다.");
-      if (r0?.exit_code === 43) throw new Error("Workspace 외부 심볼릭 링크는 보안상 차단되었습니다.");
-      if (r0?.exit_code === 45) throw new Error("이미지 크기가 5MB를 초과합니다.");
-      if (r0?.exit_code === 46) throw new Error("이미지 파일이 비어 있습니다.");
-      if (r0?.exit_code !== 0) {
-        throw new Error((r0?.stderr || `이미지 읽기 실패 (exit ${r0?.exit_code})`).trim());
-      }
-      const m0 = String(r0?.stdout || "").match(/__IMG_START__(\d+):([A-Za-z0-9+/=]*)__IMG_END__/);
-      if (!m0) throw new Error("이미지 인코딩 결과를 해석하지 못했습니다.");
-      const totalSize = Number(m0[1]) || 0;
-      const b64Parts = [m0[2]];
-
-      for (let offset = CHUNK; offset < totalSize; offset += CHUNK) {
-        const cmdN =
-          `P=${safeQuoted}; printf '__IMG_START__'; ` +
-          `tail -c +${offset + 1} -- "$P" | head -c ${CHUNK} | base64 | tr -d '\\r\\n'; ` +
+      result = await this._runInWorkspace(targetWs, async (wp) => {
+        const CHUNK = 180000; // Multiple of 3 -> zero mid-stream base64 padding
+        const MAX_BYTES = 5 * 1024 * 1024;
+        const safeQuoted = `'${relPath.replace(/'/g, "'\\''")}'`;
+        const cmd0 =
+          `P=${safeQuoted}; [ -f "$P" ] || exit 44; ` +
+          `RP=$(readlink -f -- "$P" 2>/dev/null || true); WD=$(pwd -P); ` +
+          `if [ -n "$RP" ]; then case "$RP" in "$WD"/*) ;; *) exit 43;; esac; fi; ` +
+          `S=$(stat -c %s -- "$P" 2>/dev/null || wc -c < "$P" | tr -d ' '); ` +
+          `[ "$S" -gt 0 ] || exit 46; [ "$S" -le ${MAX_BYTES} ] || exit 45; ` +
+          `printf '__IMG_START__%s:' "$S"; ` +
+          `tail -c +1 -- "$P" | head -c ${CHUNK} | base64 | tr -d '\\r\\n'; ` +
           `printf '__IMG_END__\\n'`;
-        const rN = await this.call("tool.run_cmd", { command: cmdN, timeout_sec: 15 });
-        if (rN?.exit_code !== 0) throw new Error("이미지 청크 읽기에 실패했습니다.");
-        const mN = String(rN?.stdout || "").match(/__IMG_START__([A-Za-z0-9+/=]*)__IMG_END__/);
-        if (!mN) throw new Error("이미지 청크 데이터를 해석하지 못했습니다.");
-        b64Parts.push(mN[1]);
-      }
+        const r0 = await this.call("tool.run_cmd", wp ? { command: cmd0, timeout_sec: 15, workspace_path: wp } : { command: cmd0, timeout_sec: 15 });
+        if (r0?.exit_code === 44) throw new Error("이미지 파일을 찾을 수 없습니다.");
+        if (r0?.exit_code === 43) throw new Error("Workspace 외부 심볼릭 링크는 보안상 차단되었습니다.");
+        if (r0?.exit_code === 45) throw new Error("이미지 크기가 5MB를 초과합니다.");
+        if (r0?.exit_code === 46) throw new Error("이미지 파일이 비어 있습니다.");
+        if (r0?.exit_code !== 0) {
+          throw new Error((r0?.stderr || `이미지 읽기 실패 (exit ${r0?.exit_code})`).trim());
+        }
+        const m0 = String(r0?.stdout || "").match(/__IMG_START__(\d+):([A-Za-z0-9+/=]*)__IMG_END__/);
+        if (!m0) throw new Error("이미지 인코딩 결과를 해석하지 못했습니다.");
+        const totalSize = Number(m0[1]) || 0;
+        const b64Parts = [m0[2]];
 
-      result = {
-        dataUrl: `data:${mime};base64,${b64Parts.join("")}`,
-        size: totalSize,
-        mime,
-        path: relPath,
-      };
+        for (let offset = CHUNK; offset < totalSize; offset += CHUNK) {
+          const cmdN =
+            `P=${safeQuoted}; printf '__IMG_START__'; ` +
+            `tail -c +${offset + 1} -- "$P" | head -c ${CHUNK} | base64 | tr -d '\\r\\n'; ` +
+            `printf '__IMG_END__\\n'`;
+          const rN = await this.call("tool.run_cmd", wp ? { command: cmdN, timeout_sec: 15, workspace_path: wp } : { command: cmdN, timeout_sec: 15 });
+          if (rN?.exit_code !== 0) throw new Error("이미지 청크 읽기에 실패했습니다.");
+          const mN = String(rN?.stdout || "").match(/__IMG_START__([A-Za-z0-9+/=]*)__IMG_END__/);
+          if (!mN) throw new Error("이미지 청크 데이터를 해석하지 못했습니다.");
+          b64Parts.push(mN[1]);
+        }
+
+        return {
+          dataUrl: `data:${mime};base64,${b64Parts.join("")}`,
+          size: totalSize,
+          mime,
+          path: relPath,
+        };
+      });
     }
 
     if (this._imageCache.size >= 30) {
@@ -695,10 +766,10 @@ class HarnessRelay {
     }
   }
 
-  async callMCPTool(name, args = {}, server = "") {
+  async callMCPTool(name, args = {}, server = "", cancelBucket = null) {
     const params = { name, arguments: args || {} };
     if (server) params.server = server;
-    return this.call("mcp.call_tool", params, true);
+    return this.call("mcp.call_tool", params, true, cancelBucket);
   }
 
   async pollHspiceJobs(jobIds = []) {
@@ -944,20 +1015,29 @@ class HarnessRelay {
     return HarnessRelay.parseSchedulerOutput(res?.stdout || "");
   }
 
-  async executeLocalTool(name, args) {
+  async executeLocalTool(name, args, { workspacePath = "", cancelBucket = null } = {}) {
     switch (name) {
       case "read_file": {
-        const res = await this.call("tool.read_file", args);
-        return this._guardLegacyReadResult(res, args);
+        return this._runInWorkspace(workspacePath, async (wp) => {
+          const params = wp ? { ...args, workspace_path: wp } : args;
+          const res = await this.call("tool.read_file", params);
+          return this._guardLegacyReadResult(res, args);
+        });
       }
       case "grep_file":
-        return this.grepFile(args);
+        return this.grepFile(args, workspacePath);
       case "write_file":
-        return this.call("tool.write_file", args);
+        return this._runInWorkspace(workspacePath, (wp) =>
+          this.call("tool.write_file", wp ? { ...args, workspace_path: wp } : args)
+        );
       case "list_dir":
-        return this.call("tool.list_dir", args);
+        return this._runInWorkspace(workspacePath, (wp) =>
+          this.call("tool.list_dir", wp ? { ...args, workspace_path: wp } : args)
+        );
       case "run_cmd":
-        return this.call("tool.run_cmd", args, true);
+        return this._runInWorkspace(workspacePath, (wp) =>
+          this.call("tool.run_cmd", wp ? { ...args, workspace_path: wp } : args, true, cancelBucket)
+        );
       case "load_skill":
         return this.call("skill.read", args.path ? { slug: args.slug, path: args.path } : { slug: args.slug });
       case "save_local_skill": {
@@ -975,7 +1055,7 @@ class HarnessRelay {
           String(name || "").startsWith("mcp__") ||
           this.mcpTools.some((t) => t.name === name);
         if (isMCP) {
-          return this.callMCPTool(name, args);
+          return this.callMCPTool(name, args, "", cancelBucket);
         }
         throw new Error(`지원하지 않는 로컬 툴: ${name}`);
       }

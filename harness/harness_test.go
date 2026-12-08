@@ -241,3 +241,32 @@ func TestSmartReadFileAndGrepFile(t *testing.T) {
 		t.Fatalf("expected 1 grep match, got %+v", gres)
 	}
 }
+
+func TestResolveCallWorkspaceOverride(t *testing.T) {
+	wsA := t.TempDir()
+	wsB := t.TempDir()
+
+	// Default workspace when workspace_path param is omitted
+	gotDefault, err := resolveCallWorkspace(wsA, map[string]any{"path": "a.sp"})
+	if err != nil {
+		t.Fatalf("unexpected error for default workspace: %v", err)
+	}
+	if gotDefault != wsA {
+		t.Fatalf("expected %s, got %s", wsA, gotDefault)
+	}
+
+	// Per-call override resolves independently to wsB without mutating wsA
+	gotB, err := resolveCallWorkspace(wsA, map[string]any{"workspace_path": wsB, "path": "b.sp"})
+	if err != nil {
+		t.Fatalf("unexpected error for override workspace: %v", err)
+	}
+	expectedB, _ := resolveSafePath(wsB, ".")
+	if gotB != expectedB {
+		t.Fatalf("expected %s, got %s", expectedB, gotB)
+	}
+
+	// Non-existent override path returns error
+	if _, err := resolveCallWorkspace(wsA, map[string]any{"workspace_path": filepath.Join(wsA, "does_not_exist_dir")}); err == nil {
+		t.Fatalf("expected error for non-existent workspace_path override")
+	}
+}

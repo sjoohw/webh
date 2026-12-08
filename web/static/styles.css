@@ -4182,6 +4182,38 @@ html, body {
   background: var(--border);
 }
 
+/* Multi-Session Live Status Badges in Left Sidebar */
+.sess-run-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.sess-run-badge.is-running {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.sess-run-badge.is-wait {
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+}
+[data-theme="dark"] .sess-run-badge.is-wait {
+  color: #fbbf24;
+}
+.sess-run-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: pulseDot 1.2s ease-in-out infinite;
+}
+
 .hidden { display: none !important; }
 
 .toast {

@@ -3932,14 +3932,34 @@
     return Math.max(1, Math.round((s.length - nonAscii) / 3.6 + nonAscii / 1.4));
   }
 
-  function estimateCurrentContextTokens() {
+  function estimateLiveRunTokens(sRun) {
+    if (!sRun) return 0;
+    let tok = 0;
+    if (sRun.liveReasoning) tok += estimateTokensFast(sRun.liveReasoning);
+    if (sRun.streamedText) tok += estimateTokensFast(sRun.streamedText);
+    if (Array.isArray(sRun.thoughts)) {
+      const startIdx = Number(sRun.compactedThoughtCount || 0);
+      for (let i = startIdx; i < sRun.thoughts.length; i++) {
+        const st = sRun.thoughts[i];
+        if (st && st.reasoning) tok += estimateTokensFast(st.reasoning);
+      }
+    }
+    return tok;
+  }
+
+  function estimateCurrentContextTokens(targetSession = null) {
+    const sess = targetSession || getActiveSession();
+    const msgs = sess && Array.isArray(sess.messages) ? sess.messages : (state.messages || []);
     let msgTok = 0;
-    for (const m of state.messages || []) {
+    for (const m of msgs) {
       msgTok += estimateTokensFast(typeof m.content === "string" ? m.content : JSON.stringify(m));
     }
     const mcpSchemaOverhead = (relay.mcpTools?.length || 0) * 140;
     const baseOverhead = 1400 + mcpSchemaOverhead;
-    return Math.max(state.lastUsagePromptTokens || 0, baseOverhead + msgTok);
+    const lastPrompt = Number(sess?.lastUsagePromptTokens ?? state.lastUsagePromptTokens ?? 0);
+    const activeRun = sess?.id ? state.sessionRuns.get(sess.id) : null;
+    const liveTok = estimateLiveRunTokens(activeRun);
+    return Math.max(lastPrompt, baseOverhead + msgTok) + liveTok;
   }
 
   function formatKTokens(n) {
@@ -4050,16 +4070,19 @@
       });
       if (!res.ok) throw new Error("컨텍스트 조회 실패");
       const data = await res.json();
-      const total = data.total_tokens || 0;
+      const activeRun = state.activeSessionId ? state.sessionRuns.get(state.activeSessionId) : null;
+      const liveTok = estimateLiveRunTokens(activeRun);
+      const total = (data.total_tokens || 0) + liveTok;
       const maxC = data.max_context || MAX_CONTEXT_TOKENS;
+      const pctTotal = Math.min(100, Math.round((total / maxC) * 100));
       const bd = data.breakdown || {};
       updateContextMeterUI(total);
-      $("ctxTotalText").textContent = `${total.toLocaleString()} / ${maxC.toLocaleString()} tokens (${data.percent || 0}%)`;
+      $("ctxTotalText").textContent = `${total.toLocaleString()} / ${maxC.toLocaleString()} tokens (${pctTotal}%)`;
 
       const pctOf = (v) => `${Math.min(100, ((v || 0) / maxC) * 100).toFixed(2)}%`;
       $("ctxBarSystem").style.width = pctOf(bd.system_prompt);
       $("ctxBarTools").style.width = pctOf(bd.tools_schema);
-      $("ctxBarConv").style.width = pctOf(bd.conversation);
+      $("ctxBarConv").style.width = pctOf((bd.conversation || 0) + liveTok);
       $("ctxBarToolRes").style.width = pctOf(bd.tool_results);
 
       const items = [
@@ -4068,6 +4091,9 @@
         { cls: "ctx-seg-conv", label: "사용자 · 어시스턴트 대화", val: bd.conversation || 0 },
         { cls: "ctx-seg-res", label: "툴 출력 결과 (.lis / 명령 등)", val: bd.tool_results || 0 },
       ];
+      if (liveTok > 0) {
+        items.push({ cls: "ctx-seg-conv", label: "진행 중 사고 흐름(CoT) · 실시간 스트리밍", val: liveTok });
+      }
       $("ctxBreakdownList").innerHTML = items
         .map(
           (it) =>
@@ -6233,6 +6259,10 @@
       activeReqIds: new Set(),
       pendingApproval: null,
       pendingQuestion: null,
+      midFlightCompactCount: 0,
+      midStreamCompactTriggered: false,
+      compactedThoughtCount: 0,
+      lastCtxRefreshAt: 0,
       view: null,
     };
 
@@ -6255,6 +6285,34 @@
       sRun.statusLabel = label || "";
       sRun.lastActivityAt = Date.now();
       if (sRun.view) sRun.view.setStatus(sRun.statusLabel);
+    };
+
+    const refreshLiveContextMeter = (force = false) => {
+      const now = Date.now();
+      if (!force && now - (sRun.lastCtxRefreshAt || 0) < 500) return 0;
+      sRun.lastCtxRefreshAt = now;
+      const est = estimateCurrentContextTokens(session);
+      if (state.activeSessionId === sessionId) {
+        updateContextMeterUI(est);
+      }
+      if (
+        state.autoCompact &&
+        !sRun.midStreamCompactTriggered &&
+        sRun.midFlightCompactCount < 2 &&
+        est >= AUTO_COMPACT_TOKENS &&
+        sRun.runId &&
+        sRun.abortController
+      ) {
+        sRun.midStreamCompactTriggered = true;
+        setRunStatus("컨텍스트 200K 도달 → 자동 문맥 압축 후 이어가는 중...");
+        const ridToCancel = sRun.runId;
+        fetch(`/api/chat/runs/${encodeURIComponent(ridToCancel)}/cancel`, {
+          method: "POST",
+          headers: apiHeaders(),
+        }).catch(() => {});
+        try { sRun.abortController.abort(); } catch (_) {}
+      }
+      return est;
     };
 
     try {
@@ -6360,54 +6418,94 @@
         sRun.streamedText = "";
         if (sRun.view) sRun.view.resetStreamBuffer();
 
-        await consumeSSEStream(resp, {
-          status: (p) => setRunStatus(p.label || "처리 중..."),
-          reasoning: (p) => {
-            if (p && p.content) {
-              sRun.liveReasoning += p.content;
-              sRun.lastActivityAt = Date.now();
-              if (sRun.view) sRun.view.appendReasoning(p.content);
-            }
-          },
-          delta: (p) => {
-            if (p && p.content) {
-              sRun.streamedText += p.content;
-              sRun.lastActivityAt = Date.now();
-              if (sRun.view) sRun.view.appendDelta(p.content);
-            }
-          },
-          step_end: (p) => {
-            commitRunThoughtStep(
-              sRun,
-              Array.isArray(p?.tools) ? p.tools : [],
-              (p && p.narration) || sRun.streamedText
-            );
-          },
-          usage: (p) => {
-            if (p && typeof p.prompt_tokens === "number" && p.prompt_tokens > 0) {
-              if (session) session.lastUsagePromptTokens = p.prompt_tokens;
-              if (state.activeSessionId === sessionId) {
-                state.lastUsagePromptTokens = p.prompt_tokens;
-                updateContextMeterUI(p.prompt_tokens);
+        try {
+          await consumeSSEStream(resp, {
+            status: (p) => setRunStatus(p.label || "처리 중..."),
+            reasoning: (p) => {
+              if (p && p.content) {
+                sRun.liveReasoning += p.content;
+                sRun.lastActivityAt = Date.now();
+                if (sRun.view) sRun.view.appendReasoning(p.content);
+                refreshLiveContextMeter(false);
               }
+            },
+            delta: (p) => {
+              if (p && p.content) {
+                sRun.streamedText += p.content;
+                sRun.lastActivityAt = Date.now();
+                if (sRun.view) sRun.view.appendDelta(p.content);
+                refreshLiveContextMeter(false);
+              }
+            },
+            step_end: (p) => {
+              commitRunThoughtStep(
+                sRun,
+                Array.isArray(p?.tools) ? p.tools : [],
+                (p && p.narration) || sRun.streamedText
+              );
+              refreshLiveContextMeter(true);
+            },
+            usage: (p) => {
+              const reported = Math.max(
+                Number(p?.prompt_tokens || 0),
+                Number(p?.total_tokens || 0)
+              );
+              if (reported > 0) {
+                if (session) session.lastUsagePromptTokens = reported;
+                if (state.activeSessionId === sessionId) {
+                  state.lastUsagePromptTokens = reported;
+                  updateContextMeterUI(reported);
+                }
+              }
+            },
+            server_tool_result: (p) => {
+              const tr = { scope: "server", tool: p.tool, arguments: p.arguments || {}, result: p.result || "" };
+              sRun.traces.push(tr);
+              sRun.lastActivityAt = Date.now();
+              if (sRun.view) sRun.view.addToolTrace(tr.scope, tr.tool, tr.arguments, tr.result);
+              refreshLiveContextMeter(false);
+            },
+            tool_calls: (p) => {
+              turnResult = { kind: "tool_calls", data: p };
+            },
+            done: (p) => {
+              turnResult = { kind: "done", data: p };
+            },
+            error: (p) => {
+              streamError = p.detail || "LLM 스트리밍 오류";
+            },
+          });
+        } catch (streamErr) {
+          if (streamErr && streamErr.name === "AbortError" && sRun.midStreamCompactTriggered) {
+            sRun.midStreamCompactTriggered = false;
+            sRun.midFlightCompactCount += 1;
+            const partialCarry = String(sRun.streamedText || "").trim().slice(-2000);
+            commitRunThoughtStep(sRun, [], partialCarry ? `[200K 자동 압축 전 중간 출력]\n${partialCarry}` : "");
+            sRun.liveReasoning = "";
+            sRun.streamedText = "";
+            if (partialCarry) {
+              sessionMessages.push({ role: "assistant", content: partialCarry });
             }
-          },
-          server_tool_result: (p) => {
-            const tr = { scope: "server", tool: p.tool, arguments: p.arguments || {}, result: p.result || "" };
-            sRun.traces.push(tr);
-            sRun.lastActivityAt = Date.now();
-            if (sRun.view) sRun.view.addToolTrace(tr.scope, tr.tool, tr.arguments, tr.result);
-          },
-          tool_calls: (p) => {
-            turnResult = { kind: "tool_calls", data: p };
-          },
-          done: (p) => {
-            turnResult = { kind: "done", data: p };
-          },
-          error: (p) => {
-            streamError = p.detail || "LLM 스트리밍 오류";
-          },
-        });
+            setRunStatus("컨텍스트 200K 도달 → 자동 문맥 압축 후 작업 이어가는 중...");
+            const ok = await runCompactChat(
+              "진행 중인 작업의 핵심 결과, 확인된 파일/수치, 남은 단계를 반드시 보존하세요.",
+              true,
+              session
+            );
+            if (ok) {
+              sRun.compactedThoughtCount = sRun.thoughts.length;
+              sessionMessages.push({
+                role: "user",
+                content:
+                  "[시스템 안내 — 200K 자동 문맥 압축 후 이어하기] 진행 중 컨텍스트가 200K에 도달하여 이전 대화와 긴 추론을 자동 요약·압축했습니다. 위 요약과 원래 요청을 바탕으로 중복 추론을 줄이고 남은 작업을 바로 이어서 완료해 주세요.",
+              });
+              if (state.activeSessionId === sessionId) updateContextMeterUI();
+              continue;
+            }
+            throw streamErr;
+          }
+          throw streamErr;
+        }
 
         if (streamError) {
           // Defensive Auto-Compact on context length overflow
@@ -6420,6 +6518,7 @@
             setRunStatus("컨텍스트 초과 감지 → 자동 압축 후 재시도 중...");
             const ok = await runCompactChat("", true, session, { signal: sRun.abortController.signal });
             if (ok) {
+              sRun.compactedThoughtCount = sRun.thoughts.length;
               sessionMessages.push({ role: "user", content: promptText });
               continue;
             }
@@ -6726,6 +6825,31 @@
           }
           if (state.activeSessionId === sessionId) {
             updateContextMeterUI();
+          }
+          // Mid-flight between-hop Auto-Compact when tool results + CoT push context >= 200K
+          if (
+            state.autoCompact &&
+            sRun.midFlightCompactCount < 2 &&
+            estimateCurrentContextTokens(session) >= AUTO_COMPACT_TOKENS
+          ) {
+            sRun.midFlightCompactCount += 1;
+            setRunStatus("컨텍스트 200K 도달 → 자동 문맥 압축 후 다음 단계 이어가는 중...");
+            const ok = await runCompactChat(
+              "방금 실행한 툴 결과, 확인된 파일/수치, 남은 작업 단계를 반드시 보존하세요.",
+              true,
+              session,
+              { signal: sRun.abortController.signal }
+            );
+            if (ok) {
+              sRun.liveReasoning = "";
+              sRun.compactedThoughtCount = sRun.thoughts.length;
+              sessionMessages.push({
+                role: "user",
+                content:
+                  "[시스템 안내 — 200K 자동 문맥 압축 후 이어하기] 툴 실행 중 컨텍스트가 200K에 도달하여 이전 맥락을 자동 요약·압축했습니다. 위 요약을 바탕으로 남은 작업을 바로 이어서 진행해 주세요.",
+              });
+              if (state.activeSessionId === sessionId) updateContextMeterUI();
+            }
           }
           continue;
         }

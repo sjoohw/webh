@@ -171,7 +171,7 @@ class Settings:
 
     # Local harness custom URL scheme (configurable by target system)
     agent_scheme: str = field(default_factory=lambda: os.getenv("AGENT_SCHEME", "myagent").strip())
-    agent_version: str = field(default_factory=lambda: os.getenv("AGENT_VERSION", "1.6.4").strip())
+    agent_version: str = field(default_factory=lambda: os.getenv("AGENT_VERSION", "1.6.5").strip())
     web_ui_version: str = field(default_factory=lambda: os.getenv("WEB_UI_VERSION", WEB_UI_VERSION).strip() or WEB_UI_VERSION)
     git_commit: str = field(default_factory=_detect_git_short_sha)
     # Local stdio MCP servers launched by the Go agent under the user's OS account
@@ -199,6 +199,12 @@ class Settings:
             os.getenv("SERVER_SKILLS_DIR")
             or os.getenv("DEFAULT_SKILLS_DIR")
             or str(Path(__file__).resolve().parent.parent / "skills")
+        )
+    )
+    server_agents_md_path: Path = field(
+        default_factory=lambda: Path(
+            os.getenv("SERVER_AGENTS_MD_PATH")
+            or str(Path(__file__).resolve().parent / "prompts" / "AGENTS.md")
         )
     )
     server_public_url: str = field(

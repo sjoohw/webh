@@ -379,3 +379,53 @@ func TestSessionStateStorageAndDiskSpace(t *testing.T) {
 		t.Fatalf("expected corrupted=true, got %v", corruptRes)
 	}
 }
+
+func TestPersonalAgentsMdSaveLoadDelete(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	initRes, err := loadPersonalAgentsMd()
+	if err != nil {
+		t.Fatalf("loadPersonalAgentsMd failed: %v", err)
+	}
+	if initRes["exists"] != false || initRes["content"] != "" {
+		t.Fatalf("expected empty initial AGENTS.md, got %v", initRes)
+	}
+
+	body := "# 내 작업 지침\n- 모든 표에 단위 명시\n"
+	saved, err := savePersonalAgentsMd(body)
+	if err != nil {
+		t.Fatalf("savePersonalAgentsMd failed: %v", err)
+	}
+	if saved["exists"] != true || saved["content"] != body {
+		t.Fatalf("unexpected save result: %v", saved)
+	}
+
+	loaded, err := loadPersonalAgentsMd()
+	if err != nil {
+		t.Fatalf("loadPersonalAgentsMd after save failed: %v", err)
+	}
+	if loaded["content"] != body {
+		t.Fatalf("expected %q, got %v", body, loaded["content"])
+	}
+
+	// Ensure AGENTS.md does NOT appear in local skills list!
+	skills, err := listLocalSkillMeta()
+	if err != nil {
+		t.Fatalf("listLocalSkillMeta failed: %v", err)
+	}
+	for _, sk := range skills {
+		if strings.EqualFold(sk.Slug, "agents") || strings.EqualFold(sk.Slug, "agents.md") {
+			t.Fatalf("AGENTS.md must not appear in local skills: %+v", sk)
+		}
+	}
+
+	// Clearing content removes file cleanly
+	cleared, err := savePersonalAgentsMd("   ")
+	if err != nil {
+		t.Fatalf("clearing AGENTS.md failed: %v", err)
+	}
+	if cleared["exists"] != false {
+		t.Fatalf("expected exists=false after clearing, got %v", cleared)
+	}
+}

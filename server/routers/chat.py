@@ -9,6 +9,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from server.agents_md import load_server_agents_md, sanitize_user_agents_md
 from server.chat_runs import ChatRunManager
 from server.config import Settings
 from server.db import SkillDB, extract_query_terms, score_text_against_terms
@@ -364,6 +365,7 @@ class ChatTurnRequest(BaseModel):
     knox_id: str = ""
     model: str = ""
     response_style: str = "fluent"
+    user_agents_md: str = ""
     local_skills: List[LocalSkillMeta] = Field(default_factory=list)
     disabled_default_skills: List[str] = Field(default_factory=list)
     enabled_default_skills: Optional[List[str]] = None
@@ -372,6 +374,7 @@ class ChatTurnRequest(BaseModel):
     harness_connected: bool = False
     plan_mode: bool = False
     response_style: str = "fluent"
+    user_agents_md: str = ""
 
 
 class CompactRequest(BaseModel):
@@ -380,6 +383,7 @@ class CompactRequest(BaseModel):
     knox_id: str = ""
     model: str = ""
     response_style: str = "fluent"
+    user_agents_md: str = ""
 
 
 class BtwRequest(BaseModel):
@@ -390,6 +394,7 @@ class BtwRequest(BaseModel):
     knox_id: str = ""
     model: str = ""
     response_style: str = "fluent"
+    user_agents_md: str = ""
 
 
 def _estimate_tokens_str(text: str) -> int:
@@ -579,6 +584,7 @@ def _build_system_prompt(
     active_defaults: Optional[List[Dict[str, Any]]] = None,
     db: Optional[SkillDB] = None,
     default_skills_dir: Optional[Any] = None,
+    server_agents_md_path: Optional[Any] = None,
 ) -> str:
     lines = [
         "당신은 DVC/SRAM2 HSPICE 및 사내 엔지니어링 워크플로우를 지원하는 LLM 에이전트입니다.",
@@ -741,6 +747,16 @@ def _build_system_prompt(
             "- 수정할 파일·옵션·실행할 코너/검증 단계를 번호 매긴 명확한 실행 계획으로 제시해 사용자 승인을 받으세요."
         )
 
+    server_agents = load_server_agents_md(server_agents_md_path)
+    if server_agents:
+        lines.append("\n## 팀 공용 상시 지침 (Server AGENTS.md)")
+        lines.append(server_agents)
+
+    personal_agents = sanitize_user_agents_md(payload.user_agents_md)
+    if personal_agents:
+        lines.append("\n## 사용자 개인 상시 지침 (Personal AGENTS.md)")
+        lines.append(personal_agents)
+
     style_prompt = get_response_style_prompt(payload.response_style, default_skills_dir=default_skills_dir)
     if style_prompt:
         lines.append("\n" + style_prompt)
@@ -902,6 +918,7 @@ def chat_context_info(
         active_defaults=active_defaults,
         db=db,
         default_skills_dir=settings.default_skills_dir,
+        server_agents_md_path=settings.server_agents_md_path,
     )
     active_tools = _build_active_tools(payload, active_defaults=active_defaults)
     return _compute_context_breakdown(sys_prompt, active_tools, payload.messages)
@@ -999,12 +1016,21 @@ async def chat_btw(
     knox_id = (payload.knox_id or x_knox_id or "").strip()
     extra_headers = _user_llm_headers(llm, knox_id)
 
-    btw_sys = (
+    btw_parts = [
         "당신은 SPICEmate의 사이드 질문(/btw) 도우미입니다.\n"
         "사용자가 메인 작업을 방해하지 않고 잠시 궁금한 점을 물었습니다.\n"
-        "툴 실행 없이 현재까지의 대화 맥락과 전문 지식만으로 핵심만 간결하고 명확하게 답변하세요.\n\n"
-        + get_response_style_prompt(payload.response_style, default_skills_dir=request.app.state.settings.default_skills_dir)
+        "툴 실행 없이 현재까지의 대화 맥락과 전문 지식만으로 핵심만 간결하고 명확하게 답변하세요."
+    ]
+    srv_agents = load_server_agents_md(request.app.state.settings.server_agents_md_path)
+    if srv_agents:
+        btw_parts.append(f"## 팀 공용 상시 지침 (Server AGENTS.md)\n{srv_agents}")
+    usr_agents = sanitize_user_agents_md(payload.user_agents_md)
+    if usr_agents:
+        btw_parts.append(f"## 사용자 개인 상시 지침 (Personal AGENTS.md)\n{usr_agents}")
+    btw_parts.append(
+        get_response_style_prompt(payload.response_style, default_skills_dir=request.app.state.settings.default_skills_dir)
     )
+    btw_sys = "\n\n".join(btw_parts)
     # Only pass text turns (strip tool_calls/tool noise to keep /btw fast and clean)
     clean_history: List[Dict[str, Any]] = []
     for m in payload.messages[-24:]:
@@ -1065,6 +1091,7 @@ async def chat_turn(
             active_defaults=active_defaults,
             db=db,
             default_skills_dir=settings.default_skills_dir,
+            server_agents_md_path=settings.server_agents_md_path,
         ),
     }
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
@@ -1179,6 +1206,7 @@ async def chat_stream(
             active_defaults=active_defaults,
             db=db,
             default_skills_dir=settings.default_skills_dir,
+            server_agents_md_path=settings.server_agents_md_path,
         ),
     }
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
@@ -1376,6 +1404,7 @@ async def _execute_background_chat_hop(
             active_defaults=active_defaults,
             db=db,
             default_skills_dir=settings.default_skills_dir,
+            server_agents_md_path=settings.server_agents_md_path,
         ),
     }
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)

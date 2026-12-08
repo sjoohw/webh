@@ -17,6 +17,8 @@ class HarnessRelay {
     this.requestedWorkspacePath = "";
     this.workspaceWarning = "";
     this.userConfig = { knox_id: "", default_workspace: "", path: "" };
+    this.personalAgentsMd = "";
+    this.personalAgentsMdPath = "";
     this.localSkills = [];
     this.mcpTools = [];
     this.mcpServers = [];
@@ -148,6 +150,8 @@ class HarnessRelay {
         workspacePath: this.workspacePath,
         workspaceWarning: this.workspaceWarning,
         userConfig: this.userConfig,
+        personalAgentsMd: this.personalAgentsMd,
+        personalAgentsMdPath: this.personalAgentsMdPath,
         localSkills: this.localSkills,
         mcpTools: this.mcpTools,
         mcpServers: this.mcpServers,
@@ -310,6 +314,8 @@ class HarnessRelay {
           this.requestedWorkspacePath = workspacePath || this.workspacePath;
           this.workspaceWarning = ready.workspace_warning || "";
           this.userConfig = ready.user_config || { knox_id: "", default_workspace: "", path: "" };
+          this.personalAgentsMd = typeof ready.agents_md?.content === "string" ? ready.agents_md.content : "";
+          this.personalAgentsMdPath = ready.agents_md?.path || "";
           this.localSkills = ready.local_skills || [];
           this._saveSession(port, token);
           this._startHeartbeat();
@@ -854,6 +860,38 @@ class HarnessRelay {
     } catch (err) {
       if (err && /알 수 없는 메서드:\s*storage\.disk_space/i.test(String(err.message || ""))) {
         return { unsupported: true };
+      }
+      throw err;
+    }
+  }
+
+  async getPersonalAgentsMd() {
+    if (!this.connected) return { unsupported: true, exists: false, content: "" };
+    try {
+      const res = await this.call("agents_md.get", {});
+      this.personalAgentsMd = typeof res?.content === "string" ? res.content : "";
+      if (res?.path) this.personalAgentsMdPath = res.path;
+      return res;
+    } catch (err) {
+      if (err && /알 수 없는 메서드:\s*agents_md\.get/i.test(String(err.message || ""))) {
+        return { unsupported: true, exists: false, content: "" };
+      }
+      throw err;
+    }
+  }
+
+  async savePersonalAgentsMd(content = "") {
+    if (!this.connected) {
+      throw new Error("로컬 에이전트가 연결되어 있어야 개인 AGENTS.md를 저장할 수 있습니다.");
+    }
+    try {
+      const res = await this.call("agents_md.save", { content: String(content || "") });
+      this.personalAgentsMd = typeof res?.content === "string" ? res.content : "";
+      if (res?.path) this.personalAgentsMdPath = res.path;
+      return res;
+    } catch (err) {
+      if (err && /알 수 없는 메서드:\s*agents_md\.save/i.test(String(err.message || ""))) {
+        throw new Error("개인 AGENTS.md 저장은 로컬 에이전트 v1.6.5 이상이 필요합니다. 페이지를 새로고침해 자동 업데이트해 주세요.");
       }
       throw err;
     }

@@ -2158,6 +2158,94 @@ class TestWebHarnessPlatform(unittest.TestCase):
         c_after = self.client.get("/api/config", headers={"X-Knox-Id": "alice.kim", "X-Agent-User": "bob"}).json()
         self.assertEqual(c_after["knox_conflict_owner"], "")
 
+    def test_server_and_personal_agents_md_hidden_from_skills_and_injected(self):
+        srv_md = Path(self.tmpdir.name) / "SERVER_AGENTS.md"
+        # 1) Comment-only AGENTS.md injects nothing
+        srv_md.write_text("<!-- only comment -->\n", encoding="utf-8")
+        cfg = Settings(
+            db_path=Path(self.tmpdir.name) / "agents_test.db",
+            llm_base_url="http://mock-llm.local/v1",
+            llm_model="mock-model",
+            agent_scheme="myagent",
+            server_agents_md_path=srv_md,
+        )
+        app = create_app(cfg)
+        fake = FakeLLMClient()
+        app.state.llm = fake
+        client = TestClient(app)
+
+        fake.scripted_responses = [{"role": "assistant", "content": "ok"}]
+        self.assertEqual(
+            client.post("/api/chat/turn", json={"messages": [{"role": "user", "content": "안녕"}]}).status_code,
+            200,
+        )
+        sys_empty = fake.calls[-1]["messages"][0]["content"]
+        self.assertNotIn("Server AGENTS.md", sys_empty)
+        self.assertNotIn("Personal AGENTS.md", sys_empty)
+
+        # 2) Updating SERVER_AGENTS.md dynamically takes effect immediately (no restart) & stays hidden from Hub/defaults
+        srv_md.write_text("<!-- header -->\n항상 코너(TT/FF/SS)를 표 첫 열에 명시하세요.\n", encoding="utf-8")
+        fake.scripted_responses = [{"role": "assistant", "content": "ok"}]
+        self.assertEqual(
+            client.post(
+                "/api/chat/turn",
+                json={
+                    "messages": [{"role": "user", "content": "결과 표 정리"}],
+                    "user_agents_md": "내 플롯에는 항상 mV 단위를 써주세요.",
+                },
+            ).status_code,
+            200,
+        )
+        sys_both = fake.calls[-1]["messages"][0]["content"]
+        self.assertIn("팀 공용 상시 지침 (Server AGENTS.md)", sys_both)
+        self.assertIn("항상 코너(TT/FF/SS)를 표 첫 열에 명시하세요.", sys_both)
+        self.assertIn("사용자 개인 상시 지침 (Personal AGENTS.md)", sys_both)
+        self.assertIn("내 플롯에는 항상 mV 단위를 써주세요.", sys_both)
+
+        # Must NEVER leak into Skill Hub or Default skills list
+        hub_items = client.get("/api/skills").json()["items"]
+        def_items = client.get("/api/skills/defaults").json()["items"]
+        self.assertFalse(any("agents" in str(it.get("slug", "")).lower() for it in hub_items))
+        self.assertFalse(any("agents" in str(it.get("slug", "")).lower() for it in def_items))
+
+        # 3) /api/chat/btw also includes both Server & Personal AGENTS.md
+        fake.scripted_responses = [{"role": "assistant", "content": "ok"}]
+        self.assertEqual(
+            client.post(
+                "/api/chat/btw",
+                json={
+                    "messages": [],
+                    "question": "단위 뭐야?",
+                    "user_agents_md": "내 플롯에는 항상 mV 단위를 써주세요.",
+                },
+            ).status_code,
+            200,
+        )
+        btw_sys = fake.calls[-1]["messages"][0]["content"]
+        self.assertIn("항상 코너(TT/FF/SS)를 표 첫 열에 명시하세요.", btw_sys)
+        self.assertIn("내 플롯에는 항상 mV 단위를 써주세요.", btw_sys)
+
+        # 4) Default skills memory cache: chat/normal GET uses cache; ?refresh=1 rescans newly added skill
+        def_dir = Path(self.tmpdir.name) / "cached_skills"
+        (def_dir / "Default").mkdir(parents=True, exist_ok=True)
+        (def_dir / "Default" / "first-skill.md").write_text("---\nname: first-skill\ntitle: First\n---\nbody\n", encoding="utf-8")
+        cfg_c = Settings(
+            db_path=Path(self.tmpdir.name) / "cache_test.db",
+            llm_base_url="http://mock-llm.local/v1",
+            llm_model="mock-model",
+            agent_scheme="myagent",
+            default_skills_dir=def_dir,
+        )
+        c_client = TestClient(create_app(cfg_c))
+        self.assertEqual([s["slug"] for s in c_client.get("/api/skills/defaults").json()["items"]], ["first-skill"])
+        # Add second skill on disk -> cached GET still returns 1 item (0 disk I/O), ?refresh=1 rescans to 2 items!
+        (def_dir / "Default" / "second-skill.md").write_text("---\nname: second-skill\ntitle: Second\n---\nbody\n", encoding="utf-8")
+        self.assertEqual([s["slug"] for s in c_client.get("/api/skills/defaults").json()["items"]], ["first-skill"])
+        self.assertEqual(
+            [s["slug"] for s in c_client.get("/api/skills/defaults?refresh=1").json()["items"]],
+            ["first-skill", "second-skill"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

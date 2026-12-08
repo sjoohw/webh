@@ -21,6 +21,7 @@
   const STORAGE_LOCAL_SKILL_VERS = "spicemate_local_skill_vers_v1";
   const STORAGE_THOUGHT_MODE = "spicemate_thought_mode_v1";
   const STORAGE_RESPONSE_STYLE = "spicemate_response_style_v1";
+  const STORAGE_PERSONAL_AGENTS_MD = "spicemate_personal_agents_md_v1";
   const STORAGE_NOTIFY = "spicemate_job_notify_v1";
   const STORAGE_WATCHED_JOB_ALERTS = "spicemate_watched_job_alerts_v1";
   const STORAGE_ACTIVE_RUN = "spicemate_active_run_v1";
@@ -110,6 +111,8 @@
     pendingSettingsThoughtMode: "summary",
     responseStyle: "fluent",
     pendingSettingsResponseStyle: "fluent",
+    personalAgentsMd: "",
+    personalAgentsMdPath: "",
     isAdmin: false,
     adminAccessReport: null,
     knoxConflictOwner: "",
@@ -952,6 +955,159 @@
     }
   }
 
+  function loadPersonalAgentsMdLocal() {
+    try {
+      state.personalAgentsMd = localStorage.getItem(STORAGE_PERSONAL_AGENTS_MD) || "";
+    } catch (_) {
+      state.personalAgentsMd = "";
+    }
+  }
+
+  function savePersonalAgentsMdLocal(text) {
+    state.personalAgentsMd = String(text || "");
+    try {
+      if (state.personalAgentsMd.trim()) {
+        localStorage.setItem(STORAGE_PERSONAL_AGENTS_MD, state.personalAgentsMd);
+      } else {
+        localStorage.removeItem(STORAGE_PERSONAL_AGENTS_MD);
+      }
+    } catch (_) {}
+  }
+
+  function renderSettingsAgentsMdStatus() {
+    const badge = $("cfgAgentsMdStatus");
+    const pathHint = $("cfgAgentsMdPathHint");
+    const text = (state.personalAgentsMd || "").trim();
+    if (badge) {
+      badge.classList.remove("is-ok", "is-low", "is-critical", "is-unknown");
+      if (text) {
+        badge.classList.add("is-ok");
+        badge.textContent = `적용 중 · ${text.length.toLocaleString()}자`;
+      } else {
+        badge.classList.add("is-unknown");
+        badge.textContent = "미작성";
+      }
+    }
+    if (pathHint) {
+      const p = state.personalAgentsMdPath || "~/.agent-harness/AGENTS.md";
+      pathHint.innerHTML = `<code>${escapeHtml(p)}</code>`;
+    }
+  }
+
+  function updateAgentsMdCharCount() {
+    const el = $("agentsMdCharCount");
+    const ta = $("agentsMdTextarea");
+    if (!el || !ta) return;
+    const len = ta.value.length;
+    el.textContent = `${len.toLocaleString()} / 16,000자`;
+  }
+
+  function setAgentsMdError(msg = "") {
+    const el = $("agentsMdError");
+    if (!el) return;
+    if (msg) {
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    } else {
+      el.textContent = "";
+      el.classList.add("hidden");
+    }
+  }
+
+  async function openPersonalAgentsMdModal() {
+    setAgentsMdError("");
+    const ta = $("agentsMdTextarea");
+    const meta = $("agentsMdFilePathMeta");
+    if (relay.connected) {
+      try {
+        const res = await relay.getPersonalAgentsMd();
+        if (res && !res.unsupported) {
+          state.personalAgentsMd = typeof res.content === "string" ? res.content : "";
+          if (res.path) state.personalAgentsMdPath = res.path;
+          savePersonalAgentsMdLocal(state.personalAgentsMd);
+          renderSettingsAgentsMdStatus();
+        }
+      } catch (e) {
+        setAgentsMdError(e.message || "개인 AGENTS.md 불러오기 실패");
+      }
+    }
+    if (ta) ta.value = state.personalAgentsMd || "";
+    if (meta) {
+      const p = state.personalAgentsMdPath || "~/.agent-harness/AGENTS.md";
+      meta.innerHTML = `로컬 파일: <code>${escapeHtml(p)}</code> (스킬 목록에 노출되지 않으며 매 턴 자동 주입)`;
+    }
+    updateAgentsMdCharCount();
+    openModal("agentsMdModal");
+    setTimeout(() => ta?.focus(), 40);
+  }
+
+  async function savePersonalAgentsMdFromModal() {
+    const ta = $("agentsMdTextarea");
+    const btn = $("saveAgentsMdBtn");
+    const content = ta ? ta.value : "";
+    setAgentsMdError("");
+
+    if (content.length > 16000) {
+      setAgentsMdError("개인 AGENTS.md는 최대 16,000자까지 작성할 수 있습니다.");
+      return;
+    }
+
+    if (relay.connected) {
+      if (btn) btn.disabled = true;
+      try {
+        const res = await relay.savePersonalAgentsMd(content);
+        state.personalAgentsMd = typeof res?.content === "string" ? res.content : content;
+        if (res?.path) state.personalAgentsMdPath = res.path;
+        savePersonalAgentsMdLocal(state.personalAgentsMd);
+        renderSettingsAgentsMdStatus();
+        closeModal("agentsMdModal");
+        showToast(
+          state.personalAgentsMd.trim()
+            ? `개인 AGENTS.md를 저장했습니다 (${state.personalAgentsMdPath || "~/.agent-harness/AGENTS.md"})`
+            : "개인 AGENTS.md를 비웠습니다."
+        );
+      } catch (e) {
+        const msg = e.message || "개인 AGENTS.md 저장 실패";
+        setAgentsMdError(msg);
+        if (window.HarnessRelay && window.HarnessRelay.isDiskFullErrorMessage(msg)) {
+          showStorageAlertBanner(msg, { critical: true, forceShow: true });
+        }
+        showToast(msg, true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+      return;
+    }
+
+    // Offline fallback: keep in browser until agent connects
+    savePersonalAgentsMdLocal(content);
+    renderSettingsAgentsMdStatus();
+    closeModal("agentsMdModal");
+    showToast("임시 저장됨 (로컬 에이전트 연결 시 ~/.agent-harness/AGENTS.md에 저장해 주세요)");
+  }
+
+  async function syncPersonalAgentsMdWithHarness(info) {
+    if (!relay.connected) return;
+    if (typeof info?.personalAgentsMd === "string" && info?.personalAgentsMdPath) {
+      state.personalAgentsMdPath = info.personalAgentsMdPath;
+      if (info.personalAgentsMd.trim() || !state.personalAgentsMd.trim()) {
+        savePersonalAgentsMdLocal(info.personalAgentsMd);
+      }
+      renderSettingsAgentsMdStatus();
+      return;
+    }
+    try {
+      const res = await relay.getPersonalAgentsMd();
+      if (res && !res.unsupported) {
+        if (res.path) state.personalAgentsMdPath = res.path;
+        if (res.exists || !state.personalAgentsMd.trim()) {
+          savePersonalAgentsMdLocal(res.content || "");
+        }
+        renderSettingsAgentsMdStatus();
+      }
+    } catch (_) {}
+  }
+
   function openSettingsModal(isFirstUse = false, { focusStorage = false } = {}) {
     $("settingsModalTitle").textContent = isFirstUse
       ? "처음 사용 설정 안내 (Notice)"
@@ -964,6 +1120,7 @@
     setSettingsStorageError("");
     renderSettingsThoughtModeUI(state.thoughtMode);
     renderSettingsResponseStyleUI(state.responseStyle);
+    renderSettingsAgentsMdStatus();
     $("settingsInstallSection").classList.toggle("hidden", relay.connected);
     $("settingsConnectStatus").textContent = relay.connected
       ? `연결됨 (${relay.userId})`
@@ -3432,7 +3589,10 @@
         syncPersonalConfigWithHarness(info.userConfig).then(async () => {
           const check = await refreshAdminVisibility({ checkConflict: true });
           if (check?.blacklisted) return;
-          await syncWorkspacesWithLocalDisk();
+          await Promise.all([
+            syncWorkspacesWithLocalDisk(),
+            syncPersonalAgentsMdWithHarness(info),
+          ]);
         });
         syncLocalMCPServers();
         sendPresencePing();
@@ -3584,9 +3744,10 @@
     if (el) el.textContent = String(enabledDefaults + localCount);
   }
 
-  async function loadDefaultSkills() {
+  async function loadDefaultSkills(refreshMode = "") {
     try {
-      const res = await fetch("/api/skills/defaults", { headers: apiHeaders() });
+      const qs = refreshMode ? `?refresh=${encodeURIComponent(refreshMode)}` : "";
+      const res = await fetch(`/api/skills/defaults${qs}`, { headers: apiHeaders() });
       if (!res.ok) return;
       const data = await res.json();
       state.defaultSkills = Array.isArray(data.items) ? data.items : [];
@@ -4835,6 +4996,7 @@
           harness_connected: relay.connected,
           plan_mode: state.planMode,
           response_style: state.responseStyle,
+          user_agents_md: state.personalAgentsMd || "",
         }),
       });
       if (!res.ok) throw new Error("컨텍스트 조회 실패");
@@ -4922,6 +5084,7 @@
           knox_id: state.userConfig.knox_id || "",
           model: $("modelSelect") ? $("modelSelect").value : "",
           response_style: state.responseStyle,
+          user_agents_md: state.personalAgentsMd || "",
         }),
       };
       if (opts.signal) fetchOpts.signal = opts.signal;
@@ -4998,6 +5161,7 @@
           knox_id: state.userConfig.knox_id || "",
           model: $("modelSelect") ? $("modelSelect").value : "",
           response_style: state.responseStyle,
+          user_agents_md: state.personalAgentsMd || "",
         }),
       });
       if (!res.ok) {
@@ -7163,6 +7327,7 @@
               harness_connected: relay.connected,
               plan_mode: state.planMode,
               response_style: state.responseStyle,
+              user_agents_md: state.personalAgentsMd || "",
             }),
           });
           activeExplicit = null;
@@ -9512,6 +9677,17 @@
     $("relaunchAgentBtn").onclick = () => relaunchLocalAgentFresh();
   }
   $("saveSettingsBtn").onclick = saveSettingsFromModal;
+  $("openAgentsMdBtn")?.addEventListener("click", openPersonalAgentsMdModal);
+  $("saveAgentsMdBtn")?.addEventListener("click", savePersonalAgentsMdFromModal);
+  $("clearAgentsMdBtn")?.addEventListener("click", () => {
+    const ta = $("agentsMdTextarea");
+    if (ta) {
+      ta.value = "";
+      updateAgentsMdCharCount();
+      ta.focus();
+    }
+  });
+  $("agentsMdTextarea")?.addEventListener("input", updateAgentsMdCharCount);
   $("cfgCheckDiskSpaceBtn")?.addEventListener("click", () => checkSettingsSessionDiskSpace());
   $("cfgSessionStorageDir")?.addEventListener("blur", () => {
     if (relay.connected) checkSettingsSessionDiskSpace();
@@ -9590,7 +9766,7 @@
       relay.refreshLocalSkills().then(() => hydrateLocalSkillCategories()).catch(() => {});
     }
   };
-  $("refreshDefaultSkillsBtn").onclick = loadDefaultSkills;
+  $("refreshDefaultSkillsBtn").onclick = () => loadDefaultSkills("1");
   $("toggleAllSkillCatsBtn").onclick = toggleAllSkillCategories;
   $("defaultSkillSearchInput").addEventListener("input", (e) => {
     state.defaultSkillSearch = e.target.value;
@@ -10148,6 +10324,7 @@
     loadPowerPreferences();
     loadThoughtMode();
   loadResponseStyle();
+  loadPersonalAgentsMdLocal();
     loadJobNotifications();
     loadWatchedJobAlerts();
     loadWorkspacesState();
@@ -10162,8 +10339,33 @@
     }
     renderWorkspaceTree();
 
+  function scheduleMidnightRefresh() {
+    if (state._midnightTimer) clearTimeout(state._midnightTimer);
+    const now = new Date();
+    const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 5, 0);
+    const delayMs = Math.max(5000, nextMidnight.getTime() - now.getTime());
+    state._midnightTimer = setTimeout(async () => {
+      const isBusy =
+        hasAnySessionRunning() ||
+        Boolean(state.nightRun && state.nightRun.active) ||
+        Boolean(($("chatInput")?.value || "").trim());
+      if (!isBusy) {
+        // Safe full-page refresh at midnight when idle (picks up new Default skills, UI updates, agent version)
+        window.location.reload();
+        return;
+      }
+      // If night-run / active generation / user typing is in progress, silently refresh skills without interrupting!
+      await loadDefaultSkills("page");
+      if (relay.connected) {
+        relay.refreshLocalSkills().catch(() => {});
+      }
+      scheduleMidnightRefresh();
+    }, delayMs);
+  }
+
     await loadConfig();
-    await Promise.all([loadDefaultSkills(), loadTop5(), loadHubSkills(), loadHubCategories(), loadHubTags()]);
+    await Promise.all([loadDefaultSkills("page"), loadTop5(), loadHubSkills(), loadHubCategories(), loadHubTags()]);
+    scheduleMidnightRefresh();
 
     const initialWsPath = activeWs?.path || state.userConfig.default_workspace || "";
     let connected = await relay.tryReconnectStored(initialWsPath);

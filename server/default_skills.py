@@ -21,12 +21,19 @@ Backward compatibility:
 from __future__ import annotations
 
 import base64
+from datetime import date
 import posixpath
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from server.response_styles import is_response_style_managed_slug
+
+_CATALOG_CACHE_LOCK = threading.Lock()
+# resolved_dir -> {"day": "YYYY-MM-DD", "scanned_at": monotonic, "skills": [...], "categories": [...]}
+_CATALOG_CACHE: Dict[str, Dict[str, Any]] = {}
 
 DEFAULT_CATEGORY = "Default"
 _IGNORED_ROOT_FILES = {"readme.md"}
@@ -227,16 +234,42 @@ def _scan_skills_in_dir(
             )
 
 
-def list_default_skill_catalog(base_dir: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Return (skills, categories) dynamically scanned from DEFAULT_SKILLS_DIR.
+def invalidate_default_skill_cache(base_dir: Optional[Path] = None) -> None:
+    with _CATALOG_CACHE_LOCK:
+        if base_dir is None:
+            _CATALOG_CACHE.clear()
+        else:
+            key = str(Path(base_dir).resolve())
+            _CATALOG_CACHE.pop(key, None)
 
-    - Root-level .md or <slug>/SKILL.md -> category "Default" (backward compatible)
-    - Subdirectory named Default/ -> category "Default" (default_enabled=True)
-    - Any other subdirectory without direct SKILL.md -> Tech category (default_enabled=False)
+
+def list_default_skill_catalog(
+    base_dir: Path,
+    *,
+    force_refresh: bool = False,
+    min_refresh_interval_sec: float = 0.0,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Return (skills, categories) from DEFAULT_SKILLS_DIR using an in-memory cache.
+
+    - Normal chat turns hit memory cache (0 disk/NFS I/O).
+    - Automatically rescans once per day when date rolls over (midnight).
+    - Page load / manual refresh passes force_refresh=True (with optional storm cooldown).
     """
     root = Path(base_dir)
     if not root.exists() or not root.is_dir():
         return [], []
+
+    cache_key = str(root.resolve())
+    today = date.today().isoformat()
+    now = time.monotonic()
+
+    with _CATALOG_CACHE_LOCK:
+        cached = _CATALOG_CACHE.get(cache_key)
+        if cached is not None and cached["day"] == today:
+            if not force_refresh:
+                return list(cached["skills"]), list(cached["categories"])
+            if min_refresh_interval_sec > 0 and (now - cached["scanned_at"]) < min_refresh_interval_sec:
+                return list(cached["skills"]), list(cached["categories"])
 
     by_key: Dict[str, Dict[str, Any]] = {}
     dir_keys: Dict[str, bool] = {}
@@ -336,7 +369,14 @@ def list_default_skill_catalog(base_dir: Path) -> Tuple[List[Dict[str, Any]], Li
             key=lambda c: (0 if _is_default_category(c) else 1, c.lower()),
         )
     ]
-    return skills, categories
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_CACHE[cache_key] = {
+            "day": today,
+            "scanned_at": time.monotonic(),
+            "skills": skills,
+            "categories": categories,
+        }
+    return list(skills), list(categories)
 
 
 def list_default_skills(base_dir: Path) -> List[Dict[str, Any]]:

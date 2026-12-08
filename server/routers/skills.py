@@ -510,10 +510,28 @@ def find_similar_skills(
 
 
 @router.get("/defaults")
-def get_default_skills(request: Request) -> Dict[str, Any]:
-    """List server-managed categorized skills (Default ON + Tech categories)."""
+def get_default_skills(
+    request: Request,
+    refresh: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    """List server-managed categorized skills (Default ON + Tech categories).
+
+    - refresh=page: rescan on page load with 3s cooldown to prevent thundering herd
+    - refresh=1 / true: immediate rescan (manual refresh button)
+    - omitted: serve from server memory cache (auto-invalidates at midnight)
+    """
     settings = _get_settings(request)
-    items, categories = list_default_skill_catalog(settings.default_skills_dir)
+    r_val = str(refresh or "").strip().lower()
+    if r_val in ("1", "true", "force"):
+        items, categories = list_default_skill_catalog(settings.default_skills_dir, force_refresh=True)
+    elif r_val == "page":
+        items, categories = list_default_skill_catalog(
+            settings.default_skills_dir,
+            force_refresh=True,
+            min_refresh_interval_sec=3.0,
+        )
+    else:
+        items, categories = list_default_skill_catalog(settings.default_skills_dir)
     return {"items": items, "categories": categories, "count": len(items)}
 
 

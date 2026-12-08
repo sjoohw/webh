@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-const agentVersion = "1.6.4"
+const agentVersion = "1.6.5"
 
 type rpcRequest struct {
 	ID     string         `json:"id"`
@@ -328,6 +328,7 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 			skills, _ := listLocalSkillMeta()
 			userCfg, cfgPath, _ := loadUserConfig()
+			agentsMdInfo, _ := loadPersonalAgentsMd()
 			result := map[string]any{
 				"user_id":        username,
 				"hostname":       hostname,
@@ -335,6 +336,7 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 				"version":        agentVersion,
 				"local_skills":   skills,
 				"user_config":    buildUserConfigMap(userCfg, cfgPath),
+				"agents_md":      agentsMdInfo,
 			}
 			if workspaceWarning != "" {
 				result["workspace_warning"] = workspaceWarning
@@ -549,6 +551,10 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			res, callErr = saveSessionState(req.Params["data"], getStr(req.Params, "dir"))
 		case "storage.disk_space":
 			res, callErr = inspectStorageDiskSpace(getStr(req.Params, "dir"))
+		case "agents_md.get":
+			res, callErr = loadPersonalAgentsMd()
+		case "agents_md.save":
+			res, callErr = savePersonalAgentsMd(getStr(req.Params, "content"))
 		case "skill.list_meta":
 			skills, err := listLocalSkillMeta()
 			if err != nil {

@@ -526,8 +526,23 @@
           </div>
         </div>
 
-        <div id="settingsInstallSection" class="install-step">
+        <div class="install-step">
           <span class="step-num">05</span>
+          <div class="step-body">
+            <div class="step-title-row">
+              <div class="step-title">개인 상시 지침 (<code>AGENTS.md</code>)</div>
+              <span id="cfgAgentsMdStatus" class="disk-space-pill is-unknown">미작성</span>
+            </div>
+            <div class="connect-actions">
+              <button id="openAgentsMdBtn" type="button" class="btn btn-sm">AGENTS.md 수정</button>
+              <span id="cfgAgentsMdPathHint" class="field-hint"><code>~/.agent-harness/AGENTS.md</code></span>
+            </div>
+            <div class="field-hint">스킬 목록에는 표시되지 않으며, 작성한 지침이 본인 계정의 매 대화 턴에 자동으로 상시 주입됩니다.</div>
+          </div>
+        </div>
+
+        <div id="settingsInstallSection" class="install-step">
+          <span class="step-num">06</span>
           <div class="step-body">
             <div class="step-title">로컬 에이전트 1회 설치 (<code>sudo</code> 불필요)</div>
             <div class="code-copy-box">
@@ -629,6 +644,33 @@
       <div class="modal-footer">
         <button id="knoxConflictOpenSettingsBtn" type="button" class="btn btn-primary btn-sm">KNOX ID 다시 입력</button>
         <button type="button" class="btn btn-ghost btn-sm" data-close="knoxConflictModal">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Personal AGENTS.md Editor -->
+  <div id="agentsMdModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="agentsMdModalTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h2 id="agentsMdModalTitle">개인 상시 지침 (AGENTS.md)</h2>
+          <p id="agentsMdFilePathMeta" class="modal-sub">로컬 파일: <code>~/.agent-harness/AGENTS.md</code> (스킬 목록에 노출되지 않으며 매 턴 자동 주입)</p>
+        </div>
+        <button class="btn-icon modal-close" data-close="agentsMdModal" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <label class="form-row">
+          <span>내 상시 지침 내용 <span id="agentsMdCharCount" class="field-hint">0 / 16,000자</span></span>
+          <textarea id="agentsMdTextarea" rows="14" class="mono" placeholder="예:&#10;- 시뮬레이션 결과 표에는 항상 코너(TT/FF/SS)와 온도(°C)를 포함해 주세요.&#10;- 플롯 스크립트 작성 시 matplotlib Agg 백엔드를 사용하고 축 단위를 표기해 주세요.&#10;- 내 기본 작업 규칙을 자유롭게 적어두면 매 대화에 자동 반영됩니다."></textarea>
+        </label>
+        <div id="agentsMdError" class="add-ws-error hidden" role="alert"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="clearAgentsMdBtn" type="button" class="btn btn-ghost btn-sm" style="margin-right:auto;">내용 비우기</button>
+        <button type="button" class="btn btn-ghost" data-close="agentsMdModal">취소</button>
+        <button id="saveAgentsMdBtn" type="button" class="btn btn-primary">로컬 파일에 저장</button>
       </div>
     </div>
   </div>

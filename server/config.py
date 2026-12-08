@@ -119,6 +119,16 @@ def _parse_token_list(raw: str) -> List[str]:
     return out
 
 
+def _sanitize_env_script_path(raw: str) -> str:
+    """Allow only a single safe POSIX/Windows file path for LOCAL_ENV_SCRIPT."""
+    s = (raw or "").strip()
+    if not s or len(s) > 512:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9_./:@~+-]+", s):
+        return ""
+    return s
+
+
 def _parse_csv_set(raw: str) -> List[str]:
     out: List[str] = []
     seen = set()
@@ -253,6 +263,11 @@ class Settings:
         default_factory=lambda: _parse_token_list(
             os.getenv("JOB_MONITOR_FILTERS") or os.getenv("MONITORING_JOB_LIST") or ""
         )
+    )
+    # Optional LSF / EDA shell environment init script sourced by local agent & Jobs polling
+    # (e.g., /path/to/lsf/conf/profile.lsf). Never hardcode site-specific paths in repo.
+    local_env_script: str = field(
+        default_factory=lambda: _sanitize_env_script_path(os.getenv("LOCAL_ENV_SCRIPT", ""))
     )
 
     def model_endpoint(self, model_id: str = "") -> Tuple[str, str]:

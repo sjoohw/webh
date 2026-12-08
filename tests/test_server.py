@@ -1643,6 +1643,31 @@ class TestWebHarnessPlatform(unittest.TestCase):
         names = [tc["function"]["name"] for tc in body["local_tool_calls"]]
         self.assertEqual(names, ["update_task_plan", "ask_user_question"])
 
+    def test_local_env_script_config_and_launcher_hydration(self):
+        from server.config import _sanitize_env_script_path
+
+        # Path sanitizer rejects shell injection chars and accepts clean script paths
+        self.assertEqual(_sanitize_env_script_path("/opt/lsf/conf/profile.lsf"), "/opt/lsf/conf/profile.lsf")
+        self.assertEqual(_sanitize_env_script_path("/opt/lsf/profile.lsf; rm -rf /"), "")
+        self.assertEqual(_sanitize_env_script_path("$(whoami)"), "")
+
+        cfg = Settings(
+            db_path=Path(self.tmpdir.name) / "env_test.db",
+            llm_base_url="http://mock-llm.local/v1",
+            llm_model="mock-model",
+            agent_scheme="myagent",
+            local_env_script="/opt/lsf/conf/profile.lsf",
+        )
+        client = TestClient(create_app(cfg))
+        c_res = client.get("/api/config")
+        self.assertEqual(c_res.status_code, 200)
+        self.assertEqual(c_res.json()["local_env_script"], "/opt/lsf/conf/profile.lsf")
+
+        l_res = client.get("/launcher.sh")
+        self.assertEqual(l_res.status_code, 200)
+        self.assertIn('LOCAL_ENV_SCRIPT="/opt/lsf/conf/profile.lsf"', l_res.text)
+        self.assertIn("bjobs", l_res.text)
+
 
 if __name__ == "__main__":
     unittest.main()

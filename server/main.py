@@ -83,6 +83,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "skill_zip_max_files": cfg.skill_zip_max_files,
             "local_mcp_servers": cfg.local_mcp_servers,
             "job_monitor_filters": cfg.job_monitor_filters,
+            "local_env_script": cfg.local_env_script,
             "max_local_tool_hops": cfg.max_local_tool_hops,
             "max_server_tool_hops": cfg.max_server_tool_hops,
         }
@@ -99,6 +100,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         content = script_path.read_text(encoding="utf-8")
         content = content.replace("__SERVER_URL__", _public_url(request))
         content = content.replace("__AGENT_SCHEME__", cfg.agent_scheme)
+        content = content.replace("__LOCAL_ENV_SCRIPT__", cfg.local_env_script)
         return PlainTextResponse(content, media_type="text/x-shellscript")
 
     @app.get("/launcher.sh", response_class=PlainTextResponse)
@@ -109,6 +111,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         content = script_path.read_text(encoding="utf-8")
         content = content.replace("__SERVER_URL__", _public_url(request))
         content = content.replace("__AGENT_SCHEME__", cfg.agent_scheme)
+        content = content.replace("__LOCAL_ENV_SCRIPT__", cfg.local_env_script)
         return PlainTextResponse(content, media_type="text/x-shellscript")
 
     @app.get("/bin/agent")

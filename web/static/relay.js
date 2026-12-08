@@ -35,6 +35,7 @@ class HarnessRelay {
     this._wsOpening = false;
     this._imageCache = new Map();
     this._wsMutex = Promise.resolve();
+    this._schedulerEnvCache = null;
     this._storageKey = "spicemate_relay_session_v1";
 
     if (typeof document !== "undefined" && document.addEventListener) {
@@ -356,6 +357,7 @@ class HarnessRelay {
         this.ws = null;
         this.mcpTools = [];
         this.mcpServers = [];
+        this._schedulerEnvCache = null;
         this.activeRunReqIds.clear();
         for (const [, p] of this.pending) {
           if (p.cancelBucket) p.cancelBucket.clear();
@@ -989,7 +991,59 @@ class HarnessRelay {
     };
   }
 
-  async pollSchedulerJobs(jobIds = []) {
+  static sanitizeEnvScriptPath(raw) {
+    const s = String(raw || "").trim();
+    if (!s || s.length > 512) return "";
+    if (!/^[A-Za-z0-9_./:@~+-]+$/.test(s)) return "";
+    return s;
+  }
+
+  static parseCachedSchedulerEnv(stdout = "") {
+    const allowedKeys = new Set([
+      "BJOBS_DIR",
+      "JJOBS_DIR",
+      "LSF_ENVDIR",
+      "LSF_BINDIR",
+      "LSF_LIBDIR",
+      "LSF_SERVERDIR",
+      "LSF_TOP",
+    ]);
+    const found = {};
+    for (const rawLine of String(stdout || "").split(/\r?\n/)) {
+      if (!rawLine.startsWith("__LSF_ENV__ ")) continue;
+      const body = rawLine.slice("__LSF_ENV__ ".length);
+      const eq = body.indexOf("=");
+      if (eq <= 0) continue;
+      const key = body.slice(0, eq).trim();
+      const val = HarnessRelay.sanitizeEnvScriptPath(body.slice(eq + 1));
+      if (allowedKeys.has(key) && val) {
+        found[key] = val;
+      }
+    }
+    return found;
+  }
+
+  _buildCachedSchedulerEnvExports() {
+    const c = this._schedulerEnvCache;
+    if (!c || !c.env) return "";
+    const env = c.env;
+    const parts = [];
+    const dirs = [];
+    if (env.BJOBS_DIR) dirs.push(env.BJOBS_DIR);
+    if (env.JJOBS_DIR && !dirs.includes(env.JJOBS_DIR)) dirs.push(env.JJOBS_DIR);
+    if (env.LSF_BINDIR && !dirs.includes(env.LSF_BINDIR)) dirs.push(env.LSF_BINDIR);
+    if (dirs.length) {
+      parts.push(`export PATH='${dirs.join(":")}'":$PATH";`);
+    }
+    for (const k of ["LSF_ENVDIR", "LSF_BINDIR", "LSF_LIBDIR", "LSF_SERVERDIR", "LSF_TOP"]) {
+      if (env[k]) {
+        parts.push(`export ${k}='${env[k]}';`);
+      }
+    }
+    return parts.join(" ");
+  }
+
+  async pollSchedulerJobs(jobIds = [], { envScript = "" } = {}) {
     const safeIds = [];
     const seen = new Set();
     for (const raw of jobIds || []) {
@@ -999,20 +1053,72 @@ class HarnessRelay {
         safeIds.push(clean);
       }
     }
+    const safeEnvScript = HarnessRelay.sanitizeEnvScriptPath(envScript);
     const quotedArgs = safeIds.map((id) => `'${id}'`).join(" ");
     const bjobsTracked = quotedArgs ? `echo "__BJOBS_TRACKED__"; bjobs -a -w ${quotedArgs} 2>/dev/null || true;` : "";
     const jjobsTracked = quotedArgs
       ? `echo "__JJOBS_TRACKED__"; for jid in ${quotedArgs}; do jjobs "$jid" 2>/dev/null || true; done;`
       : "";
-    const cmd = [
+    const explicitSource = safeEnvScript
+      ? `[ -r '${safeEnvScript}' ] && . '${safeEnvScript}' >/dev/null 2>&1 || true;`
+      : "";
+    const cachedExports = this._buildCachedSchedulerEnvExports();
+    const shouldProbeCsh = !this._schedulerEnvCache;
+
+    const lines = [explicitSource, cachedExports];
+    lines.push(
+      'if ! command -v bjobs >/dev/null 2>&1 && ! command -v jjobs >/dev/null 2>&1; then',
+      '  for _wh_f in "$HOME/.agent-harness/env.sh" "${LSF_ENVDIR:+$LSF_ENVDIR/profile.lsf}" /etc/profile.d/*lsf*.sh; do',
+      '    [ -n "$_wh_f" ] && [ -r "$_wh_f" ] && . "$_wh_f" >/dev/null 2>&1 || true;',
+      '  done;',
+      'fi;'
+    );
+    if (shouldProbeCsh) {
+      // Probe user's csh/tcsh LSF environment AT MOST ONCE per connection, then cache it in JS
+      lines.push(
+        'if ! command -v bjobs >/dev/null 2>&1 && ! command -v jjobs >/dev/null 2>&1; then',
+        '  _wh_csh=$(command -v tcsh 2>/dev/null || command -v csh 2>/dev/null || true);',
+        '  if [ -n "$_wh_csh" ]; then',
+        '    while IFS="=" read -r _k _v; do',
+        '      case "$_k" in',
+        '        PATH) [ -n "$_v" ] && export PATH="$_v:$PATH" ;;',
+        '        LSF_ENVDIR|LSF_BINDIR|LSF_LIBDIR|LSF_SERVERDIR|LSF_TOP) [ -n "$_v" ] && export "$_k=$_v" ;;',
+        '      esac;',
+        '    done < <("$_wh_csh" -c "env" 2>/dev/null || true);',
+        '  fi;',
+        'fi;'
+      );
+    }
+    lines.push(
       'HAS_B=$(command -v bjobs 2>/dev/null || true);',
-      'HAS_J=$(command -v jjobs 2>/dev/null || true);',
+      'HAS_J=$(command -v jjobs 2>/dev/null || true);'
+    );
+    if (shouldProbeCsh) {
+      lines.push(
+        '[ -n "$HAS_B" ] && echo "__LSF_ENV__ BJOBS_DIR=$(dirname "$HAS_B")";',
+        '[ -n "$HAS_J" ] && echo "__LSF_ENV__ JJOBS_DIR=$(dirname "$HAS_J")";',
+        'for _ek in LSF_ENVDIR LSF_BINDIR LSF_LIBDIR LSF_SERVERDIR LSF_TOP; do',
+        '  eval "_ev=\\${$_ek:-}";',
+        '  [ -n "$_ev" ] && echo "__LSF_ENV__ ${_ek}=${_ev}";',
+        'done;'
+      );
+    }
+    lines.push(
       'echo "__META__ bjobs=${HAS_B:+1} jjobs=${HAS_J:+1}";',
       `if [ -n "$HAS_B" ]; then echo "__BJOBS_ACTIVE__"; bjobs -w 2>/dev/null || true; ${bjobsTracked} fi;`,
-      `if [ -n "$HAS_J" ]; then echo "__JJOBS_ACTIVE__"; jjobs 2>/dev/null || true; ${jjobsTracked} fi`,
-    ].join(" ");
+      `if [ -n "$HAS_J" ]; then echo "__JJOBS_ACTIVE__"; jjobs 2>/dev/null || true; ${jjobsTracked} fi`
+    );
+
+    const cmd = lines.filter(Boolean).join("\n");
     const res = await this.call("tool.run_cmd", { command: cmd, timeout_sec: 12 }, false);
-    return HarnessRelay.parseSchedulerOutput(res?.stdout || "");
+    const stdout = res?.stdout || "";
+    if (shouldProbeCsh) {
+      this._schedulerEnvCache = {
+        probed: true,
+        env: HarnessRelay.parseCachedSchedulerEnv(stdout),
+      };
+    }
+    return HarnessRelay.parseSchedulerOutput(stdout);
   }
 
   async executeLocalTool(name, args, { workspacePath = "", cancelBucket = null } = {}) {

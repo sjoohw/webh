@@ -102,6 +102,8 @@
     sessionRuns: new Map(), // Map<sessionId, SessionRunState>
     compactingSessions: new Set(),
     sessionDrafts: {},      // { [sessionId]: string }
+    chatAutoScroll: true,
+    programmaticScroll: false,
     promptHistory: [],
     promptHistoryIdx: -1,
     mentionMatches: [],
@@ -1439,13 +1441,16 @@
         (turn.traces || []).forEach((tr) => {
           view.addToolTrace(tr.scope, tr.tool, tr.arguments || {}, tr.result || "");
         });
+        if (Array.isArray(turn.qaRecords) && turn.qaRecords.length) {
+          view.setQaRecords(turn.qaRecords, true);
+        }
         view.setFinalText(turn.text || "", turn.traces || [], { forceRefreshImages: false });
       }
     });
     if (liveRun) {
       attachSessionRunView(liveRun);
     }
-    scrollChatBottom();
+    scrollChatBottom(true);
   }
 
   async function selectSession(wsId, sessionId, syncHarness = true) {
@@ -1983,7 +1988,7 @@
     try {
       const trackedIds = Object.keys(state.trackedSchedulerJobs || {});
       const [schedSettled, mcpSettled] = await Promise.allSettled([
-        relay.pollSchedulerJobs(trackedIds),
+        relay.pollSchedulerJobs(trackedIds, { envScript: state.config.local_env_script || "" }),
         relay.pollHspiceJobs(),
       ]);
 
@@ -4349,15 +4354,76 @@
     if (w) w.classList.add("hidden");
   }
 
-  function isChatNearBottom() {
+  function isChatNearBottom(threshold = 36) {
     const el = $("chatMessages");
     if (!el) return true;
-    return el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
   }
 
-  function scrollChatBottom() {
+  function updateScrollToBottomBtn() {
+    const btn = $("scrollToBottomBtn");
     const el = $("chatMessages");
-    if (el) el.scrollTop = el.scrollHeight;
+    if (!btn || !el) return;
+    const hasOverflow = el.scrollHeight - el.clientHeight > 60;
+    const show = hasOverflow && !state.chatAutoScroll && !isChatNearBottom(48);
+    btn.classList.toggle("hidden", !show);
+  }
+
+  // force = true: explicit user action (send prompt, switch session, click "맨 아래로")
+  // force = false (default): live agent/LLM update — never yanks the user down while scrolled up!
+  function scrollChatBottom(force = false) {
+    const el = $("chatMessages");
+    if (!el) return;
+    if (!force && !state.chatAutoScroll) {
+      updateScrollToBottomBtn();
+      return;
+    }
+    if (force) {
+      state.chatAutoScroll = true;
+    }
+    state.programmaticScroll = true;
+    el.scrollTop = el.scrollHeight;
+    requestAnimationFrame(() => {
+      state.programmaticScroll = false;
+      updateScrollToBottomBtn();
+    });
+  }
+
+  function initChatScrollTracking() {
+    const el = $("chatMessages");
+    if (!el || el.dataset.scrollBound) return;
+    el.dataset.scrollBound = "1";
+
+    // Immediately pause auto-scroll the instant the user scrolls upward with mouse wheel
+    el.addEventListener(
+      "wheel",
+      (e) => {
+        if (e.deltaY < 0) {
+          state.chatAutoScroll = false;
+          updateScrollToBottomBtn();
+        }
+      },
+      { passive: true }
+    );
+
+    // Track scrollbar dragging, keyboard scrolling, and touch scrolling
+    el.addEventListener(
+      "scroll",
+      () => {
+        if (state.programmaticScroll) return;
+        state.chatAutoScroll = isChatNearBottom(36);
+        updateScrollToBottomBtn();
+      },
+      { passive: true }
+    );
+
+    const btn = $("scrollToBottomBtn");
+    if (btn) {
+      btn.onclick = () => {
+        state.chatAutoScroll = true;
+        scrollChatBottom(true);
+      };
+    }
   }
 
   function appendUserBubble(text, shouldScroll = true, opts = {}) {
@@ -4385,7 +4451,7 @@
       };
     }
     $("chatMessages").appendChild(wrap);
-    if (shouldScroll) scrollChatBottom();
+    if (shouldScroll) scrollChatBottom(!opts.isSteer);
     return wrap;
   }
 
@@ -4441,6 +4507,9 @@
     for (const tr of sRun.traces || []) {
       view.addToolTrace(tr.scope || "local", tr.tool, tr.arguments || {}, tr.result || "");
     }
+    if (Array.isArray(sRun.qaRecords) && sRun.qaRecords.length) {
+      view.setQaRecords(sRun.qaRecords, false);
+    }
     if (sRun.streamedText || sRun.liveReasoning) {
       view.restoreLiveStream(sRun.streamedText || "", sRun.liveReasoning || "");
     }
@@ -4452,7 +4521,7 @@
       view.showApprovalCard(pa.toolName, pa.detailHtml, pa.onDecision);
     } else if (sRun.pendingQuestion) {
       const pq = sRun.pendingQuestion;
-      view.showQuestionCard(pq.payload, pq.onDone);
+      view.showQuestionCard(pq.payload, pq.onDone, { narration: pq.narration || "" });
     }
     return view;
   }
@@ -4469,6 +4538,7 @@
       <div class="milestone-wrap"></div>
       <div class="thought-panel-wrap"></div>
       <div class="tool-trace-wrap"></div>
+      <div class="qa-history-wrap"></div>
       <div class="approval-slot"></div>
       <div class="msg-bubble">
         <div class="msg-status-line">
@@ -4489,6 +4559,7 @@
     const milestoneWrap = wrap.querySelector(".milestone-wrap");
     const thoughtWrap = wrap.querySelector(".thought-panel-wrap");
     const traceWrap = wrap.querySelector(".tool-trace-wrap");
+    const qaHistoryWrap = wrap.querySelector(".qa-history-wrap");
     const approvalSlot = wrap.querySelector(".approval-slot");
     const copyMsgBtn = wrap.querySelector(".copy-msg-btn");
     let streamedText = "";
@@ -4851,7 +4922,6 @@
     function flushStreamRender() {
       streamRenderTimer = null;
       streamRenderRaf = null;
-      const stick = isChatNearBottom();
       // For long streaming outputs (>8KB), switch to O(1) incremental text-node appends
       // to avoid O(N^2) Markdown re-parsing & full DOM rebuilds on low-spec/VDI browsers.
       if (streamedText.length > 8000) {
@@ -4870,7 +4940,7 @@
       } else {
         mdBody.innerHTML = renderMarkdown(streamedText);
       }
-      if (stick) scrollChatBottom();
+      scrollChatBottom(false);
     }
 
     // Hermes-style compact grouped tool trace state
@@ -5116,14 +5186,77 @@
       getMilestones() {
         return milestonePlan ? JSON.parse(JSON.stringify(milestonePlan)) : null;
       },
-      showQuestionCard(payload, onDone) {
+      setQaRecords(records = [], collapsed = false) {
+        if (!qaHistoryWrap) return;
+        const list = Array.isArray(records) ? records : [];
+        if (!list.length) {
+          qaHistoryWrap.innerHTML = "";
+          return;
+        }
+        qaHistoryWrap.innerHTML = "";
+        list.forEach((rec) => {
+          const det = document.createElement("details");
+          det.className = "qa-record-box";
+          det.open = !collapsed;
+          const title = String(rec.title || "추가 조건 확인").trim();
+          const res = rec.result || {};
+          const answers = Array.isArray(res.answers) ? res.answers : [];
+          const summaryParts = res.skipped
+            ? ["건너뜀"]
+            : answers
+                .map((a) => {
+                  const vals = Array.isArray(a.selected) && a.selected.length ? a.selected.join(", ") : "(미응답)";
+                  return a.header ? `${a.header}: ${vals}` : vals;
+                })
+                .filter(Boolean);
+          const summaryText = summaryParts.join(" · ") || (res.answered ? "답변 완료" : "건너뜀");
+          const narrationHtml = rec.narration
+            ? `<div class="question-card-context md-body">${renderMarkdown(rec.narration)}</div>`
+            : "";
+          const itemsHtml = answers.length
+            ? answers
+                .map((a) => {
+                  const vals = Array.isArray(a.selected) && a.selected.length ? a.selected.join(", ") : "(선택 없음)";
+                  return (
+                    `<div class="qa-record-item">` +
+                      `<div class="qa-record-q">${a.header ? `<strong>${escapeHtml(a.header)}</strong> — ` : ""}${escapeHtml(a.question || "")}</div>` +
+                      `<div class="qa-record-a">→ ${escapeHtml(vals)}</div>` +
+                    `</div>`
+                  );
+                })
+                .join("")
+            : `<div class="qa-record-a">→ ${res.skipped ? "건너뜀" : "응답 완료"}</div>`;
+          det.innerHTML = `
+            <summary>
+              <span class="question-badge">Q&amp;A</span>
+              <span>${escapeHtml(title)}</span>
+              <span class="qa-record-summary" title="${escapeHtml(summaryText)}">${escapeHtml(summaryText)}</span>
+            </summary>
+            <div class="qa-record-body">
+              ${narrationHtml}
+              ${itemsHtml}
+            </div>
+          `;
+          if (rec.narration) {
+            const ctxEl = det.querySelector(".question-card-context");
+            if (ctxEl) wireCopyCodeButtons(ctxEl);
+          }
+          qaHistoryWrap.appendChild(det);
+        });
+      },
+      showQuestionCard(payload, onDone, opts = {}) {
         const questions = Array.isArray(payload?.questions) && payload.questions.length
           ? payload.questions.slice(0, 6)
           : [{ question: "추가로 확인하고 싶은 내용을 입력해 주세요.", options: [], allow_custom: true }];
         const cardTitle = String(payload?.title || "추가 조건 확인").trim();
+        const narration = String(opts?.narration || "").trim();
         statusLine.classList.remove("hidden");
         statusLabel.textContent = `사용자 응답 대기 중 (${cardTitle})...`;
         touchActivity();
+
+        const narrationHtml = narration
+          ? `<div class="question-card-context md-body">${renderMarkdown(narration)}</div>`
+          : "";
 
         const itemsHtml = questions
           .map((q, qi) => {
@@ -5157,6 +5290,7 @@
               <span class="question-badge">Q&amp;A</span>
               <strong>${escapeHtml(cardTitle)}</strong>
             </div>
+            ${narrationHtml}
             ${itemsHtml}
             <div class="question-card-actions">
               <button type="button" class="btn btn-ghost btn-xs q-skip-btn">건너뛰기</button>
@@ -5164,6 +5298,10 @@
             </div>
           </div>
         `;
+        if (narration) {
+          const ctxEl = approvalSlot.querySelector(".question-card-context");
+          if (ctxEl) wireCopyCodeButtons(ctxEl);
+        }
 
         approvalSlot.querySelectorAll(".question-opt-btn").forEach((btn) => {
           btn.onclick = () => {
@@ -5784,6 +5922,7 @@
       traces: Array.isArray(initialTraces) ? initialTraces.slice() : [],
       thoughts: Array.isArray(initialThoughts) ? initialThoughts.slice() : [],
       milestones: initialMilestones ? JSON.parse(JSON.stringify(initialMilestones)) : null,
+      qaRecords: [],
       steerQueue: [],
       promptQueue: [],
       abortController: null,
@@ -6045,6 +6184,7 @@
             }
             if (fnName === "ask_user_question") {
               const sessTag = session?.title ? `[${session.title}] ` : "";
+              const questionNarration = splitInlineThinkTags(stepNarration).cleanText.trim();
               notifyUserEvent("추가 조건 확인", `${sessTag}${fnArgs?.title || "에이전트가 질문 카드를 보냈습니다."}`, { urgent: true });
               if (state.activeSessionId !== sessionId) {
                 showToast(`${sessTag}추가 조건 확인 질문이 도착했습니다. 좌측 세션을 클릭해 답변해 주세요.`);
@@ -6055,15 +6195,24 @@
                   if (settled) return;
                   settled = true;
                   sRun.pendingQuestion = null;
+                  sRun.qaRecords.push({
+                    title: String(fnArgs?.title || "추가 조건 확인").trim(),
+                    narration: questionNarration,
+                    questions: Array.isArray(fnArgs?.questions) ? fnArgs.questions : [],
+                    result: ans,
+                  });
+                  if (sRun.view) {
+                    sRun.view.setQaRecords(sRun.qaRecords, false);
+                  }
                   renderWorkspaceTree();
                   resolve(ans);
                 };
                 sRun.statusLabel = `사용자 응답 대기 중 (${String(fnArgs?.title || "추가 조건 확인").trim()})...`;
                 sRun.lastActivityAt = Date.now();
-                sRun.pendingQuestion = { payload: fnArgs, onDone, resolve };
+                sRun.pendingQuestion = { payload: fnArgs, narration: questionNarration, onDone, resolve };
                 renderWorkspaceTree();
                 if (sRun.view) {
-                  sRun.view.showQuestionCard(fnArgs, onDone);
+                  sRun.view.showQuestionCard(fnArgs, onDone, { narration: questionNarration });
                 }
               });
               preparedCalls.push({
@@ -6335,6 +6484,9 @@
       const nextFollowup = sRun.steerQueue.shift() || sRun.promptQueue.shift();
 
       if (sRun.view && state.activeSessionId === sessionId) {
+        if (sRun.qaRecords.length) {
+          sRun.view.setQaRecords(sRun.qaRecords, true);
+        }
         sRun.view.setFinalText(finalAssistantText, sRun.traces, finalSetOpts);
         if (continueBtnConfig) {
           const cfg = continueBtnConfig;
@@ -6357,6 +6509,7 @@
           traces: sRun.traces,
           thoughts: savedThoughts,
           milestones: savedMilestones,
+          qaRecords: sRun.qaRecords,
         });
         session.updatedAt = Date.now();
         saveWorkspacesState();
@@ -8266,6 +8419,7 @@
   // ---- Boot ----
   (async () => {
     initTheme();
+    initChatScrollTracking();
     initLeftSidebar();
     setRightSidebarOpen(false);
     loadUserConfigLocal();

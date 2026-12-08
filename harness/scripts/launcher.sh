@@ -52,6 +52,26 @@ TOK_FILE="$RUN_DIR/session_${PORT}_$$.tok"
   printf '%s' "$TOKEN" > "$TOK_FILE"
 )
 
+# Hydrate LSF / EDA environment for non-login GUI URI launches (bjobs/jjobs/LSF_ENVDIR)
+LOCAL_ENV_SCRIPT="__LOCAL_ENV_SCRIPT__"
+for _env_f in "$LOCAL_ENV_SCRIPT" "$HOME/.agent-harness/env.sh" "${LSF_ENVDIR:+$LSF_ENVDIR/profile.lsf}" /etc/profile.d/*lsf*.sh; do
+  if [[ -n "$_env_f" && "$_env_f" != "__LOCAL_ENV_SCRIPT__" && -r "$_env_f" ]]; then
+    # shellcheck disable=SC1090
+    source "$_env_f" >/dev/null 2>&1 || true
+  fi
+done
+if ! command -v bjobs >/dev/null 2>&1 && ! command -v jjobs >/dev/null 2>&1; then
+  _csh_bin="$(command -v tcsh 2>/dev/null || command -v csh 2>/dev/null || true)"
+  if [[ -n "$_csh_bin" ]]; then
+    while IFS='=' read -r _k _v; do
+      case "$_k" in
+        PATH) [[ -n "$_v" ]] && export PATH="$_v:$PATH" ;;
+        LSF_ENVDIR|LSF_BINDIR|LSF_LIBDIR|LSF_SERVERDIR|LSF_TOP) [[ -n "$_v" ]] && export "$_k=$_v" ;;
+      esac
+    done < <("$_csh_bin" -c 'env' 2>/dev/null || true)
+  fi
+fi
+
 ARGS=(-port "$PORT" -token-file "$TOK_FILE")
 if [[ -n "$SERVER" ]]; then
   ARGS+=(-allowed-origin "$SERVER" -server-url "$SERVER")

@@ -169,6 +169,7 @@ cp .env.example .env
 | `AGENT_SCHEME` / `AGENT_VERSION` | `myagent` / `1.5.0` (`1.6.0` 권장) | 로컬 에이전트 URL 스킴 및 자동업데이트 기준 버전 |
 | `MAX_LOCAL_TOOL_HOPS` / `MAX_SERVER_TOOL_HOPS` | `40` / `10` | 턴당 로컬/서버 툴 연속 호출 상한 (최대 500 / 200) |
 | `JOB_MONITOR_FILTERS` | 빈 값 (전체) | 우측 Jobs 패널 모니터링 대상 큐/프로세스 필터 (쉼표·공백 구분) |
+| `LOCAL_ENV_SCRIPT` | 빈 값 (자동 탐색) | 비로그인 로컬 에이전트·Jobs 폴링 시 `source`할 LSF/EDA 환경 스크립트 경로 (예: `/.../profile.lsf`) |
 | `SKILL_HUB_ADMINS` | 빈 값 | Skill Hub 관리자 OS `whoami` 계정명 목록 (쉼표 구분) |
 | `SKILL_ZIP_MAX_BYTES` / `UNCOMPRESSED` / `FILE` / `FILES` | `2MB` / `5MB` / `1MB` / `50` | ZIP 스킬 업로드 용량·개수 제한 |
 | `SKILL_CONTENT_MAX_BYTES` / `MAX_TOTAL` / `MAX_DB_MB` / `UPLOAD_RATE_LIMIT` | `200KB` / `2000` / `500MB` / `10건(600s)` | Skill Hub 오용 방지 및 용량 상한 |

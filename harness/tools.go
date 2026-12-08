@@ -616,8 +616,11 @@ func toolRunCmd(parentCtx context.Context, workspaceRoot, command string, timeou
 	ctx, cancel := context.WithTimeout(parentCtx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
-	// Run via login shell so user EDA environment variables (.bashrc / modules) are inherited
-	cmd := exec.Command("bash", "-lc", command)
+	// Run via login shell so user EDA environment variables (.bashrc / modules) are inherited.
+	// If LSF tools (bjobs) are not yet in PATH (common in non-login GUI launches or csh/tcsh setups),
+	// quietly source standard/user env scripts before executing the command.
+	const lsfEnvPrelude = `if ! command -v bjobs >/dev/null 2>&1; then for _wh_f in "$HOME/.agent-harness/env.sh" "${LSF_ENVDIR:+$LSF_ENVDIR/profile.lsf}" /etc/profile.d/*lsf*.sh; do [ -n "$_wh_f" ] && [ -r "$_wh_f" ] && . "$_wh_f" >/dev/null 2>&1 || true; done; fi` + "\n"
+	cmd := exec.Command("bash", "-lc", lsfEnvPrelude+command)
 	cmd.Dir = realRoot
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 

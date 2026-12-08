@@ -477,7 +477,7 @@
           <span class="step-num">01</span>
           <div class="step-body">
             <label class="form-row">
-              <span>KNOX ID <span class="required-mark">*</span> <span class="knox-policy-hint">(Device/SRAM2 Team 전용, 타인 ID 이용 시에 Ban)</span></span>
+              <span>KNOX ID <span class="required-mark">*</span> <span class="knox-policy-hint">(Device/SRAM2 전용, 타인 ID 이용 금지)</span></span>
               <input id="cfgKnoxId" type="text" class="mono-input" placeholder="예: hong.gildong" autocomplete="off" spellcheck="false" />
             </label>
             <div id="cfgSyncHint" class="field-hint">개인 설정(<code>~/.agent-harness/config.json</code>)에 저장되며 사내 LLM API 호출 시 본인 식별에 사용됩니다.</div>
@@ -575,6 +575,14 @@
 
         <div id="adminAccessContent" class="hidden">
           <div id="adminAccessAnomalyBox" class="similar-skills-box hidden"></div>
+          <div class="admin-blacklist-panel">
+            <form id="adminBlacklistForm" class="admin-blacklist-bar">
+              <input id="adminBlacklistWhoamiInput" type="text" class="mono-input" placeholder="Blacklist 등록할 whoami ID" autocomplete="off" />
+              <input id="adminBlacklistReasonInput" type="text" placeholder="사유 (선택)" autocomplete="off" />
+              <button id="adminBlacklistAddBtn" type="submit" class="btn btn-danger btn-xs">Blacklist 등록</button>
+            </form>
+            <div id="adminBlacklistChips" class="admin-bl-chips hidden"></div>
+          </div>
           <div class="admin-access-toolbar">
             <input id="adminAccessFilterInput" type="search" placeholder="KNOX ID 또는 whoami 필터..." autocomplete="off" />
             <span id="adminAccessCount" class="count-pill">0</span>
@@ -590,6 +598,7 @@
                   <th>최초 접속</th>
                   <th>최근 접속</th>
                   <th>횟수</th>
+                  <th>관리</th>
                 </tr>
               </thead>
               <tbody id="adminAccessTableBody"></tbody>
@@ -599,6 +608,27 @@
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-ghost" data-close="adminAccessModal">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: KNOX ID Duplicate Conflict Alert -->
+  <div id="knoxConflictModal" class="modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="knoxConflictTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div>
+          <h2 id="knoxConflictTitle">KNOX ID 중복 사용 제한</h2>
+        </div>
+        <button class="btn-icon modal-close" data-close="knoxConflictModal" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p id="knoxConflictMessage" class="knox-conflict-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="knoxConflictOpenSettingsBtn" type="button" class="btn btn-primary btn-sm">KNOX ID 다시 입력</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-close="knoxConflictModal">닫기</button>
       </div>
     </div>
   </div>

@@ -112,6 +112,9 @@
     pendingSettingsResponseStyle: "fluent",
     isAdmin: false,
     adminAccessReport: null,
+    knoxConflictOwner: "",
+    knoxConflictMessage: "",
+    isBlacklisted404: false,
     sessionDiskInfo: null,
     sessionStorageEffectiveDir: "",
     sessionFileBytes: 0,
@@ -564,10 +567,35 @@
     $("adminAccessContent")?.classList.add("hidden");
   }
 
+  function renderBlacklisted404Screen() {
+    if (state.isBlacklisted404) return;
+    state.isBlacklisted404 = true;
+    document.title = "404 Not Found";
+    document.body.innerHTML = `<main class="app-404-screen"><h1>404</h1><p>Not Found</p></main>`;
+  }
+
+  function showKnoxConflictModal(ownerWhoami, customMessage = "") {
+    const owner = String(ownerWhoami || "").trim();
+    const msg =
+      String(customMessage || "").trim() ||
+      `이미 ${owner}가 사용 중입니다. 본인이 아닌 경우, 관리자에게 조치 요청해주세요.`;
+    state.knoxConflictOwner = owner;
+    state.knoxConflictMessage = msg;
+    const msgEl = $("knoxConflictMessage");
+    if (msgEl) msgEl.textContent = msg;
+    openModal("knoxConflictModal");
+  }
+
+  function clearKnoxConflict() {
+    state.knoxConflictOwner = "";
+    state.knoxConflictMessage = "";
+  }
+
   function renderAdminAccessTable() {
     const tbody = $("adminAccessTableBody");
     const countEl = $("adminAccessCount");
     const anomalyEl = $("adminAccessAnomalyBox");
+    const blChipsEl = $("adminBlacklistChips");
     const report = state.adminAccessReport;
     if (!tbody || !report) return;
 
@@ -576,6 +604,25 @@
     const multiWhoami = Array.isArray(an.multi_whoami_per_knox) ? an.multi_whoami_per_knox : [];
     const anomWhoamis = new Set(multiKnox.map((x) => String(x.whoami || "").toLowerCase()));
     const anomKnoxes = new Set(multiWhoami.map((x) => String(x.knox_id || "").toLowerCase()));
+
+    if (blChipsEl) {
+      const blList = Array.isArray(report.blacklisted) ? report.blacklisted : [];
+      if (blList.length) {
+        blChipsEl.innerHTML = `<span style="font-size:11px;color:var(--ink-muted);font-weight:600;">차단됨 (${blList.length}):</span>`;
+        blList.forEach((b) => {
+          const chip = document.createElement("span");
+          chip.className = "admin-bl-chip";
+          chip.title = b.reason ? `사유: ${b.reason}` : "Blacklist 차단 중 (404)";
+          chip.innerHTML = `<span>${escapeHtml(b.whoami)}</span><button type="button" title="차단 해제">×</button>`;
+          chip.querySelector("button").onclick = () => manageAdminBlacklist(b.whoami, "remove");
+          blChipsEl.appendChild(chip);
+        });
+        blChipsEl.classList.remove("hidden");
+      } else {
+        blChipsEl.classList.add("hidden");
+        blChipsEl.innerHTML = "";
+      }
+    }
 
     if (anomalyEl) {
       if (multiKnox.length || multiWhoami.length) {
@@ -605,23 +652,95 @@
     if (countEl) countEl.textContent = String(pairs.length);
 
     if (!pairs.length) {
-      tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--ink-muted);padding:16px;">접속 기록이 없습니다.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--ink-muted);padding:16px;">접속 기록이 없습니다.</td></tr>`;
       return;
     }
-    tbody.innerHTML = pairs
-      .map((p) => {
-        const isAnom =
-          anomWhoamis.has(String(p.whoami || "").toLowerCase()) ||
-          anomKnoxes.has(String(p.knox_id || "").toLowerCase());
-        return `<tr class="${isAnom ? "is-anomaly" : ""}">
-          <td class="mono-cell">${escapeHtml(p.knox_id || "-")}</td>
-          <td class="mono-cell">${escapeHtml(p.whoami || "-")}</td>
-          <td class="mono-cell">${escapeHtml(p.first_seen_at || "-")}</td>
-          <td class="mono-cell">${escapeHtml(p.last_seen_at || "-")}</td>
-          <td class="mono-cell">${Number(p.hit_count || 0)}</td>
-        </tr>`;
-      })
-      .join("");
+    tbody.innerHTML = "";
+    pairs.forEach((p) => {
+      const isAnom =
+        anomWhoamis.has(String(p.whoami || "").toLowerCase()) ||
+        anomKnoxes.has(String(p.knox_id || "").toLowerCase());
+      const isBl = Boolean(p.is_blacklisted);
+      const tr = document.createElement("tr");
+      if (isBl) tr.className = "is-blacklisted";
+      else if (isAnom) tr.className = "is-anomaly";
+
+      const blBadge = isBl ? `<span class="admin-bl-badge">차단됨</span>` : "";
+      tr.innerHTML = `
+        <td class="mono-cell">${escapeHtml(p.knox_id || "-")}</td>
+        <td class="mono-cell">${escapeHtml(p.whoami || "-")}${blBadge}</td>
+        <td class="mono-cell">${escapeHtml(p.first_seen_at || "-")}</td>
+        <td class="mono-cell">${escapeHtml(p.last_seen_at || "-")}</td>
+        <td class="mono-cell">${Number(p.hit_count || 0)}</td>
+        <td>
+          <div class="admin-row-actions">
+            ${p.whoami ? `<button type="button" class="btn btn-xs ${isBl ? "btn-ghost" : "btn-danger"} admin-bl-toggle-btn">${isBl ? "해제" : "차단"}</button>` : ""}
+            <button type="button" class="btn btn-xs btn-ghost admin-pair-del-btn" title="이 (KNOX, whoami) 기록 삭제">삭제</button>
+          </div>
+        </td>
+      `;
+      const blBtn = tr.querySelector(".admin-bl-toggle-btn");
+      if (blBtn && p.whoami) {
+        blBtn.onclick = () => {
+          if (!isBl && !confirm(`'${p.whoami}' 계정을 Blacklist에 등록할까요? (접속 시 404 차단)`)) return;
+          manageAdminBlacklist(p.whoami, isBl ? "remove" : "add");
+        };
+      }
+      const delBtn = tr.querySelector(".admin-pair-del-btn");
+      if (delBtn) {
+        delBtn.onclick = () => {
+          if (!confirm(`(${p.knox_id || "-"}, ${p.whoami || "-"}) 접속 페어 기록을 삭제할까요?`)) return;
+          deleteAdminAccessPair(p.knox_id || "", p.whoami || "");
+        };
+      }
+      tbody.appendChild(tr);
+    });
+  }
+
+  async function manageAdminBlacklist(whoami, action = "add", reason = "") {
+    if (!transientAdminPassword || !whoami) return;
+    try {
+      const res = await fetch("/api/admin/blacklist", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({ password: transientAdminPassword, whoami, action, reason }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "Blacklist 처리 실패");
+      }
+      const data = await res.json();
+      if (data.report) {
+        state.adminAccessReport = data.report;
+        renderAdminAccessTable();
+      }
+      showToast(action === "add" ? `'${whoami}'을(를) Blacklist에 등록했습니다 (404 차단).` : `'${whoami}' 차단을 해제했습니다.`);
+    } catch (e) {
+      showToast(e.message || "Blacklist 처리 실패", true);
+    }
+  }
+
+  async function deleteAdminAccessPair(knoxId, whoami) {
+    if (!transientAdminPassword) return;
+    try {
+      const res = await fetch("/api/admin/access-pairs/delete", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({ password: transientAdminPassword, knox_id: knoxId, whoami }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "페어 삭제 실패");
+      }
+      const data = await res.json();
+      if (data.report) {
+        state.adminAccessReport = data.report;
+        renderAdminAccessTable();
+      }
+      showToast(`(${knoxId || "-"}, ${whoami || "-"}) 기록을 삭제했습니다.`);
+    } catch (e) {
+      showToast(e.message || "페어 삭제 실패", true);
+    }
   }
 
   async function fetchAdminAccessPairs(password) {
@@ -660,23 +779,42 @@
     }
   }
 
-  async function refreshAdminVisibility() {
+  async function refreshAdminVisibility({ checkConflict = false, overrideKnoxId = null } = {}) {
     const btn = $("openAdminAccessBtn");
     if (!relay.connected || !relay.userId) {
       state.isAdmin = false;
       if (btn) btn.classList.add("hidden");
-      return;
+      return { ok: true, isAdmin: false, conflictOwner: "" };
     }
     try {
-      const res = await fetch("/api/config", { headers: apiHeaders() });
+      const extra = overrideKnoxId !== null ? { "X-Knox-Id": String(overrideKnoxId).trim() } : {};
+      const res = await fetch("/api/config", { headers: apiHeaders(extra) });
+      if (res.status === 404) {
+        renderBlacklisted404Screen();
+        return { ok: false, blacklisted: true };
+      }
       if (res.ok) {
         const cfg = await res.json();
         state.isAdmin = Boolean(cfg && cfg.is_admin);
+        if (btn) btn.classList.toggle("hidden", !state.isAdmin);
+        const owner = String(cfg?.knox_conflict_owner || "").trim();
+        if (owner) {
+          if (checkConflict) {
+            showKnoxConflictModal(owner, cfg?.knox_conflict_message || "");
+          } else {
+            state.knoxConflictOwner = owner;
+            state.knoxConflictMessage = cfg?.knox_conflict_message || "";
+          }
+          return { ok: true, isAdmin: state.isAdmin, conflictOwner: owner, conflictMessage: cfg?.knox_conflict_message || "" };
+        }
+        clearKnoxConflict();
+        return { ok: true, isAdmin: state.isAdmin, conflictOwner: "" };
       }
     } catch (_) {
       state.isAdmin = false;
     }
     if (btn) btn.classList.toggle("hidden", !state.isAdmin);
+    return { ok: true, isAdmin: state.isAdmin, conflictOwner: "" };
   }
 
   function showStorageAlertBanner(message, { critical = true, forceShow = false } = {}) {
@@ -859,6 +997,16 @@
     const prevStorageDir = String(state.userConfig.session_storage_dir || "").trim();
     const nextStorageDir = String($("cfgSessionStorageDir")?.value || "").trim();
     setSettingsStorageError("");
+
+    // Verify KNOX ID ownership conflict & blacklist status BEFORE persisting
+    if (relay.connected && relay.userId) {
+      const check = await refreshAdminVisibility({ checkConflict: false, overrideKnoxId: knoxId });
+      if (check?.blacklisted) return;
+      if (check?.conflictOwner) {
+        showKnoxConflictModal(check.conflictOwner, check.conflictMessage);
+        return;
+      }
+    }
 
     state.userConfig.knox_id = knoxId;
     state.userConfig.session_storage_dir = nextStorageDir;
@@ -3281,7 +3429,11 @@
 
       // Only trigger initial syncs on fresh connect transition (avoid reload loops on setWorkspace / MCP / skill updates)
       if (justConnected) {
-        syncPersonalConfigWithHarness(info.userConfig).then(() => syncWorkspacesWithLocalDisk());
+        syncPersonalConfigWithHarness(info.userConfig).then(async () => {
+          const check = await refreshAdminVisibility({ checkConflict: true });
+          if (check?.blacklisted) return;
+          await syncWorkspacesWithLocalDisk();
+        });
         syncLocalMCPServers();
         sendPresencePing();
         loadHubSkills();
@@ -6525,6 +6677,11 @@
   }
 
   async function sendChatMessage(overrideText = null, opts = {}) {
+    if (state.isBlacklisted404) return;
+    if (state.knoxConflictOwner) {
+      showKnoxConflictModal(state.knoxConflictOwner, state.knoxConflictMessage);
+      return;
+    }
     const rawText = (overrideText !== null ? overrideText : $("chatInput").value).trim();
     if (!rawText) return;
     if (overrideText === null && state.notifyEnabled) unlockAudioContext();
@@ -7011,7 +7168,19 @@
           activeExplicit = null;
 
           if (!createResp.ok) {
+            if (createResp.status === 404 && relay.connected && relay.userId) {
+              renderBlacklisted404Screen();
+              finished = true;
+              break;
+            }
             const err = await createResp.json().catch(() => ({}));
+            if (createResp.status === 409 && err?.error_code === "KNOX_ID_CONFLICT") {
+              showKnoxConflictModal(err.owner_whoami, err.detail);
+              finalAssistantText = `**사용 제한:** ${err.detail || "KNOX ID 중복 사용이 감지되었습니다."}`;
+              hadRunError = true;
+              finished = true;
+              break;
+            }
             finalAssistantText = `**오류:** ${err.detail || createResp.statusText}`;
             finished = true;
             break;
@@ -9367,6 +9536,23 @@
   $("adminAccessRefreshBtn")?.addEventListener("click", () => {
     if (transientAdminPassword) fetchAdminAccessPairs(transientAdminPassword);
   });
+  $("adminBlacklistForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const whoami = ($("adminBlacklistWhoamiInput")?.value || "").trim();
+    const reason = ($("adminBlacklistReasonInput")?.value || "").trim();
+    if (!whoami) return;
+    await manageAdminBlacklist(whoami, "add", reason);
+    if ($("adminBlacklistWhoamiInput")) $("adminBlacklistWhoamiInput").value = "";
+    if ($("adminBlacklistReasonInput")) $("adminBlacklistReasonInput").value = "";
+  });
+  $("knoxConflictOpenSettingsBtn")?.addEventListener("click", () => {
+    closeModal("knoxConflictModal");
+    openSettingsModal(false);
+    setTimeout(() => {
+      $("cfgKnoxId")?.focus();
+      $("cfgKnoxId")?.select();
+    }, 50);
+  });
   $("adminAccessCopyTsvBtn")?.addEventListener("click", async () => {
     const pairs = state.adminAccessReport?.pairs || [];
     const lines = [
@@ -9919,11 +10105,27 @@
       }).catch(() => {});
       return;
     }
+    if (state.isBlacklisted404) return;
     fetch("/api/presence", {
       method: "POST",
       headers: apiHeaders(),
       body: payload,
-    }).catch(() => {});
+    })
+      .then(async (res) => {
+        if (res.status === 404 && relay.connected && relay.userId) {
+          renderBlacklisted404Screen();
+          return;
+        }
+        if (res.status === 409) {
+          const err = await res.json().catch(() => ({}));
+          if (err?.error_code === "KNOX_ID_CONFLICT" && err.owner_whoami) {
+            if (state.knoxConflictOwner !== err.owner_whoami) {
+              showKnoxConflictModal(err.owner_whoami, err.detail);
+            }
+          }
+        }
+      })
+      .catch(() => {});
   }
 
   function startPresenceHeartbeat() {

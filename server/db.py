@@ -69,6 +69,13 @@ CREATE TABLE IF NOT EXISTS access_identity_pairs (
     hit_count     INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (knox_id, os_user)
 );
+
+CREATE TABLE IF NOT EXISTS blacklisted_users (
+    os_user    TEXT PRIMARY KEY COLLATE NOCASE,
+    reason     TEXT NOT NULL DEFAULT '',
+    added_by   TEXT NOT NULL DEFAULT '',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 FTS5_SCHEMA_SQL = """
@@ -279,6 +286,7 @@ class SkillDB:
         self._has_fts5 = False
         self._has_json1 = False
         self._pair_last_write: Dict[Tuple[str, str], float] = {}
+        self._blacklist_cache: set = set()
         self._init_schema()
 
     @contextmanager
@@ -353,6 +361,11 @@ class SkillDB:
                 self._has_json1 = True
             except sqlite3.OperationalError:
                 self._has_json1 = False
+            try:
+                bl_rows = conn.execute("SELECT os_user FROM blacklisted_users").fetchall()
+                self._blacklist_cache = {str(r["os_user"]).strip().lower() for r in bl_rows if r["os_user"]}
+            except sqlite3.OperationalError:
+                self._blacklist_cache = set()
 
     @staticmethod
     def _parse_tags(raw: Optional[str]) -> List[str]:
@@ -1226,8 +1239,109 @@ class SkillDB:
         self._pair_last_write[cache_key] = now
         return True
 
+    def is_os_user_blacklisted(self, os_user: Optional[str]) -> bool:
+        u = str(os_user or "").strip().lower()
+        return bool(u and u in self._blacklist_cache)
+
+    def add_blacklist_user(self, os_user: str, *, reason: str = "", added_by: str = "") -> Dict[str, Any]:
+        u = re.sub(r"[\r\n\t]+", " ", str(os_user or "")).strip()[:128]
+        if not u:
+            raise ValueError("차단할 whoami ID를 입력해 주세요.")
+        clean_reason = re.sub(r"[\r\n]+", " ", str(reason or "")).strip()[:200]
+        clean_by = re.sub(r"[\r\n\t]+", " ", str(added_by or "")).strip()[:128]
+        with self.connect(immediate=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE blacklisted_users
+                SET reason = ?, added_by = ?, created_at = CURRENT_TIMESTAMP
+                WHERE lower(os_user) = lower(?)
+                """,
+                (clean_reason, clean_by, u),
+            )
+            if cur.rowcount == 0:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO blacklisted_users (os_user, reason, added_by)
+                    VALUES (?, ?, ?)
+                    """,
+                    (u, clean_reason, clean_by),
+                )
+            row = conn.execute(
+                "SELECT os_user, reason, added_by, created_at FROM blacklisted_users WHERE lower(os_user) = lower(?)",
+                (u,),
+            ).fetchone()
+        self._blacklist_cache.add(u.lower())
+        return {
+            "whoami": row["os_user"] if row else u,
+            "reason": row["reason"] if row else clean_reason,
+            "added_by": row["added_by"] if row else clean_by,
+            "created_at": row["created_at"] if row else None,
+        }
+
+    def remove_blacklist_user(self, os_user: str) -> bool:
+        u = str(os_user or "").strip()
+        if not u:
+            return False
+        with self.connect(immediate=True) as conn:
+            cur = conn.execute("DELETE FROM blacklisted_users WHERE lower(os_user) = lower(?)", (u,))
+            removed = cur.rowcount > 0
+        self._blacklist_cache.discard(u.lower())
+        return removed
+
+    def list_blacklisted_users(self) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT os_user, reason, added_by, created_at FROM blacklisted_users ORDER BY created_at DESC, os_user ASC"
+            ).fetchall()
+        self._blacklist_cache = {str(r["os_user"]).strip().lower() for r in rows if r["os_user"]}
+        return [
+            {
+                "whoami": r["os_user"],
+                "reason": r["reason"] or "",
+                "added_by": r["added_by"] or "",
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def delete_access_identity_pair(self, knox_id: str, os_user: str) -> bool:
+        k = str(knox_id or "").strip()
+        o = str(os_user or "").strip()
+        with self.connect(immediate=True) as conn:
+            cur = conn.execute(
+                "DELETE FROM access_identity_pairs WHERE lower(knox_id) = lower(?) AND lower(os_user) = lower(?)",
+                (k, o),
+            )
+            deleted = cur.rowcount > 0
+        self._pair_last_write.pop((k.lower(), o.lower()), None)
+        return deleted
+
+    def check_knox_id_conflict(self, knox_id: Optional[str], os_user: Optional[str]) -> Optional[str]:
+        """If `knox_id` is already bound to a different `os_user` (whoami), return that owner's whoami ID."""
+        k = str(knox_id or "").strip()
+        o = str(os_user or "").strip()
+        if not k or not o:
+            return None
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT os_user
+                FROM access_identity_pairs
+                WHERE lower(knox_id) = lower(?) AND os_user != ''
+                ORDER BY first_seen_at ASC, rowid ASC
+                LIMIT 1
+                """,
+                (k,),
+            ).fetchone()
+        if not row:
+            return None
+        owner = str(row["os_user"] or "").strip()
+        if owner and owner.lower() != o.lower():
+            return owner
+        return None
+
     def list_access_identity_pairs(self) -> Dict[str, Any]:
-        """Return all deduplicated (knox_id, os_user) pairs plus multi-ID anomaly highlights."""
+        """Return all deduplicated (knox_id, os_user) pairs, blacklist, and multi-ID anomaly highlights."""
         with self.connect() as conn:
             rows = conn.execute(
                 """
@@ -1237,6 +1351,9 @@ class SkillDB:
                 """
             ).fetchall()
 
+        blacklisted = self.list_blacklisted_users()
+        bl_set = {str(b["whoami"]).strip().lower() for b in blacklisted}
+
         pairs = [
             {
                 "knox_id": r["knox_id"],
@@ -1244,6 +1361,7 @@ class SkillDB:
                 "first_seen_at": r["first_seen_at"],
                 "last_seen_at": r["last_seen_at"],
                 "hit_count": int(r["hit_count"] or 0),
+                "is_blacklisted": bool(r["os_user"] and str(r["os_user"]).strip().lower() in bl_set),
             }
             for r in rows
         ]
@@ -1274,6 +1392,7 @@ class SkillDB:
         return {
             "count": len(pairs),
             "pairs": pairs,
+            "blacklisted": blacklisted,
             "anomalies": {
                 "multi_knox_per_whoami": multi_knox_per_whoami,
                 "multi_whoami_per_knox": multi_whoami_per_knox,

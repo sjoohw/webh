@@ -2047,6 +2047,117 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertIn("alice.kim\talice", r_txt.text)
         self.assertIn("bob.lee\talice", r_txt.text)
 
+    def test_blacklist_returns_404_and_knox_conflict_blocks_with_409(self):
+        from server.security import hash_admin_password
+
+        self.app.state.settings.skill_hub_admins = ["sec.admin"]
+        self.app.state.settings.admin_access_password_hash = hash_admin_password("test-admin-pin")
+
+        # 1) Alice registers her (alice.kim, alice) pair via normal presence
+        self.assertEqual(
+            self.client.post(
+                "/api/presence",
+                headers={"X-Knox-Id": "alice.kim", "X-Agent-User": "alice"},
+                json={"client_id": "t1"},
+            ).status_code,
+            200,
+        )
+
+        # 2) Bob attempts to use alice.kim -> blocked with 409 + exact owner message!
+        c_cfg = self.client.get("/api/config", headers={"X-Knox-Id": "alice.kim", "X-Agent-User": "bob"}).json()
+        self.assertEqual(c_cfg["knox_conflict_owner"], "alice")
+        self.assertEqual(
+            c_cfg["knox_conflict_message"],
+            "이미 alice가 사용 중입니다. 본인이 아닌 경우, 관리자에게 조치 요청해주세요.",
+        )
+
+        c_pres = self.client.post(
+            "/api/presence",
+            headers={"X-Knox-Id": "alice.kim", "X-Agent-User": "bob"},
+            json={"client_id": "t2"},
+        )
+        self.assertEqual(c_pres.status_code, 409)
+        self.assertEqual(c_pres.json()["error_code"], "KNOX_ID_CONFLICT")
+        self.assertEqual(c_pres.json()["owner_whoami"], "alice")
+        self.assertEqual(
+            c_pres.json()["detail"],
+            "이미 alice가 사용 중입니다. 본인이 아닌 경우, 관리자에게 조치 요청해주세요.",
+        )
+
+        c_chat = self.client.post(
+            "/api/chat/turn",
+            headers={"X-Knox-Id": "alice.kim", "X-Agent-User": "bob"},
+            json={"messages": [{"role": "user", "content": "hi"}]},
+        )
+        self.assertEqual(c_chat.status_code, 409)
+        self.assertEqual(c_chat.json()["error_code"], "KNOX_ID_CONFLICT")
+
+        # Original owner 'alice' is NOT blocked!
+        self.fake_llm.scripted_responses = [{"role": "assistant", "content": "ok"}]
+        self.assertEqual(
+            self.client.post(
+                "/api/chat/turn",
+                headers={"X-Knox-Id": "alice.kim", "X-Agent-User": "alice"},
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            ).status_code,
+            200,
+        )
+
+        # 3) Admin cannot blacklist self
+        self.assertEqual(
+            self.client.post(
+                "/api/admin/blacklist",
+                headers={"X-Agent-User": "sec.admin"},
+                json={"password": "test-admin-pin", "whoami": "sec.admin", "action": "add"},
+            ).status_code,
+            400,
+        )
+
+        # 4) Admin blacklists 'bob' -> bob gets 404 across all app APIs!
+        bl_add = self.client.post(
+            "/api/admin/blacklist",
+            headers={"X-Agent-User": "sec.admin"},
+            json={"password": "test-admin-pin", "whoami": "bob", "action": "add", "reason": "타인 ID 도용"},
+        )
+        self.assertEqual(bl_add.status_code, 200)
+        self.assertEqual(len(bl_add.json()["report"]["blacklisted"]), 1)
+
+        self.assertEqual(self.client.get("/api/config", headers={"X-Agent-User": "bob"}).status_code, 404)
+        self.assertEqual(
+            self.client.post("/api/presence", headers={"X-Agent-User": "bob"}, json={"client_id": "t2"}).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/chat/turn",
+                headers={"X-Knox-Id": "bob.lee", "X-Agent-User": "bob"},
+                json={"messages": [{"role": "user", "content": "hi"}]},
+            ).status_code,
+            404,
+        )
+        self.assertEqual(self.client.get("/api/skills", headers={"X-Agent-User": "bob"}).status_code, 404)
+
+        # 5) Admin removes 'bob' from blacklist -> bob can use his own bob.lee KNOX ID again
+        bl_rm = self.client.post(
+            "/api/admin/blacklist",
+            headers={"X-Agent-User": "sec.admin"},
+            json={"password": "test-admin-pin", "whoami": "bob", "action": "remove"},
+        )
+        self.assertEqual(bl_rm.status_code, 200)
+        self.assertEqual(self.client.get("/api/config", headers={"X-Agent-User": "bob"}).status_code, 200)
+
+        # 6) Admin deletes (alice.kim, alice) & (alice.kim, bob) pair -> releases KNOX ID ownership cleanly
+        self.assertEqual(
+            self.client.post(
+                "/api/admin/access-pairs/delete",
+                headers={"X-Agent-User": "sec.admin"},
+                json={"password": "test-admin-pin", "knox_id": "alice.kim", "whoami": "alice"},
+            ).status_code,
+            200,
+        )
+        c_after = self.client.get("/api/config", headers={"X-Knox-Id": "alice.kim", "X-Agent-User": "bob"}).json()
+        self.assertEqual(c_after["knox_conflict_owner"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

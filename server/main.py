@@ -7,7 +7,7 @@ from typing import Dict, Optional, Tuple
 import time
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from server.chat_runs import ChatRunManager
@@ -48,13 +48,47 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.middleware("http")
     async def add_csp_headers(request: Request, call_next):
         path = request.url.path
+        knox_hdr = (request.headers.get("X-Knox-Id") or "").strip()
+        agent_hdr = (request.headers.get("X-Agent-User") or "").strip()
+
+        # 1) Blacklisted whoami -> immediate 404 Not Found across all app APIs
+        if (
+            path.startswith("/api/")
+            and not path.startswith("/api/admin/")
+            and path not in ("/api/health", "/api/agent/version")
+            and agent_hdr
+            and app.state.db.is_os_user_blacklisted(agent_hdr)
+        ):
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+
+        # 2) KNOX ID duplicate ownership conflict -> record attempt for audit & block usage with 409
+        is_conflict_checked_path = (
+            path.startswith("/api/chat/")
+            or path == "/api/presence"
+            or (request.method == "POST" and path in ("/api/skills", "/api/skills/extract"))
+        )
+        if is_conflict_checked_path and knox_hdr and agent_hdr:
+            owner_whoami = app.state.db.check_knox_id_conflict(knox_hdr, agent_hdr)
+            if owner_whoami:
+                try:
+                    app.state.db.record_access_identity_pair(knox_hdr, agent_hdr)
+                except Exception:
+                    pass
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error_code": "KNOX_ID_CONFLICT",
+                        "owner_whoami": owner_whoami,
+                        "knox_id": knox_hdr,
+                        "detail": f"이미 {owner_whoami}가 사용 중입니다. 본인이 아닌 경우, 관리자에게 조치 요청해주세요.",
+                    },
+                )
+
         if (
             path.startswith("/api/")
             and not path.startswith("/api/admin/")
             and path not in ("/api/config", "/api/health", "/api/agent/version")
         ):
-            knox_hdr = (request.headers.get("X-Knox-Id") or "").strip()
-            agent_hdr = (request.headers.get("X-Agent-User") or "").strip()
             if knox_hdr or agent_hdr:
                 try:
                     app.state.db.record_access_identity_pair(knox_hdr, agent_hdr)
@@ -138,6 +172,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 detail=f"비밀번호 시도 횟수가 너무 많습니다. {retry_after}초 후 다시 시도해 주세요.",
                 headers={"Retry-After": str(retry_after)},
             )
+        if not cfg.admin_access_password_hash:
+            raise HTTPException(
+                status_code=503,
+                detail="서버 .env에 ADMIN_ACCESS_PASSWORD_HASH가 설정되어 있지 않습니다.",
+            )
         if not verify_admin_password(password, cfg.admin_access_password_hash):
             raise HTTPException(
                 status_code=403,
@@ -186,6 +225,71 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         _authorize_admin_access(request, password)
         return _render_access_pairs_response(app.state.db.list_access_identity_pairs(), fmt)
 
+    @app.post("/api/admin/blacklist")
+    async def admin_manage_blacklist(request: Request):
+        """Admin-only: add or remove a whoami ID from the blacklist (404 block)."""
+        body = {}
+        try:
+            parsed = await request.json()
+            if isinstance(parsed, dict):
+                body = parsed
+        except Exception:
+            body = {}
+        password = str(body.get("password") or request.headers.get("X-Admin-Password") or "").strip()
+        _authorize_admin_access(request, password)
+
+        actor = (request.headers.get("X-Agent-User") or "").strip()
+        target = str(body.get("whoami") or body.get("os_user") or "").strip()
+        action = str(body.get("action") or "add").strip().lower()
+        reason = str(body.get("reason") or "").strip()
+        if not target:
+            raise HTTPException(status_code=400, detail="대상 whoami ID를 입력해 주세요.")
+
+        admins = {a.strip().lower() for a in (cfg.skill_hub_admins or []) if a and a.strip()}
+        if action == "add":
+            if target.lower() in admins or target.lower() == actor.lower():
+                raise HTTPException(status_code=400, detail="관리자 계정은 Blacklist에 등록할 수 없습니다.")
+            entry = app.state.db.add_blacklist_user(target, reason=reason, added_by=actor)
+            return {
+                "ok": True,
+                "action": "add",
+                "entry": entry,
+                "report": app.state.db.list_access_identity_pairs(),
+            }
+        if action in ("remove", "delete", "unban"):
+            removed = app.state.db.remove_blacklist_user(target)
+            return {
+                "ok": True,
+                "action": "remove",
+                "removed": removed,
+                "report": app.state.db.list_access_identity_pairs(),
+            }
+        raise HTTPException(status_code=400, detail="유효하지 않은 action입니다 (add 또는 remove).")
+
+    @app.post("/api/admin/access-pairs/delete")
+    async def admin_delete_access_pair(request: Request):
+        """Admin-only: delete a specific (knox_id, whoami) pair to resolve KNOX ID ownership conflicts."""
+        body = {}
+        try:
+            parsed = await request.json()
+            if isinstance(parsed, dict):
+                body = parsed
+        except Exception:
+            body = {}
+        password = str(body.get("password") or request.headers.get("X-Admin-Password") or "").strip()
+        _authorize_admin_access(request, password)
+
+        knox_id = str(body.get("knox_id") or "").strip()
+        whoami = str(body.get("whoami") or body.get("os_user") or "").strip()
+        if not knox_id and not whoami:
+            raise HTTPException(status_code=400, detail="삭제할 페어 정보가 필요합니다.")
+        deleted = app.state.db.delete_access_identity_pair(knox_id, whoami)
+        return {
+            "ok": True,
+            "deleted": deleted,
+            "report": app.state.db.list_access_identity_pairs(),
+        }
+
     @app.get("/api/health")
     def health():
         _prune_presence()
@@ -204,6 +308,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.get("/api/config")
     def client_config(request: Request):
+        knox_hdr = (request.headers.get("X-Knox-Id") or "").strip()
+        agent_hdr = (request.headers.get("X-Agent-User") or "").strip()
+        conflict_owner = (
+            app.state.db.check_knox_id_conflict(knox_hdr, agent_hdr)
+            if (knox_hdr and agent_hdr)
+            else None
+        )
         return {
             "app_title": cfg.app_title,
             "agent_scheme": cfg.agent_scheme,
@@ -225,6 +336,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "max_local_tool_hops": cfg.max_local_tool_hops,
             "max_server_tool_hops": cfg.max_server_tool_hops,
             "is_admin": _is_admin_user(request),
+            "knox_conflict_owner": conflict_owner or "",
+            "knox_conflict_message": (
+                f"이미 {conflict_owner}가 사용 중입니다. 본인이 아닌 경우, 관리자에게 조치 요청해주세요."
+                if conflict_owner
+                else ""
+            ),
         }
 
     @app.get("/api/agent/version")

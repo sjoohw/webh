@@ -499,6 +499,97 @@ html, body {
 .admin-access-table tr.is-anomaly td {
   background: color-mix(in srgb, var(--warning, #d97706) 10%, transparent);
 }
+.admin-access-table tr.is-blacklisted td {
+  background: color-mix(in srgb, var(--danger, #dc2626) 10%, transparent);
+}
+.admin-blacklist-panel {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+.admin-blacklist-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.admin-blacklist-bar input {
+  flex: 1;
+  min-width: 120px;
+}
+.admin-bl-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.admin-bl-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--danger, #dc2626) 14%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--danger, #dc2626) 50%, var(--border));
+  color: var(--danger, #dc2626);
+}
+.admin-bl-chip button {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-weight: 700;
+  padding: 0 2px;
+}
+.admin-bl-badge {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  background: var(--danger, #dc2626);
+  color: #fff;
+}
+.admin-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.knox-conflict-msg {
+  margin: 4px 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--ink);
+  font-weight: 500;
+}
+.app-404-screen {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: #fff;
+  color: #111;
+  font-family: system-ui, -apple-system, sans-serif;
+}
+.app-404-screen h1 {
+  margin: 0;
+  font-size: 44px;
+  font-weight: 700;
+}
+.app-404-screen p {
+  margin: 0;
+  font-size: 15px;
+  color: #666;
+}
 
 /* Storage / Disk Quota Alert Banner & Settings Disk Pill */
 .storage-alert-banner {

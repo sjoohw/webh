@@ -1332,7 +1332,7 @@ class HarnessRelay {
       case "read_file": {
         return this._runInWorkspace(workspacePath, async (wp) => {
           const params = wp ? { ...args, workspace_path: wp } : args;
-          const res = await this.call("tool.read_file", params);
+          const res = await this.call("tool.read_file", params, false, cancelBucket);
           return this._guardLegacyReadResult(res, args);
         });
       }
@@ -1340,11 +1340,11 @@ class HarnessRelay {
         return this.grepFile(args, workspacePath);
       case "write_file":
         return this._runInWorkspace(workspacePath, (wp) =>
-          this.call("tool.write_file", wp ? { ...args, workspace_path: wp } : args)
+          this.call("tool.write_file", wp ? { ...args, workspace_path: wp } : args, false, cancelBucket)
         );
       case "list_dir":
         return this._runInWorkspace(workspacePath, (wp) =>
-          this.call("tool.list_dir", wp ? { ...args, workspace_path: wp } : args)
+          this.call("tool.list_dir", wp ? { ...args, workspace_path: wp } : args, false, cancelBucket)
         );
       case "run_cmd":
         return this._runInWorkspace(workspacePath, (wp) => {

@@ -218,16 +218,89 @@
     return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   }
 
-  function showToast(msg, isError = false) {
+  function jumpToSession(wsId, sessionId) {
+    if (!sessionId) return;
+    let resolvedWsId = wsId;
+    if (!resolvedWsId) {
+      for (const w of state.workspaces || []) {
+        if ((w.sessions || []).some((s) => s.id === sessionId)) {
+          resolvedWsId = w.id;
+          break;
+        }
+      }
+    }
+    if (!resolvedWsId) return;
+    switchTab("chat");
+    selectSession(resolvedWsId, sessionId).then(() => {
+      const box = $("chatMessages");
+      if (box) box.scrollTop = box.scrollHeight;
+    });
+  }
+
+  function showToast(msg, isError = false, opts = null) {
     const el = $("toast");
-    el.textContent = msg;
+    if (!el) return;
+    const options = opts && typeof opts === "object" ? opts : {};
+    const onClick =
+      typeof options.onClick === "function"
+        ? options.onClick
+        : options.sessionId
+          ? () => jumpToSession(options.wsId || "", options.sessionId)
+          : null;
+
+    el.innerHTML = "";
+    const msgSpan = document.createElement("span");
+    msgSpan.className = "toast-msg";
+    msgSpan.textContent = String(msg || "");
+    el.appendChild(msgSpan);
+
     el.classList.toggle("toast-error", Boolean(isError));
+    el.classList.toggle("toast-clickable", Boolean(onClick));
+    if (onClick) {
+      const hint = document.createElement("span");
+      hint.className = "toast-action-hint";
+      hint.textContent = options.actionLabel || "이동 →";
+      el.appendChild(hint);
+      el.title = "클릭하여 해당 화면으로 이동";
+      el.tabIndex = 0;
+      const runAction = () => {
+        clearTimeout(showToast._t);
+        el.classList.add("hidden");
+        el.classList.remove("toast-error", "toast-clickable");
+        el.onclick = null;
+        el.onkeydown = null;
+        try { onClick(); } catch (_) {}
+      };
+      el.onclick = runAction;
+      el.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          runAction();
+        }
+      };
+    } else {
+      el.removeAttribute("title");
+      el.removeAttribute("tabindex");
+      el.onclick = null;
+      el.onkeydown = null;
+    }
+
     el.classList.remove("hidden");
     clearTimeout(showToast._t);
+    const duration =
+      typeof options.durationMs === "number" && options.durationMs > 0
+        ? options.durationMs
+        : onClick
+          ? 6000
+          : isError
+            ? 4500
+            : 3200;
     showToast._t = setTimeout(() => {
       el.classList.add("hidden");
-      el.classList.remove("toast-error");
-    }, isError ? 4500 : 3200);
+      el.classList.remove("toast-error", "toast-clickable");
+      el.onclick = null;
+      el.onkeydown = null;
+    }, duration);
   }
 
   function escapeHtml(str) {
@@ -5539,13 +5612,31 @@
         notifyUserEvent(
           `LSF Job ${jid} 오류 종료`,
           `상태: ${curStatus}${namePart}`,
-          { urgent: true, force: true, sound: "urgent" }
+          {
+            urgent: true,
+            force: true,
+            sound: "urgent",
+            actionLabel: "Jobs 보기",
+            onClick: () => {
+              setRightSidebarOpen(true);
+              switchRightTab("hspice");
+            },
+          }
         );
       } else {
         notifyUserEvent(
           `LSF Job ${jid} 완료`,
           `상태: ${curStatus}${namePart}`,
-          { urgent: false, force: true, sound: "done" }
+          {
+            urgent: false,
+            force: true,
+            sound: "done",
+            actionLabel: "Jobs 보기",
+            onClick: () => {
+              setRightSidebarOpen(true);
+              switchRightTab("hspice");
+            },
+          }
         );
       }
     }
@@ -5582,10 +5673,20 @@
     }
   }
 
-  function notifyUserEvent(title, body = "", { urgent = false, force = false, sound = null } = {}) {
+  function notifyUserEvent(
+    title,
+    body = "",
+    { urgent = false, force = false, sound = null, wsId = "", sessionId = "", onClick = null, actionLabel = "" } = {}
+  ) {
     if (!state.notifyEnabled && !force) return;
     const shortTitle = String(title || "SPICEmate 알림");
     const shortBody = String(body || "").slice(0, 160);
+    const navAction =
+      typeof onClick === "function"
+        ? onClick
+        : sessionId
+          ? () => jumpToSession(wsId, sessionId)
+          : null;
 
     playNotificationSound(sound || (urgent ? "urgent" : "done"));
 
@@ -5597,7 +5698,13 @@
     if (typeof Notification !== "undefined" && Notification.permission === "granted" && (document.hidden || urgent || force)) {
       try {
         const n = new Notification(`SPICEmate · ${shortTitle}`, { body: shortBody });
-        n.onclick = () => { try { window.focus(); } catch (_) {} n.close(); };
+        n.onclick = () => {
+          try { window.focus(); } catch (_) {}
+          if (navAction) {
+            try { navAction(); } catch (_) {}
+          }
+          n.close();
+        };
         browserNotified = true;
       } catch (_) {}
     }
@@ -5608,7 +5715,11 @@
     }
 
     // Always show in-page toast so switching tabs (within SPICEmate or returning from another tab) surfaces it cleanly
-    showToast(`🔔 ${shortTitle}${shortBody ? ` — ${shortBody}` : ""}`);
+    showToast(
+      `🔔 ${shortTitle}${shortBody ? ` — ${shortBody}` : ""}`,
+      false,
+      navAction ? { onClick: navAction, actionLabel: actionLabel || "세션 이동 →" } : null
+    );
   }
 
   // ---- Editable Prompt & Steer Queue Bar (#8) ----
@@ -5763,9 +5874,17 @@
       sRun.pendingApproval = { toolName: fnName, detailHtml, onDecision, resolve };
       renderWorkspaceTree();
       const sessTag = sRun.session?.title ? `[${sRun.session.title}] ` : "";
-      notifyUserEvent("실행 승인 대기", `${sessTag}${fnName} 실행 승인이 필요합니다.`, { urgent: true });
+      notifyUserEvent("실행 승인 대기", `${sessTag}${fnName} 실행 승인이 필요합니다.`, {
+        urgent: true,
+        wsId: sRun.wsId || "",
+        sessionId: sRun.sessionId,
+      });
       if (state.activeSessionId !== sRun.sessionId) {
-        showToast(`${sessTag}${fnName} 실행 승인이 필요합니다. 좌측 세션을 클릭해 승인해 주세요.`);
+        showToast(
+          `${sessTag}${fnName} 실행 승인이 필요합니다.`,
+          false,
+          { wsId: sRun.wsId || "", sessionId: sRun.sessionId, actionLabel: "세션 이동 →" }
+        );
       }
       if (sRun.view) {
         sRun.view.showApprovalCard(fnName, detailHtml, onDecision);
@@ -7441,6 +7560,22 @@
       compactedThoughtCount: 0,
       lastCtxRefreshAt: 0,
       view: null,
+      cancelled: false,
+      _cancelRejectors: [],
+    };
+    sRun.onCancelAbort = new Promise((_, reject) => {
+      sRun._cancelRejectors.push(reject);
+    });
+    // Prevent unhandledRejection noise if nobody is racing onCancelAbort at cancel time
+    sRun.onCancelAbort.catch(() => {});
+
+    const makeAbortError = () => {
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      return err;
+    };
+    const throwIfCancelled = () => {
+      if (sRun.cancelled) throw makeAbortError();
     };
 
     state.sessionRuns.set(sessionId, sRun);
@@ -7519,6 +7654,7 @@
             updateContextMeterUI();
           }
         }
+        throwIfCancelled();
         setRunStatus("자동 압축 완료 → 응답 생성 중...");
       }
       const maxHops = Math.max(1, Number(state.config.max_local_tool_hops) || MAX_LOCAL_TOOL_HOPS);
@@ -7563,6 +7699,7 @@
       };
 
       for (let hop = startHop; hop < maxHops; hop++) {
+        throwIfCancelled();
         sRun.hop = hop;
         sRun.abortController = new AbortController();
         let currentRunId = pendingResumeRunId;
@@ -7720,6 +7857,7 @@
             new Set(["done", "tool_calls", "error"])
           );
         } catch (streamErr) {
+          if (sRun.cancelled) throw makeAbortError();
           if (streamErr && streamErr.name === "AbortError" && sRun.midStreamCompactTriggered) {
             sRun.midStreamCompactTriggered = false;
             sRun.midFlightCompactCount += 1;
@@ -7751,6 +7889,7 @@
           throw streamErr;
         }
 
+        throwIfCancelled();
         if (streamError) {
           // Defensive Auto-Compact on context length overflow
           if (
@@ -7869,9 +8008,17 @@
               }
               const sessTag = session?.title ? `[${session.title}] ` : "";
               const questionNarration = splitInlineThinkTags(stepNarration).cleanText.trim();
-              notifyUserEvent("추가 조건 확인", `${sessTag}${fnArgs?.title || "에이전트가 질문 카드를 보냈습니다."}`, { urgent: true });
+              notifyUserEvent("추가 조건 확인", `${sessTag}${fnArgs?.title || "에이전트가 질문 카드를 보냈습니다."}`, {
+                urgent: true,
+                wsId,
+                sessionId,
+              });
               if (state.activeSessionId !== sessionId) {
-                showToast(`${sessTag}추가 조건 확인 질문이 도착했습니다. 좌측 세션을 클릭해 답변해 주세요.`);
+                showToast(
+                  `${sessTag}추가 조건 확인 질문이 도착했습니다.`,
+                  false,
+                  { wsId, sessionId, actionLabel: "세션 이동 →" }
+                );
               }
               const qRes = await new Promise((resolve) => {
                 let settled = false;
@@ -7899,6 +8046,7 @@
                   sRun.view.showQuestionCard(fnArgs, onDone, { narration: questionNarration });
                 }
               });
+              throwIfCancelled();
               preparedCalls.push({
                 idx,
                 tc,
@@ -7909,7 +8057,9 @@
               });
               continue;
             }
+            throwIfCancelled();
             const approval = await requestToolApproval(sRun, fnName, fnArgs);
+            throwIfCancelled();
             preparedCalls.push({ idx, tc, fnName, fnArgs, allowed: Boolean(approval.allowed) });
           }
 
@@ -7966,6 +8116,7 @@
           sRun.localToolRunning = true;
           try {
             for (const wave of waves) {
+              throwIfCancelled();
               const uniqueNames = [...new Set(wave.items.map((it) => it.fnName))];
               if (wave.items.length > 1) {
                 setRunStatus(`로컬 에이전트 병렬 실행 중 (${wave.items.length}개: ${uniqueNames.slice(0, 3).join(", ")}${stepLabel})...`);
@@ -7977,10 +8128,14 @@
                 wave.items.map(async (item) => {
                   const { idx, fnName, fnArgs } = item;
                   try {
-                    const localRes = await relay.executeLocalTool(fnName, fnArgs, {
-                      workspacePath: runWorkspacePath,
-                      cancelBucket: sRun.activeReqIds,
-                    });
+                    const localRes = await Promise.race([
+                      relay.executeLocalTool(fnName, fnArgs, {
+                        workspacePath: runWorkspacePath,
+                        cancelBucket: sRun.activeReqIds,
+                      }),
+                      sRun.onCancelAbort,
+                    ]);
+                    throwIfCancelled();
                     const resultContent = JSON.stringify(localRes);
                     resultsByIdx[idx] = { resultContent, localRes };
 
@@ -8037,6 +8192,9 @@
                       shouldPollJobsAfterHop = true;
                     }
                   } catch (err) {
+                    if (sRun.cancelled || err?.name === "AbortError") {
+                      throw makeAbortError();
+                    }
                     resultsByIdx[idx] = {
                       resultContent: JSON.stringify({ error: err.message }),
                       localRes: null,
@@ -8044,10 +8202,12 @@
                   }
                 })
               );
+              throwIfCancelled();
             }
           } finally {
             sRun.localToolRunning = false;
           }
+          throwIfCancelled();
 
           if (newlySubmittedJobIds.length > 0) {
             showToast(`Job ${[...new Set(newlySubmittedJobIds)].join(", ")} 자동 추적 등록됨`);
@@ -8155,11 +8315,23 @@
     } catch (e) {
       if (state.pageUnloading) return;
       const partial = String(sRun.streamedText || "").trim();
-      if (e.name === "AbortError") {
+      if (sRun.cancelled || e?.name === "AbortError") {
         wasAborted = true;
         finalAssistantText = partial
           ? `${partial}\n\n---\n*(사용자가 실행을 중단했습니다.)*`
           : "사용자가 실행을 중단했습니다.";
+        // Keep OpenAI message history valid if aborted mid-tool-call (before tool results were appended)
+        const tailMsg = sessionMessages.length ? sessionMessages[sessionMessages.length - 1] : null;
+        if (tailMsg && tailMsg.role === "assistant" && Array.isArray(tailMsg.tool_calls) && tailMsg.tool_calls.length) {
+          for (const tc of tailMsg.tool_calls) {
+            sessionMessages.push({
+              role: "tool",
+              tool_call_id: tc.id || "",
+              name: tc.function?.name || "tool",
+              content: JSON.stringify({ cancelled: true, error: "사용자가 실행을 중단했습니다." }),
+            });
+          }
+        }
         if (sessionMessages.length && sessionMessages[sessionMessages.length - 1].role === "tool") {
           sessionMessages.push({ role: "assistant", content: finalAssistantText });
         }
@@ -8251,14 +8423,18 @@
         if (state.activeSessionId === sessionId) {
           updateContextMeterUI(session?.lastUsagePromptTokens || 0);
         } else if (session) {
-          showToast(`'${session.title}' 응답이 완료되었습니다.`);
+          showToast(
+            `'${session.title}' 응답이 완료되었습니다.`,
+            false,
+            { wsId, sessionId, actionLabel: "세션 이동 →" }
+          );
         }
       }
 
       if (!state.nightRun || !state.nightRun.active || state.nightRun.sessionId !== sessionId) {
         const sessTag = session?.title ? `[${session.title}] ` : "";
         const preview = `${sessTag}${String(finalAssistantText || "").replace(/\s+/g, " ").slice(0, 80)}`;
-        notifyUserEvent("응답 완료", preview);
+        notifyUserEvent("응답 완료", preview, { wsId, sessionId });
       }
 
       if (nextFollowup) {
@@ -8272,11 +8448,18 @@
 
   async function stopGeneration(targetSessionId = null) {
     const sid = typeof targetSessionId === "string" && targetSessionId ? targetSessionId : state.activeSessionId;
+    if (state.nightRun && state.nightRun.active && state.nightRun.sessionId === sid) {
+      state.nightRun.cancelled = true;
+    }
     const sRun = getSessionRun(sid);
     if (!sRun) {
       syncComposerForActiveSession();
       return;
     }
+    if (sRun.cancelled) return;
+    sRun.cancelled = true;
+    sRun.statusLabel = "실행 중단 중...";
+    if (sRun.view) sRun.view.setStatus("실행 중단 중...");
     const rid = sRun.runId;
     sRun.steerQueue = [];
     sRun.promptQueue = [];
@@ -8293,8 +8476,14 @@
       renderWorkspaceTree();
       r({ answered: false, skipped: true, cancelled: true });
     }
+    if (Array.isArray(sRun._cancelRejectors) && sRun._cancelRejectors.length) {
+      const abortErr = new Error("Aborted");
+      abortErr.name = "AbortError";
+      const rejectors = sRun._cancelRejectors.splice(0, sRun._cancelRejectors.length);
+      rejectors.forEach((rej) => { try { rej(abortErr); } catch (_) {} });
+    }
     if (sRun.abortController) {
-      sRun.abortController.abort();
+      try { sRun.abortController.abort(); } catch (_) {}
     }
     if (rid) {
       fetch(`/api/chat/runs/${encodeURIComponent(rid)}/cancel`, {
@@ -8303,7 +8492,7 @@
       }).catch(() => {});
     }
     if (relay.connected) {
-      await relay.cancelRunningTool(sRun.activeReqIds);
+      relay.cancelRunningTool(sRun.activeReqIds).catch(() => {});
     }
   }
 
@@ -8500,8 +8689,8 @@
       if (state.activeSessionId === targetSessionId) {
         appendCompactDivider(summaryMsg);
       }
-      showToast(summaryMsg);
-      notifyUserEvent("⚡ 자율 실행 종료", summaryMsg, { urgent: true });
+      showToast(summaryMsg, false, { wsId: targetWsId, sessionId: targetSessionId, actionLabel: "세션 이동 →" });
+      notifyUserEvent("⚡ 자율 실행 종료", summaryMsg, { urgent: true, wsId: targetWsId, sessionId: targetSessionId });
     }
   }
 

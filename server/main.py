@@ -412,6 +412,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "local_mcp_servers": cfg.local_mcp_servers,
             "job_monitor_filters": cfg.job_monitor_filters,
             "local_env_script": cfg.local_env_script,
+            "default_python_venv": cfg.agent_python_venv,
             "max_local_tool_hops": cfg.max_local_tool_hops,
             "max_server_tool_hops": cfg.max_server_tool_hops,
             "is_admin": _is_admin_user(request),

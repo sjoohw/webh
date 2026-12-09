@@ -202,6 +202,14 @@
                   <span>[접속 완료]</span>
                 </div>
               </div>
+              <div class="dos-boot-hero" aria-hidden="true"><b>SPICEmate BIOS v2.0</b>   DVC / SRAM2 Workbench
+Memory Test : 640K OK
+HSPICE Engine ........ Ready
+Skill Hub ............ Ready
+
+Starting SPICEmate-DOS...
+
+C:\&gt; SPICEMATE.EXE /HSPICE<span class="dos-cursor"></span></div>
               <div class="welcome-eyebrow">SPICEMATE · DVC / SRAM2 WORKBENCH</div>
               <h1 class="welcome-title">여러분의 HSPICE 노하우를<br/>LLM에게 알려주고 맘껏 시켜주세요.</h1>
               <p class="welcome-desc">
@@ -606,6 +614,18 @@
           <span class="step-num">05</span>
           <div class="step-body">
             <div class="step-title-row">
+              <div class="step-title">Python 가상환경 (venv)</div>
+            </div>
+            <input id="cfgPythonVenv" type="text" class="mono-input" placeholder="비우면 기본 환경 사용" autocomplete="off" spellcheck="false" />
+            <div class="field-hint">에이전트가 Python을 실행할 때 쓸 venv 폴더 경로입니다. 예: <code>~/venvs/myenv</code></div>
+            <div id="cfgPythonVenvError" class="add-ws-error hidden" role="alert"></div>
+          </div>
+        </div>
+
+        <div class="install-step">
+          <span class="step-num">06</span>
+          <div class="step-body">
+            <div class="step-title-row">
               <div class="step-title">개인 상시 지침 (<code>AGENTS.md</code>)</div>
               <span id="cfgAgentsMdStatus" class="disk-space-pill is-unknown">미작성</span>
             </div>
@@ -618,7 +638,7 @@
         </div>
 
         <div id="settingsInstallSection" class="install-step">
-          <span class="step-num">06</span>
+          <span class="step-num">07</span>
           <div class="step-body">
             <div class="step-title">로컬 에이전트 1회 설치 (<code>sudo</code> 불필요)</div>
             <div class="code-copy-box">
@@ -829,8 +849,8 @@
         </label>
         <div class="form-grid">
           <label>
-            카테고리 (Default 또는 Tech명)
-            <input id="skCategory" type="text" list="skCategoryList" placeholder="Default 또는 공정/Tech명" />
+            카테고리 (공정/Tech명)
+            <input id="skCategory" type="text" list="skCategoryList" placeholder="공정/Tech명 (Default는 서버 관리자 전용)" />
             <datalist id="skCategoryList"></datalist>
           </label>
           <label>
@@ -1164,6 +1184,10 @@
           <label class="form-row">
             <span>제목 (Title) <span class="req-mark">*</span></span>
             <input id="hubUploadTitle" type="text" placeholder="Skill Hub에 표시될 스킬 제목" maxlength="160" required />
+          </label>
+          <label class="form-row">
+            <span>카테고리 (공정/Tech명) <span class="req-mark">*</span></span>
+            <input id="hubUploadCategory" type="text" list="skCategoryList" placeholder="공정/Tech명 (Default는 서버 관리자 전용)" maxlength="64" />
           </label>
           <label class="form-row">
             태그 (쉼표로 구분)

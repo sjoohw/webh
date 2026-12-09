@@ -39,6 +39,7 @@ class HarnessRelay {
     this._wsMutex = Promise.resolve();
     this._schedulerEnvCache = null;
     this.localEnvScript = "";
+    this.pythonVenv = "";
     this._storageKey = "spicemate_relay_session_v1";
 
     if (typeof document !== "undefined" && document.addEventListener) {
@@ -1305,6 +1306,26 @@ class HarnessRelay {
     this.localEnvScript = HarnessRelay.sanitizeEnvScriptPath(path);
   }
 
+  // Python venv applied to LLM run_cmd calls (personal path, else server default; "" = login-shell python).
+  setPythonVenv(path) {
+    this.pythonVenv = HarnessRelay.sanitizeEnvScriptPath(String(path || "").trim().replace(/\/+$/, ""));
+  }
+
+  // Shell-quote a sanitized path (no quotes/spaces possible), expanding a leading "~" to $HOME.
+  static shellQuotePath(p) {
+    if (p === "~") return '"$HOME"';
+    if (p.startsWith("~/")) return `"$HOME"'${p.slice(1)}'`;
+    return `'${p}'`;
+  }
+
+  // Activates the venv (VIRTUAL_ENV + its bin first in PATH) only if it exists; silently skipped otherwise.
+  static buildPythonVenvPrefix(venvPath) {
+    const p = HarnessRelay.sanitizeEnvScriptPath(venvPath);
+    if (!p) return "";
+    const q = HarnessRelay.shellQuotePath(p);
+    return `_wh_venv=${q}; if [ -d "$_wh_venv/bin" ]; then export VIRTUAL_ENV="$_wh_venv"; export PATH="$_wh_venv/bin:$PATH"; unset PYTHONHOME; fi; unset _wh_venv\n`;
+  }
+
   static sanitizeEnvScriptPath(raw) {
     const s = String(raw || "").trim();
     if (!s || s.length > 512) return "";
@@ -1460,6 +1481,12 @@ class HarnessRelay {
           if (this.localEnvScript && typeof baseArgs.command === "string" && baseArgs.command.trim()) {
             const envPrefix = `if [ -z "\${_WEBH_ENV_LOADED:-}" ] && [ -r '${this.localEnvScript}' ]; then . '${this.localEnvScript}' >/dev/null 2>&1 || true; export _WEBH_ENV_LOADED=1; fi\n`;
             baseArgs.command = envPrefix + baseArgs.command;
+          }
+          // Python venv (personal path, else server default) — inserted after the env-script line so its bin wins in PATH
+          if (this.pythonVenv && typeof baseArgs.command === "string" && baseArgs.command.trim()) {
+            const venvPrefix = HarnessRelay.buildPythonVenvPrefix(this.pythonVenv);
+            const envLineEnd = this.localEnvScript ? baseArgs.command.indexOf("\n") + 1 : 0;
+            baseArgs.command = baseArgs.command.slice(0, envLineEnd) + venvPrefix + baseArgs.command.slice(envLineEnd);
           }
           return this.call("tool.run_cmd", baseArgs, true, cancelBucket);
         });

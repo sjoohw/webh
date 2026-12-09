@@ -83,6 +83,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
                 json={
                     "title": f"HSPICE Debug Skill {i}",
                     "description": f"Transient convergence guide number {i}",
+                    "category": "TECH_T",
                     "tags": ["hspice", f"tag{i}"],
                     "content_md": f"## 절차\n/user/eng_{i}/sim/run.sp 실행 확인 (서버 10.20.30.{i})",
                 },
@@ -162,6 +163,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
             json={
                 "title": "DC Sweep Guide",
                 "description": "DC sweep convergence tuning",
+                "category": "TECH_T",
                 "tags": ["hspice", "dc"],
                 "content_md": "## 절차\n.option GMINDC=1e-11",
             },
@@ -336,6 +338,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
                 "slug": parsed["slug"],
                 "title": parsed["title"],
                 "description": parsed["description"],
+                "category": "TECH_T",
                 "tags": parsed["tags"],
                 "content_md": parsed["content_md"],
                 "files": [
@@ -767,10 +770,11 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertIn("Markdown 이미지 문법", sys_prompt)
 
     def test_skill_hub_category_crud_filter_and_migration(self):
-        # 1) Create skills across Default, TECH_A, TECH_B
+        # 1) Create skills across Default (admin only), TECH_A, TECH_B
+        self.app.state.settings.skill_hub_admins = ["hub.admin"]
         r1 = self.client.post(
             "/api/skills",
-            headers={"X-Agent-User": "alice"},
+            headers={"X-Agent-User": "hub.admin"},
             json={
                 "title": "공통 로그 점검",
                 "description": "공통 절차",
@@ -914,6 +918,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
             json={
                 "title": "Script Skill",
                 "description": "Uses subprocess shell",
+                "category": "TECH_T",
                 "content_md": "```python\nimport os\nos.system('ls -la')\n```\n",
             },
         )
@@ -983,7 +988,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
             ok_up = self.client.post(
                 "/api/skills",
                 headers={"X-Agent-User": "spammer", "X-Knox-Id": "spammer.k"},
-                json={"title": f"Spam {i}", "description": "Desc", "content_md": "Safe body"},
+                json={"title": f"Spam {i}", "description": "Desc", "category": "TECH_T", "content_md": "Safe body"},
             )
             self.assertEqual(ok_up.status_code, 201)
         blocked_up = self.client.post(
@@ -1391,6 +1396,81 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual(migrated[0]["version"], "1.0")
         self.assertEqual(migrated[0]["co_authors"], [])
 
+    def test_agent_python_venv_default_exposed_in_config(self):
+        import os
+        from server.config import Settings
+
+        prev = os.environ.get("AGENT_PYTHON_VENV")
+        try:
+            os.environ["AGENT_PYTHON_VENV"] = "/tools/shared/venv/"
+            self.assertEqual(Settings().agent_python_venv, "/tools/shared/venv")
+            os.environ["AGENT_PYTHON_VENV"] = "/bad path'; rm -rf /"
+            self.assertEqual(Settings().agent_python_venv, "")
+            os.environ.pop("AGENT_PYTHON_VENV", None)
+            self.assertEqual(Settings().agent_python_venv, "")
+        finally:
+            if prev is None:
+                os.environ.pop("AGENT_PYTHON_VENV", None)
+            else:
+                os.environ["AGENT_PYTHON_VENV"] = prev
+
+        self.app.state.settings.agent_python_venv = "/tools/shared/venv"
+        self.assertEqual(self.client.get("/api/config").json()["default_python_venv"], "/tools/shared/venv")
+        # The settings page never pre-fills the server default
+        html = self.client.get("/").text
+        self.assertIn('id="cfgPythonVenv"', html)
+        self.assertNotIn("/tools/shared/venv", html)
+
+    def test_default_category_is_admin_only_on_skill_hub(self):
+        from server.db import is_default_category_alias, normalize_category
+
+        for alias in ("Default", "default", "DEFAULT", " De-fault. ", "d e f a u l t", "_default_", "디폴트"):
+            self.assertTrue(is_default_category_alias(alias), alias)
+            self.assertEqual(normalize_category(alias), "Default")
+        for other in ("TECH_A", "defaults", "default2", "N3E"):
+            self.assertFalse(is_default_category_alias(other), other)
+
+        self.app.state.settings.skill_hub_admins = ["hub.admin"]
+        user = {"X-Agent-User": "dora", "X-Knox-Id": "dora.k"}
+        admin = {"X-Agent-User": "hub.admin"}
+
+        def body(title, category=None, **extra):
+            b = {"title": title, "description": "desc", "content_md": "safe body", **extra}
+            if category is not None:
+                b["category"] = category
+            return b
+
+        # 1) Non-admin: any Default spelling, or no category at all -> 403
+        for i, cat in enumerate(("Default", "default", "DEFAULT", " De-fault ", "디폴트", None)):
+            r = self.client.post("/api/skills", headers=user, json=body(f"Blocked {i}", cat))
+            self.assertEqual(r.status_code, 403, cat)
+            self.assertIn("관리자", r.json()["detail"])
+        # Non-admin with a real category is fine
+        own = self.client.post("/api/skills", headers=user, json=body("Own skill", "TECH_A"))
+        self.assertEqual(own.status_code, 201)
+
+        # 2) Admin can create Default (any spelling normalizes to "Default")
+        adm = self.client.post("/api/skills", headers=admin, json=body("Admin common", "default", co_authors=["dora"]))
+        self.assertEqual(adm.status_code, 201)
+        self.assertEqual(adm.json()["category"], "Default")
+
+        # 3) Non-admin cannot move own skill into Default
+        mv = self.client.put(
+            f"/api/skills/{own.json()['id']}",
+            headers=user,
+            json=body("Own skill", "DEFAULT"),
+        )
+        self.assertEqual(mv.status_code, 403)
+
+        # 4) Non-admin co-author may edit an existing Default skill without changing its category
+        keep = self.client.put(
+            f"/api/skills/{adm.json()['id']}",
+            headers=user,
+            json={"title": "Admin common", "description": "desc v2", "content_md": "safe body v2", "force_overwrite": True},
+        )
+        self.assertEqual(keep.status_code, 200, keep.text)
+        self.assertEqual(keep.json()["category"], "Default")
+
     def test_skill_co_authors_permissions_and_updates(self):
         # 1) Author 'alice' creates a skill with co_authors ['bob', 'alice'] (primary author auto-excluded)
         create_res = self.client.post(
@@ -1723,7 +1803,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
                 "slug": "hspice-timestep-fix",
                 "title": "HSPICE Transient Timestep 수렴 오류 해결",
                 "description": "timestep too small 수렴 실패 시 .option GEAR 및 GMIN 조정 절차",
-                "category": "Default",
+                "category": "TECH_T",
                 "tags": ["hspice", "timestep", "convergence"],
                 "content_md": "# Timestep Fix\nUse .option method=gear gmin=1e-11",
             },
@@ -1838,7 +1918,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
                 "title": "HSPICE timestep 수렴 에러 정리",
                 "description": "transient timestep too small 해결법",
                 "tags": ["hspice", "timestep"],
-                "category": "Default",
+                "category": "TECH_T",
             },
         )
         self.assertEqual(sim_res.status_code, 200)
@@ -1853,7 +1933,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
             json={
                 "title": "HSPICE timestep 수렴 에러 정리",
                 "tags": ["hspice", "timestep"],
-                "category": "Default",
+                "category": "TECH_T",
                 "exclude_id": s_conv["id"],
             },
         )

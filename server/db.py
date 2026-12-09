@@ -116,10 +116,23 @@ def slugify(text: str) -> str:
     return cleaned or "untitled-skill"
 
 
+def is_default_category_alias(raw: Optional[str]) -> bool:
+    """True for any spelling that would read as the reserved "Default" category.
+
+    Covers case/whitespace/punctuation variants ("default", "DEFAULT", " De-fault. ", "d e f a u l t")
+    and the Korean "디폴트".
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return False
+    collapsed = re.sub(r"[^0-9a-z가-힣]+", "", text.lower())
+    return collapsed in ("default", "디폴트")
+
+
 def normalize_category(raw: Optional[str]) -> str:
     cleaned = re.sub(r"[\r\n\t/\\]+", " ", str(raw or "")).strip()
     cleaned = re.sub(r"\s{2,}", " ", cleaned)[:64]
-    if not cleaned or cleaned.lower() == "default":
+    if not cleaned or is_default_category_alias(cleaned):
         return "Default"
     return cleaned
 

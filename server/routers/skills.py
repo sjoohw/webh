@@ -298,6 +298,29 @@ def _is_admin(settings: Settings, os_user: Optional[str]) -> bool:
     return bool(uid and uid in admins)
 
 
+DEFAULT_CATEGORY_ADMIN_ONLY_DETAIL = (
+    "'Default' 카테고리는 서버 관리자만 지정할 수 있습니다. 공정/Tech명 등 다른 카테고리를 입력해 주세요."
+)
+
+
+def _enforce_default_category_admin_only(
+    settings: Settings,
+    os_user: Optional[str],
+    category: str,
+    existing_category: Optional[str] = None,
+) -> None:
+    """Only Skill Hub admins (OS whoami) may put a skill into the reserved Default category.
+
+    ``category`` must already be normalized (empty / any "default" spelling -> "Default").
+    Keeping an existing Default skill in Default (no category change) is allowed for its editors.
+    """
+    if category != "Default" or _is_admin(settings, os_user):
+        return
+    if existing_category is not None and normalize_category(existing_category) == "Default":
+        return
+    raise HTTPException(status_code=403, detail=DEFAULT_CATEGORY_ADMIN_ONLY_DETAIL)
+
+
 def _can_delete_skill(
     skill: Dict[str, Any],
     settings: Settings,
@@ -656,6 +679,7 @@ def create_skill(
             status_code=400,
             detail=f"보안 정책상 업로드가 차단되었습니다: {'; '.join(block_reasons[:3])}",
         )
+    _enforce_default_category_admin_only(settings, os_user, category)
 
     try:
         created = db.create_skill(
@@ -739,6 +763,7 @@ def update_skill(
     raw_tags = payload.tags or meta.get("tags") or []
     tags = [str(t).strip()[:32] for t in raw_tags if str(t).strip()][: settings.skill_max_tags]
     category = normalize_category(payload.category or meta.get("category") or existing.get("category") or "Default")
+    _enforce_default_category_admin_only(settings, os_user, category, existing.get("category"))
     existing_ver = normalize_version(existing.get("version") or "1.0")
     if not payload.force_overwrite and payload.base_version and payload.base_version.strip():
         base_ver = normalize_version(payload.base_version)
@@ -902,6 +927,7 @@ async def merge_conflicting_skill_versions(
     hub_desc = (existing.get("description") or "").strip()
     loc_desc = (payload.description or loc_meta.get("description") or hub_desc).strip()
     merged_category = normalize_category(payload.category or loc_meta.get("category") or existing.get("category") or "Default")
+    _enforce_default_category_admin_only(settings, os_user, merged_category, existing.get("category"))
 
     seen_tags = set()
     merged_tags: List[str] = []

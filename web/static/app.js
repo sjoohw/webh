@@ -53,7 +53,7 @@
 
   const state = {
     config: { app_title: "SPICEmate for DVC/SRAM2", agent_scheme: "myagent", server_url: location.origin, llm_model: "" },
-    userConfig: { knox_id: "", default_workspace: "", session_storage_dir: "", onboarded: false },
+    userConfig: { knox_id: "", default_workspace: "", session_storage_dir: "", python_venv: "", onboarded: false },
     workspaces: [],
     activeWorkspaceId: null,
     activeSessionId: null,
@@ -439,11 +439,13 @@
           knox_id: String(parsed.knox_id || "").trim(),
           default_workspace: String(parsed.default_workspace || "").trim(),
           session_storage_dir: String(parsed.session_storage_dir || "").trim(),
+          python_venv: String(parsed.python_venv || "").trim(),
           onboarded: Boolean(parsed.onboarded),
         };
       }
     } catch (_) {}
     updateSettingsButtonUI();
+    applyPythonVenv();
   }
 
   function saveUserConfigLocal() {
@@ -451,6 +453,19 @@
       localStorage.setItem(STORAGE_USER_CONFIG, JSON.stringify(state.userConfig));
     } catch (_) {}
     updateSettingsButtonUI();
+    applyPythonVenv();
+  }
+
+  // Personal venv wins; otherwise the server default (never shown in the UI); "" = login-shell python.
+  function applyPythonVenv() {
+    relay.setPythonVenv(state.userConfig.python_venv || state.config?.default_python_venv || "");
+  }
+
+  function setSettingsPythonVenvError(msg = "") {
+    const el = $("cfgPythonVenvError");
+    if (!el) return;
+    el.textContent = msg || "";
+    el.classList.toggle("hidden", !msg);
   }
 
   function updateSettingsButtonUI() {
@@ -1194,6 +1209,8 @@
       $("cfgSessionStorageDir").value = state.userConfig.session_storage_dir || "";
     }
     setSettingsStorageError("");
+    if ($("cfgPythonVenv")) $("cfgPythonVenv").value = state.userConfig.python_venv || "";
+    setSettingsPythonVenvError("");
     renderSettingsThoughtModeUI(state.thoughtMode);
     renderSettingsResponseStyleUI(state.responseStyle);
     renderSettingsAgentsMdStatus();
@@ -1231,6 +1248,33 @@
     const nextStorageDir = String($("cfgSessionStorageDir")?.value || "").trim();
     setSettingsStorageError("");
 
+    // Personal Python venv: blank = default environment. Validate format, and existence when the agent is connected.
+    const nextPythonVenv = String($("cfgPythonVenv")?.value || "").trim().replace(/\/+$/, "");
+    setSettingsPythonVenvError("");
+    if (nextPythonVenv) {
+      if (!window.HarnessRelay.sanitizeEnvScriptPath(nextPythonVenv)) {
+        setSettingsPythonVenvError("경로에는 영문·숫자와 _ . / ~ - + @ : 만 쓸 수 있습니다 (공백·따옴표 불가).");
+        $("cfgPythonVenv").focus();
+        return;
+      }
+      if (relay.connected && nextPythonVenv !== (state.userConfig.python_venv || "")) {
+        try {
+          const q = window.HarnessRelay.shellQuotePath(nextPythonVenv);
+          const chk = await relay.call("tool.run_cmd", {
+            command: `[ -x ${q}/bin/python ] || [ -x ${q}/bin/python3 ]`,
+            timeout_sec: 10,
+          });
+          if (!chk || chk.exit_code !== 0) {
+            setSettingsPythonVenvError("해당 경로에서 venv를 찾지 못했습니다 (bin/python 없음). 경로를 확인해 주세요.");
+            $("cfgPythonVenv").focus();
+            return;
+          }
+        } catch (_) {
+          // Can't verify right now (agent busy/old) — save anyway; run_cmd skips a missing venv silently.
+        }
+      }
+    }
+
     // Verify KNOX ID ownership conflict & blacklist status BEFORE persisting
     if (relay.connected && relay.userId) {
       const check = await refreshAdminVisibility({ checkConflict: false, overrideKnoxId: knoxId });
@@ -1243,6 +1287,7 @@
 
     state.userConfig.knox_id = knoxId;
     state.userConfig.session_storage_dir = nextStorageDir;
+    state.userConfig.python_venv = nextPythonVenv;
     state.userConfig.onboarded = true;
     saveUserConfigLocal();
     sendPresencePing();
@@ -1792,6 +1837,8 @@
     { id: "buddy",    group: "Retro",  name: "버디버디",    sub: "2000s 스카이블루",  tone: "light", bg: "#d6eeff", b1: "#2ca0f6", b2: "#ff9d1a", dot: "#35a8ff" },
     { id: "cyworld",  group: "Retro",  name: "싸이월드",    sub: "2000s 미니홈피",    tone: "light", bg: "#dfe4e8", b1: "#238db3", b2: "#ffffff", dot: "#7fb7d6" },
     { id: "win98",    group: "Retro",  name: "Win98",       sub: "윈도우98 입체창",   tone: "light", bg: "#c0c0c0", b1: "#000080", b2: "#ffffff", dot: "#1084d0" },
+    { id: "winxp",    group: "Retro",  name: "WinXP",       sub: "윈도우XP 루나 블루", tone: "light", bg: "#ece9d8", b1: "#0054e3", b2: "#3c9a34", dot: "#3a93ff" },
+    { id: "dos",      group: "Retro",  name: "DOS",         sub: "도스 텍스트 모드",   tone: "dark",  bg: "#000000", b1: "#aaaaaa", b2: "#ffffff", dot: "#c0c0c0" },
     { id: "hitel",    group: "Retro",  name: "PC통신 블루", sub: "하이텔·이야기5.3",  tone: "dark",  bg: "#0000aa", b1: "#ffff55", b2: "#00aaaa", dot: "#55ffff" },
   ];
 
@@ -3830,6 +3877,7 @@
     document.title = title;
     relay.setLaunchContext(state.config.agent_scheme, state.config.server_url);
     relay.setLocalEnvScript(state.config.local_env_script || "");
+    applyPythonVenv();
     const installCmd = `curl -s ${state.config.server_url}/install.sh | bash`;
     $("installCmdText").textContent = installCmd;
     $("bannerInstallCmd").textContent = installCmd;
@@ -4888,6 +4936,22 @@
     } catch (_) {}
   }
 
+  // "Default" (any spelling: default/DEFAULT/De-fault/디폴트, or empty) is reserved for Skill Hub admins.
+  function isDefaultCategoryClient(raw) {
+    const collapsed = String(raw || "").toLowerCase().replace(/[^0-9a-z가-힣]+/g, "");
+    return !collapsed || collapsed === "default" || collapsed === "디폴트";
+  }
+
+  const DEFAULT_CATEGORY_ADMIN_ONLY_MSG =
+    "'Default' 카테고리는 서버 관리자만 지정할 수 있습니다. 공정/Tech명 등 카테고리를 입력해 주세요.";
+
+  // Returns an error message if a non-admin tries to put a Hub skill into Default (unchanged existing Default is OK).
+  function hubCategoryViolation(category, existingCategory = null) {
+    if (state.isAdmin || !isDefaultCategoryClient(category)) return "";
+    if (existingCategory != null && isDefaultCategoryClient(existingCategory)) return "";
+    return DEFAULT_CATEGORY_ADMIN_ONLY_MSG;
+  }
+
   function refreshCategoryDatalist() {
     const dl = $("skCategoryList");
     if (!dl) return;
@@ -4896,6 +4960,8 @@
     const pushCat = (name) => {
       const clean = String(name || "").trim();
       if (!clean) return;
+      // Non-admins never get Default suggested (reserved for Skill Hub admins)
+      if (!state.isAdmin && isDefaultCategoryClient(clean)) return;
       const key = clean.toLowerCase();
       if (seen.has(key)) return;
       seen.add(key);
@@ -9260,7 +9326,14 @@
     $("skSlug").readOnly = isHubEdit;
     $("skSlug").classList.toggle("readonly-input", isHubEdit);
     $("skDesc").value = data.description || "";
-    $("skCategory").value = data.category || state.hubCategoryFilter || "Default";
+    state.editingHubSkillOrigCategory = isHubEdit ? (data.category || "Default") : null;
+    {
+      const initCat = data.category || state.hubCategoryFilter || "Default";
+      // Non-admins start with an empty category instead of the admin-only Default (unless editing an existing Default skill)
+      $("skCategory").value =
+        !state.isAdmin && isDefaultCategoryClient(initCat) && !isHubEdit ? "" : initCat;
+    }
+    refreshCategoryDatalist();
     const skVerInput = $("skVersion");
     skVerInput.value = normalizeVersionClient(data.version || "1.0");
     skVerInput.oninput = () => {
@@ -9409,6 +9482,8 @@
       coInput.title = "";
     }
     if (submitBtn) submitBtn.textContent = "Skill Hub에 올리기";
+    if ($("hubUploadCategory")) $("hubUploadCategory").value = "";
+    refreshCategoryDatalist();
     if (!slug || !relay.connected) {
       metaBox.classList.add("hidden");
       metaBox.innerHTML = "";
@@ -9445,6 +9520,12 @@
       matchedHubSkillForUpload = matched;
 
       $("hubUploadTitle").value = matched ? matched.title || title : title;
+      {
+        const initCat = matched ? matched.category || category : category;
+        const keepDefault = Boolean(matched) && isDefaultCategoryClient(matched.category);
+        $("hubUploadCategory").value =
+          !state.isAdmin && isDefaultCategoryClient(initCat) && !keepDefault ? "" : initCat;
+      }
       $("hubUploadTags").value = (tags.length ? tags : (matched?.tags || [])).join(", ");
       if (coInput) {
         const initialCo = matched
@@ -9583,6 +9664,17 @@
       $("hubUploadTitle").focus();
       return;
     }
+    const uploadCategoryRaw = ($("hubUploadCategory")?.value || "").trim();
+    {
+      const existingCat = matchedHubSkillForUpload && matchedHubSkillForUpload.id ? matchedHubSkillForUpload.category || "Default" : null;
+      const catErr = hubCategoryViolation(uploadCategoryRaw, existingCat);
+      if (catErr) {
+        setHubUploadError(catErr);
+        $("hubUploadCategory").focus();
+        return;
+      }
+    }
+    selectedUploadLocalSkill.category = uploadCategoryRaw || "Default";
     if (!relay.userId && !state.userConfig.knox_id) {
       setHubUploadError("Skill Hub 업로드는 로컬 에이전트 연결 또는 KNOX ID 설정이 필요합니다.");
       return;
@@ -10145,7 +10237,8 @@
     const title = $("skTitle").value.trim();
     const rawSlug = $("skSlug").value.trim();
     const description = $("skDesc").value.trim();
-    const category = $("skCategory").value.trim() || "Default";
+    const categoryRaw = $("skCategory").value.trim();
+    const category = categoryRaw || "Default";
     const version = $("skVersion").value.trim();
     const tags = $("skTags").value.split(",").map((s) => s.trim()).filter(Boolean);
     const coAuthors = parseCoAuthorsInput($("skCoAuthors") ? $("skCoAuthors").value : "");
@@ -10156,6 +10249,14 @@
     if (!title || !description || !content_md) {
       showToast("제목, 설명, 본문을 모두 입력해 주세요.", true);
       return;
+    }
+    if (shareHub) {
+      const catErr = hubCategoryViolation(categoryRaw, state.editingHubSkillId ? state.editingHubSkillOrigCategory : null);
+      if (catErr) {
+        showToast(catErr, true);
+        $("skCategory").focus();
+        return;
+      }
     }
 
     // Hub Edit Mode (PUT /api/skills/{id})

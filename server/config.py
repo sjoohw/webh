@@ -293,6 +293,11 @@ class Settings:
     local_env_script: str = field(
         default_factory=lambda: _sanitize_env_script_path(os.getenv("LOCAL_ENV_SCRIPT", ""))
     )
+    # Default Python venv applied to every local run_cmd when the user hasn't set a personal one.
+    # Never shown in the UI (settings field stays blank unless the user enters a custom path).
+    agent_python_venv: str = field(
+        default_factory=lambda: _sanitize_env_script_path(os.getenv("AGENT_PYTHON_VENV", "")).rstrip("/")
+    )
 
     def model_endpoint(self, model_id: str = "") -> Tuple[str, str]:
         """Resolve (base_url, model) for a model id; unknown ids fall back to the default model."""

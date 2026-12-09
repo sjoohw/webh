@@ -50,13 +50,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     cfg = settings or get_settings()
     started_monotonic = time.monotonic()
 
-    # In-memory active browser presence: client_id -> (user_key, last_seen_monotonic)
-    presence: Dict[str, Tuple[str, float]] = {}
+    # In-memory active browser presence: client_id -> (user_key, last_seen_monotonic, client_active_runs)
+    presence: Dict[str, Tuple[str, float, int]] = {}
     presence_ttl_sec = 75.0
 
     def _prune_presence() -> None:
         now = time.monotonic()
-        stale = [cid for cid, (_, ts) in presence.items() if (now - ts) > presence_ttl_sec]
+        stale = [cid for cid, (_, ts, _) in presence.items() if (now - ts) > presence_ttl_sec]
         for cid in stale:
             presence.pop(cid, None)
         if len(presence) > 5000:
@@ -193,7 +193,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         agent_user = (request.headers.get("X-Agent-User") or "").strip().lower()
         client_ip = request.client.host if request.client else ""
         user_key = knox or agent_user or client_ip or client_id
-        presence[client_id] = (user_key, time.monotonic())
+        try:
+            client_active_runs = max(0, min(50, int(body.get("active_runs") or 0)))
+        except (TypeError, ValueError):
+            client_active_runs = 0
+        presence[client_id] = (user_key, time.monotonic(), client_active_runs)
         return {"ok": True}
 
     def _is_admin_user(request: Request) -> bool:
@@ -351,7 +355,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/api/health")
     def health():
         _prune_presence()
-        online_user_keys = {u for u, _ in presence.values()}
+        online_user_keys = {u for u, _, _ in presence.values()}
+        server_llm_runs = app.state.chat_runs.active_count()
+        client_active_runs = sum(cnt for _, _, cnt in presence.values())
+        active_user_keys = {u for u, _, cnt in presence.values() if cnt > 0} | app.state.chat_runs.active_owner_keys()
         return {
             "status": "ok",
             "version": cfg.agent_version,
@@ -361,8 +368,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "uptime_sec": int(max(0, time.monotonic() - started_monotonic)),
             "online_users": len(online_user_keys),
             "online_tabs": len(presence),
-            "active_runs": app.state.chat_runs.active_count(),
-            "active_users": app.state.chat_runs.active_users_count(),
+            "active_runs": max(server_llm_runs, client_active_runs),
+            "active_llm_runs": server_llm_runs,
+            "active_users": len(active_user_keys),
             "db_journal_mode": app.state.db.journal_mode,
             "db_is_nfs": app.state.db.is_nfs,
             "last_backup_at": app.state.db.last_backup_at,

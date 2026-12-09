@@ -5309,8 +5309,9 @@
       const pctOf = (v) => `${Math.min(100, ((v || 0) / maxC) * 100).toFixed(2)}%`;
       $("ctxBarSystem").style.width = pctOf(bd.system_prompt);
       $("ctxBarTools").style.width = pctOf(bd.tools_schema);
-      $("ctxBarConv").style.width = pctOf((bd.conversation || 0) + liveTok);
+      $("ctxBarConv").style.width = pctOf(bd.conversation);
       $("ctxBarToolRes").style.width = pctOf(bd.tool_results);
+      if ($("ctxBarLive")) $("ctxBarLive").style.width = pctOf(liveTok);
 
       const items = [
         { cls: "ctx-seg-sys", label: "시스템 프롬프트 · 스킬 목차", val: bd.system_prompt || 0 },
@@ -5319,7 +5320,7 @@
         { cls: "ctx-seg-res", label: "툴 출력 결과 (.lis / 명령 등)", val: bd.tool_results || 0 },
       ];
       if (liveTok > 0) {
-        items.push({ cls: "ctx-seg-conv", label: "진행 중 사고 흐름(CoT) · 실시간 스트리밍", val: liveTok });
+        items.push({ cls: "ctx-seg-live", label: "진행 중 사고 흐름(CoT) · 실시간 스트리밍", val: liveTok });
       }
       $("ctxBreakdownList").innerHTML = items
         .map(
@@ -7579,6 +7580,7 @@
     };
 
     state.sessionRuns.set(sessionId, sRun);
+    sendPresencePing(false);
     renderWorkspaceTree();
     if (state.activeSessionId === sessionId) {
       attachSessionRunView(sRun);
@@ -8366,6 +8368,7 @@
       }
 
       state.sessionRuns.delete(sessionId);
+      sendPresencePing(false);
       saveActiveRunsSnapshot();
 
       try {
@@ -10876,6 +10879,7 @@
     const payload = JSON.stringify({
       client_id: getClientTabId(),
       leaving: Boolean(leaving),
+      active_runs: leaving ? 0 : state.sessionRuns.size,
     });
     if (leaving) {
       if (navigator.sendBeacon) {

@@ -2498,10 +2498,11 @@ html, body {
   border: 1px solid var(--border);
 }
 .ctx-seg { height: 100%; transition: width 0.2s; }
-.ctx-seg-sys { background: #0d6e6e; }
-.ctx-seg-tools { background: #6366f1; }
-.ctx-seg-conv { background: #14b8a6; }
-.ctx-seg-res { background: #f97316; }
+.ctx-seg-sys { background: #2563eb; }
+.ctx-seg-tools { background: #9333ea; }
+.ctx-seg-conv { background: #10b981; }
+.ctx-seg-res { background: #f59e0b; }
+.ctx-seg-live { background: #ec4899; }
 .ctx-threshold-line {
   position: absolute;
   top: 0;

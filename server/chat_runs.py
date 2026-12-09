@@ -92,6 +92,10 @@ class ChatRunManager:
         self._prune()
         return len({r.owner_key for r in self._runs.values() if not r.done and r.owner_key})
 
+    def active_owner_keys(self) -> set:
+        self._prune()
+        return {r.owner_key for r in self._runs.values() if not r.done and r.owner_key}
+
     def create_run(
         self,
         *,

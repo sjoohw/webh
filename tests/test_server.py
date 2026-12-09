@@ -2481,6 +2481,21 @@ class TestWebHarnessPlatform(unittest.TestCase):
         final_msg = [e["message"] for e in third_events if e.get("type") == "message"][-1]
         self.assertEqual(final_msg["content"], "ok")
 
+    def test_health_active_runs_reflects_client_presence_sessions(self):
+        hdrs = {"X-Knox-Id": "user_active", "X-Agent-User": "os_active"}
+        r1 = self.client.post("/api/presence", json={"client_id": "tab-1", "active_runs": 2}, headers=hdrs)
+        self.assertEqual(r1.status_code, 200)
+        h1 = self.client.get("/api/health").json()
+        self.assertEqual(h1["active_runs"], 2)
+        self.assertEqual(h1["active_llm_runs"], 0)
+        self.assertEqual(h1["active_users"], 1)
+
+        r2 = self.client.post("/api/presence", json={"client_id": "tab-1", "active_runs": 0}, headers=hdrs)
+        self.assertEqual(r2.status_code, 200)
+        h2 = self.client.get("/api/health").json()
+        self.assertEqual(h2["active_runs"], 0)
+        self.assertEqual(h2["active_users"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

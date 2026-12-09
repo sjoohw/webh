@@ -459,7 +459,7 @@
       <div class="modal-header">
         <div>
           <h2 id="settingsModalTitle">초기 설정 안내 (Notice)</h2>
-          <p class="modal-sub">개인별 설정은 로컬 <code>~/.agent-harness/config.json</code>에 안전하게 저장됩니다.</p>
+          <p class="modal-sub">개인 설정은 로컬 <code>~/.agent-harness/config.json</code>에 저장됩니다.</p>
         </div>
         <button class="btn-icon modal-close" data-close="settingsModal" aria-label="닫기">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -480,7 +480,7 @@
               <span>KNOX ID <span class="required-mark">*</span> <span class="knox-policy-hint">(Device/SRAM2 전용, 타인 ID 이용 금지)</span></span>
               <input id="cfgKnoxId" type="text" class="mono-input" placeholder="예: hong.gildong" autocomplete="off" spellcheck="false" />
             </label>
-            <div id="cfgSyncHint" class="field-hint">개인 설정(<code>~/.agent-harness/config.json</code>)에 저장되며 사내 LLM API 호출 시 본인 식별에 사용됩니다.</div>
+            <div id="cfgSyncHint" class="field-hint">LLM API 본인 식별에 사용됩니다.</div>
           </div>
         </div>
 
@@ -493,7 +493,7 @@
               <button type="button" class="thought-seg-btn active" data-thought-mode="summary">요약</button>
               <button type="button" class="thought-seg-btn" data-thought-mode="full">전체</button>
             </div>
-            <div id="cfgThoughtModeDesc" class="field-hint">각 단계의 핵심 1줄과 호출 툴을 타임라인으로 표시하며, 최종 답변 시 자동으로 접힙니다.</div>
+            <div id="cfgThoughtModeDesc" class="field-hint">단계별 핵심 요약과 호출 툴을 간략히 표시합니다.</div>
           </div>
         </div>
 
@@ -506,7 +506,7 @@
               <button type="button" class="thought-seg-btn" data-response-style="concise">용건만</button>
               <button type="button" class="thought-seg-btn" data-response-style="caveman">단어만</button>
             </div>
-            <div id="cfgResponseStyleDesc" class="field-hint">자연스럽고 명확한 한국어 문장(기존 fluent-korean)으로 배경·원인·절차를 설명합니다.</div>
+            <div id="cfgResponseStyleDesc" class="field-hint">자세히 배경/원인/해결 절차를 구조화해 설명합니다.</div>
           </div>
         </div>
 
@@ -518,10 +518,10 @@
               <span id="cfgSessionDiskBadge" class="disk-space-pill is-unknown" title="선택한 저장 경로의 남은 디스크 용량">확인 중...</span>
             </div>
             <div class="storage-path-row">
-              <input id="cfgSessionStorageDir" type="text" class="mono-input" placeholder="~/.agent-harness/sessions (기본값 · 비우면 기본 경로 사용)" autocomplete="off" spellcheck="false" />
+              <input id="cfgSessionStorageDir" type="text" class="mono-input" placeholder="~/.agent-harness/sessions (비우면 기본 경로)" autocomplete="off" spellcheck="false" />
               <button id="cfgCheckDiskSpaceBtn" type="button" class="btn btn-xs">용량 확인</button>
             </div>
-            <div id="cfgSessionStorageHint" class="field-hint">기본값: <code>~/.agent-harness/sessions/sessions.json</code> (개인 계정 용량이 부족하면 여유 있는 절대 경로로 변경하세요)</div>
+            <div id="cfgSessionStorageHint" class="field-hint">용량이 가득차면 오류가 발생할 수 있습니다.</div>
             <div id="cfgSessionStorageError" class="add-ws-error hidden" role="alert"></div>
           </div>
         </div>
@@ -537,7 +537,7 @@
               <button id="openAgentsMdBtn" type="button" class="btn btn-sm">AGENTS.md 수정</button>
               <span id="cfgAgentsMdPathHint" class="field-hint"><code>~/.agent-harness/AGENTS.md</code></span>
             </div>
-            <div class="field-hint">스킬 목록에는 표시되지 않으며, 작성한 지침이 본인 계정의 매 대화 턴에 자동으로 상시 주입됩니다.</div>
+            <div class="field-hint">작성한 지침이 매 대화에 자동으로 적용됩니다.</div>
           </div>
         </div>
 

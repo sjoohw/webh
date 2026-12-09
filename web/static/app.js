@@ -26,14 +26,14 @@
   const STORAGE_WATCHED_JOB_ALERTS = "spicemate_watched_job_alerts_v1";
   const STORAGE_ACTIVE_RUN = "spicemate_active_run_v1";
   const THOUGHT_MODE_DESCS = {
-    off: "중간 사고 흐름을 표시하지 않고 최종 답변과 툴 칩만 간결하게 보여줍니다.",
-    summary: "각 단계의 핵심 1줄과 호출 툴을 타임라인으로 표시하며, 클릭 시 원문을 펼칠 수 있습니다. (최종 답변 시 자동 접힘)",
-    full: "모든 단계의 사고 과정(Chain of Thought)을 한 패널에 모아 표시하며, 최종 답변 시 자동으로 접힙니다.",
+    off: "중간 사고 과정을 숨기고 최종 답변만 표시합니다.",
+    summary: "단계별 핵심 요약과 호출 툴을 간략히 표시합니다.",
+    full: "모든 단계의 사고 과정을 전체 원문으로 표시합니다.",
   };
   const RESPONSE_STYLE_DESCS = {
-    fluent: "유창 (Fluent Korean): 자연스러운 한국어 문장으로 배경·원인·해결 절차를 구조화해 설명합니다.",
-    concise: "용건만 (Key Message): 인사·서론·부연 설명을 생략하고 결론과 핵심 조치만 개조식으로 전달합니다. (예: 원인: sim.lis:45 수렴 실패 / 조치: .option gear 추가)",
-    caveman: "단어만 (Caveman · 한국어 전보체): 조사·문장 종결을 제거하고 키워드·화살표 중심으로 초압축 출력합니다. 코드·경로·수치는 100% 보존. (예: sim.lis:45 timestep 에러 → .option gear 추가)",
+    fluent: "자세히 배경/원인/해결 절차를 구조화해 설명합니다.",
+    concise: "결론과 핵심 조치만 전달합니다.",
+    caveman: "결과만 단어 위주로 전달합니다.",
   };
   const MAX_CONTEXT_TOKENS = 256000;
   const AUTO_COMPACT_TOKENS = 200000;
@@ -902,8 +902,8 @@
     }
 
     if (hint) {
-      const sizeText = fileBytes > 0 ? ` · 현재 세션 파일 ${formatBytes(fileBytes)}` : "";
-      hint.innerHTML = `실제 저장 경로: <code>${escapeHtml(effDir)}/sessions.json</code>${escapeHtml(sizeText)} (비워두면 <code>~/.agent-harness/sessions</code> 사용)`;
+      hint.textContent = "용량이 가득차면 오류가 발생할 수 있습니다.";
+      hint.title = `저장 파일: ${effDir}/sessions.json${fileBytes > 0 ? ` (${formatBytes(fileBytes)})` : ""}`;
     }
   }
 
@@ -1125,9 +1125,9 @@
     $("settingsConnectStatus").textContent = relay.connected
       ? `연결됨 (${relay.userId})`
       : "";
-    $("cfgSyncHint").innerHTML = relay.connected
-      ? `로컬 <code>${escapeHtml(relay.userConfig?.path || "~/.agent-harness/config.json")}</code>에 바로 저장됩니다.`
-      : `로컬 에이전트 연결 시 <code>~/.agent-harness/config.json</code>에 자동 동기화됩니다.`;
+    $("cfgSyncHint").textContent = relay.connected
+      ? "LLM API 본인 식별에 사용되며 로컬 config에 저장됩니다."
+      : "LLM API 본인 식별에 사용됩니다.";
     const adminBtn = $("openAdminAccessBtn");
     if (adminBtn) adminBtn.classList.toggle("hidden", !state.isAdmin);
     refreshAdminVisibility();

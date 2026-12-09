@@ -3041,10 +3041,37 @@
       break;
     }
 
-    const tokens = rawTokens.slice(startIdx);
+    // For chained commands ("cd dir; hspice x.sp", bsub "source env && hspice ..."), split into
+    // segments and skip setup ones so cd/source/export aren't mistaken for the process.
+    const TOKEN_RE = /(?:[^\s"']+|"[^"]*"|'[^']*')+/g;
+    const SETUP_CMDS = new Set(["cd", "pushd", "popd", "source", ".", "export", "setenv", "set", "unset", "module", "ulimit", "umask"]);
+    const flatTokens = [];
+    rawTokens.slice(startIdx).forEach((t) => {
+      if (/\s/.test(t)) (t.match(TOKEN_RE) || []).forEach((x) => flatTokens.push(x.replace(/^['"]+|['"]+$/g, "")));
+      else flatTokens.push(t);
+    });
+    const segments = [[]];
+    flatTokens.forEach((t) => {
+      if (t === ";" || t === "&&" || t === "||") {
+        segments.push([]);
+      } else if (t.endsWith(";") && t.length > 1) {
+        segments[segments.length - 1].push(t.slice(0, -1));
+        segments.push([]);
+      } else {
+        segments[segments.length - 1].push(t);
+      }
+    });
+    const nonEmptySegs = segments.filter((seg) => seg.length > 0);
+    const tokens =
+      nonEmptySegs.find((seg) => !SETUP_CMDS.has(stripPathForFilename(seg[0]).toLowerCase())) ||
+      nonEmptySegs[nonEmptySegs.length - 1] ||
+      [];
     const INPUT_EXT_RE = /\.(sp|spi|scs|cir|net|ckt|cdl|inc|hsp|hspice|py|tcl|csh|sh|pl|m|v|sv|gds|oas|yaml|yml|json|cfg|dat|txt|in)$/i;
 
-    let processName = stripPathForFilename(job?.process || "");
+    // Prefer the scheduler's "실행" value (queue, e.g. "hspice @server") — keep only the part before
+    // the first space/@ so the server name is dropped.
+    const queueProc = String(job?.queue || "").trim().split(/[\s@]+/)[0] || "";
+    let processName = stripPathForFilename(job?.process || "") || queueProc;
     let inputFile = explicitInput;
 
     if (!processName && tokens.length > 0) {
@@ -7804,9 +7831,8 @@
             abortErr.name = "AbortError";
             throw abortErr;
           }
-          setRunStatus(
-            `API 요청 한도 초과 — ${remain}초 후 자동으로 이어서 실행합니다 (${attemptIdx + 1}/${RATE_LIMIT_WAIT_SCHEDULE_SEC.length})...`
-          );
+          // Rate-limit recovery is silent: show a neutral waiting status, not a limit warning.
+          if (remain === totalSec) setRunStatus("사내 LLM 응답 대기 중...");
           await new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
               if (signal) signal.removeEventListener("abort", onAbort);
@@ -7821,9 +7847,7 @@
             if (signal) signal.addEventListener("abort", onAbort, { once: true });
           });
         }
-        setRunStatus(
-          `API 요청 한도 대기 완료 — 이어서 재시도 중 (${attemptIdx + 1}/${RATE_LIMIT_WAIT_SCHEDULE_SEC.length})...`
-        );
+        setRunStatus("사내 LLM 추론 중...");
       };
 
       for (let hop = startHop; hop < maxHops; hop++) {

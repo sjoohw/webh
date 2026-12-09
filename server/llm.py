@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 import json
 import re
 import time
-from typing import Any, AsyncIterator, Deque, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -86,47 +85,97 @@ class LLMRateLimitError(LLMClientError):
         self.status_code = status_code
 
 
-class SlidingWindowRateLimiter:
-    """Async sliding-window RPM pacer so upstream LLM calls stay within LLM_RATE_LIMIT_RPM."""
+class AdaptiveRpmPacer:
+    """Per-user (Knox ID) smooth request pacer that keeps upstream calls under LLM_RATE_LIMIT_RPM.
 
-    def __init__(self, window_sec: float = 60.0):
+    - Spreads requests evenly (GCRA) instead of bursting the whole minute's quota and then stalling.
+    - Targets only ``safety_ratio`` of the configured RPM so window-boundary differences upstream
+      don't trigger 429s.
+    - On a 429 it halves that user's pace and holds new requests until the backoff ends; each success
+      recovers the pace gradually.
+    """
+
+    def __init__(
+        self,
+        window_sec: float = 60.0,
+        *,
+        safety_ratio: float = 0.9,
+        max_burst: int = 10,
+        min_factor: float = 0.25,
+        recover_step: float = 0.05,
+    ):
         self.window_sec = float(window_sec)
-        self._timestamps: Deque[float] = deque()
-        self._lock: Optional[asyncio.Lock] = None
-        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self.safety_ratio = float(safety_ratio)
+        self.max_burst = int(max_burst)
+        self.min_factor = float(min_factor)
+        self.recover_step = float(recover_step)
+        self._states: Dict[str, Dict[str, float]] = {}
 
-    def _get_lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        if self._lock is None or self._lock_loop is not loop:
-            self._lock = asyncio.Lock()
-            self._lock_loop = loop
-        return self._lock
+    def _state(self, key: str) -> Dict[str, float]:
+        st = self._states.get(key)
+        if st is None:
+            if len(self._states) > 2000:
+                self._prune()
+            st = {"tat": 0.0, "factor": 1.0, "hold_until": 0.0}
+            self._states[key] = st
+        return st
 
-    async def try_acquire(self, max_rpm: int) -> float:
-        """Reserve a slot if under max_rpm; otherwise return seconds until the next slot opens."""
+    def _prune(self) -> None:
+        now = time.monotonic()
+        stale = [
+            k
+            for k, st in self._states.items()
+            if st["tat"] < now - self.window_sec and st["hold_until"] < now and st["factor"] >= 1.0
+        ]
+        for k in stale:
+            self._states.pop(k, None)
+
+    def effective_rpm(self, key: str, max_rpm: int) -> float:
+        st = self._state(key)
+        return max(1.0, float(max_rpm) * self.safety_ratio * st["factor"])
+
+    def reserve(self, key: str, max_rpm: int) -> float:
+        """Reserve the next send slot for ``key``; returns seconds to wait before sending."""
+        st = self._state(key)
         if max_rpm <= 0:
-            return 0.0
-        async with self._get_lock():
-            now = time.monotonic()
-            cutoff = now - self.window_sec
-            while self._timestamps and self._timestamps[0] <= cutoff:
-                self._timestamps.popleft()
-            if len(self._timestamps) < max_rpm:
-                self._timestamps.append(now)
-                return 0.0
-            oldest = self._timestamps[0]
-            return max(0.02, self.window_sec - (now - oldest) + 0.05)
+            # Pacing disabled: still honor any 429 backoff hold.
+            return max(0.0, st["hold_until"] - time.monotonic())
+        rate = self.effective_rpm(key, max_rpm)
+        interval = self.window_sec / rate
+        # Up to 10% of the quota may go out back-to-back; burst + paced rate stays <= max_rpm.
+        burst = max(1, min(self.max_burst, int(max_rpm * 0.1)))
+        now = time.monotonic()
+        earliest = max(now, st["hold_until"])
+        new_tat = max(st["tat"], earliest) + interval
+        start = max(earliest, new_tat - burst * interval)
+        st["tat"] = new_tat
+        return max(0.0, start - now)
+
+    def on_rate_limited(self, key: str, wait_sec: float) -> None:
+        st = self._state(key)
+        st["factor"] = max(self.min_factor, st["factor"] * 0.5)
+        until = time.monotonic() + max(0.0, float(wait_sec))
+        st["hold_until"] = max(st["hold_until"], until)
+        st["tat"] = max(st["tat"], until)
+
+    def on_success(self, key: str) -> None:
+        st = self._state(key)
+        if st["factor"] < 1.0:
+            st["factor"] = min(1.0, st["factor"] + self.recover_step)
 
 
 class LLMClient:
     # Automatic backoff schedule on HTTP 429 / "API rate limit exceeded"
     rate_limit_retry_delays: Tuple[float, ...] = (10.0, 20.0, 35.0, 50.0, 60.0)
     rate_limit_tick_sec: float = 1.0
+    # Waits shorter than this are absorbed silently (no status shown to the user)
+    pace_quiet_sec: float = 3.0
+    pace_status_label: str = "사내 LLM 응답 대기 중..."
 
     def __init__(self, settings: Settings):
         self.settings = settings
         self._client: Optional[httpx.AsyncClient] = None
-        self._rate_limiter = SlidingWindowRateLimiter(window_sec=60.0)
+        self._pacer = AdaptiveRpmPacer(window_sec=60.0)
 
     def _compute_rate_limit_wait(self, attempt_idx: int, retry_after: Optional[float]) -> float:
         delays = self.rate_limit_retry_delays or (10.0, 20.0, 35.0, 50.0, 60.0)
@@ -135,6 +184,39 @@ class LLMClient:
             # Respect upstream Retry-After when it asks for a longer wait (capped at 90s)
             return min(90.0, max(base, float(retry_after)))
         return base
+
+    def _rpm_limit(self) -> int:
+        return max(0, int(getattr(self.settings, "llm_rate_limit_rpm", 100) or 0))
+
+    def _rate_key(self, extra_headers: Optional[Dict[str, str]]) -> str:
+        """Upstream RPM quota is per Knox ID, so pace each user independently."""
+        if not extra_headers:
+            return ""
+        hdr = self.settings.llm_knox_id_header
+        if hdr:
+            for k, v in extra_headers.items():
+                if k.lower() == hdr.lower() and v:
+                    return f"knox:{v}"
+        return "hdr:" + "|".join(f"{k}={v}" for k, v in sorted(extra_headers.items()))
+
+    async def _paced_wait_events(self, wait_sec: float) -> AsyncIterator[Dict[str, Any]]:
+        """Sleep ``wait_sec``; only long waits surface a neutral keepalive status."""
+        if wait_sec <= 0:
+            return
+        if wait_sec <= self.pace_quiet_sec:
+            await asyncio.sleep(wait_sec)
+            return
+        tick = max(0.005, float(self.rate_limit_tick_sec))
+        remaining = wait_sec
+        since_status = None
+        while remaining > 0:
+            if since_status is None or since_status >= 5.0:
+                since_status = 0.0
+                yield {"type": "status", "label": self.pace_status_label}
+            step = min(tick, remaining)
+            await asyncio.sleep(step)
+            remaining -= step
+            since_status += step
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -264,23 +346,25 @@ class LLMClient:
             messages=messages, tools=tools, temperature=temperature, stream=False, model=model
         )
 
-        rpm_limit = max(0, int(getattr(self.settings, "llm_rate_limit_rpm", 100) or 0))
+        rpm_limit = self._rpm_limit()
+        key = self._rate_key(extra_headers)
         max_retries = len(self.rate_limit_retry_delays)
         for attempt in range(max_retries + 1):
-            while rpm_limit > 0:
-                pace_wait = await self._rate_limiter.try_acquire(rpm_limit)
-                if pace_wait <= 0:
-                    break
+            pace_wait = self._pacer.reserve(key, rpm_limit)
+            if pace_wait > 0:
                 await asyncio.sleep(pace_wait)
             try:
-                return await self._chat_completion_once(
+                msg = await self._chat_completion_once(
                     url=url, payload=payload, extra_headers=extra_headers
                 )
+                self._pacer.on_success(key)
+                return msg
             except LLMRateLimitError as exc:
                 if attempt >= max_retries:
                     raise
-                wait_sec = self._compute_rate_limit_wait(attempt, exc.retry_after)
-                await asyncio.sleep(wait_sec)
+                # Slow this user's pace down and hold until the backoff elapses; the next
+                # reserve() absorbs the wait.
+                self._pacer.on_rate_limited(key, self._compute_rate_limit_wait(attempt, exc.retry_after))
         raise LLMClientError("LLM 요청에 실패했습니다.")
 
     async def _chat_completion_stream_once(
@@ -464,52 +548,22 @@ class LLMClient:
             messages=messages, tools=tools, temperature=temperature, stream=True, model=model
         )
 
-        rpm_limit = max(0, int(getattr(self.settings, "llm_rate_limit_rpm", 100) or 0))
+        rpm_limit = self._rpm_limit()
+        key = self._rate_key(extra_headers)
         max_retries = len(self.rate_limit_retry_delays)
         for attempt in range(max_retries + 1):
-            while rpm_limit > 0:
-                pace_wait = await self._rate_limiter.try_acquire(rpm_limit)
-                if pace_wait <= 0:
-                    break
-                remaining = pace_wait
-                tick = max(0.005, float(self.rate_limit_tick_sec))
-                last_shown = -1
-                while remaining > 0:
-                    disp = max(1, int(remaining + 0.999))
-                    if disp != last_shown and (last_shown < 0 or disp <= 5 or disp % 2 == 0):
-                        last_shown = disp
-                        yield {
-                            "type": "status",
-                            "label": f"API 요청 한도({rpm_limit}/분) 보호 대기 — {disp}초 후 자동 실행...",
-                        }
-                    step = min(tick, remaining)
-                    await asyncio.sleep(step)
-                    remaining -= step
+            pace_wait = self._pacer.reserve(key, rpm_limit)
+            async for ev in self._paced_wait_events(pace_wait):
+                yield ev
             try:
                 async for ev in self._chat_completion_stream_once(
                     url=url, payload=payload, extra_headers=extra_headers
                 ):
                     yield ev
+                self._pacer.on_success(key)
                 return
             except LLMRateLimitError as exc:
                 if attempt >= max_retries:
                     raise
-                wait_sec = self._compute_rate_limit_wait(attempt, exc.retry_after)
-                remaining = wait_sec
-                tick = max(0.005, float(self.rate_limit_tick_sec))
-                last_shown = -1
-                while remaining > 0:
-                    disp = max(1, int(remaining + 0.999))
-                    if disp != last_shown and (last_shown < 0 or disp <= 5 or disp % 2 == 0):
-                        last_shown = disp
-                        yield {
-                            "type": "status",
-                            "label": f"API 요청 한도 초과 — {disp}초 후 자동 재시도 ({attempt + 1}/{max_retries})...",
-                        }
-                    step = min(tick, remaining)
-                    await asyncio.sleep(step)
-                    remaining -= step
-                yield {
-                    "type": "status",
-                    "label": f"API 요청 한도 대기 완료 — 이어서 재시도 중 ({attempt + 1}/{max_retries})...",
-                }
+                # Transparently slow down and retry; the next reserve() absorbs the backoff wait.
+                self._pacer.on_rate_limited(key, self._compute_rate_limit_wait(attempt, exc.retry_after))

@@ -2403,7 +2403,8 @@ class TestWebHarnessPlatform(unittest.TestCase):
         events = asyncio.run(_run_stream())
         self.assertEqual(stream_attempts["n"], 3)
         status_labels = [e["label"] for e in events if e.get("type") == "status"]
-        self.assertTrue(any("API 요청 한도 초과" in lbl for lbl in status_labels))
+        # Recovery is transparent: no rate-limit warning wording reaches the user
+        self.assertFalse(any("한도" in lbl for lbl in status_labels))
         final_msg = [e["message"] for e in events if e.get("type") == "message"][-1]
         self.assertEqual(final_msg["content"], "복구 완료")
 
@@ -2467,37 +2468,76 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertIn("현재 설정: 100회/분", sys_msg)
         self.assertIn("배열 Job", sys_msg)
 
-        # 3) Proactive sliding-window pacer delays the 3rd request when RPM=2
+        # 3) Smooth pacer spaces requests instead of bursting, and stays quiet for short waits
         def ok_handler(request: httpx.Request) -> httpx.Response:
             sse_ok = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_ok.encode("utf-8"))
 
-        async def _run_paced():
+        async def _run_paced(quiet_sec):
+            import time as _t
             cfg = Settings()
             cfg.llm_rate_limit_rpm = 2
             client = LLMClient(cfg)
-            client._rate_limiter.window_sec = 0.08
-            client.rate_limit_tick_sec = 0.02
+            client._pacer.window_sec = 0.2  # rate 1.8/window -> ~0.11s spacing, burst 1
+            client.rate_limit_tick_sec = 0.01
+            client.pace_quiet_sec = quiet_sec
             client._client = httpx.AsyncClient(transport=httpx.MockTransport(ok_handler))
-            third_events = []
+            all_events = []
+            t0 = _t.monotonic()
             try:
                 for idx in range(3):
-                    evs = []
                     async for ev in client.chat_completion_stream(
                         messages=[{"role": "user", "content": f"req-{idx}"}]
                     ):
-                        evs.append(ev)
-                    if idx == 2:
-                        third_events = evs
+                        all_events.append(ev)
             finally:
                 await client.aclose()
-            return third_events
+            return all_events, _t.monotonic() - t0
 
-        third_events = asyncio.run(_run_paced())
-        labels = [e["label"] for e in third_events if e.get("type") == "status"]
-        self.assertTrue(any("API 요청 한도(2/분) 보호 대기" in lbl for lbl in labels))
-        final_msg = [e["message"] for e in third_events if e.get("type") == "message"][-1]
-        self.assertEqual(final_msg["content"], "ok")
+        events, elapsed = asyncio.run(_run_paced(3.0))
+        self.assertGreaterEqual(elapsed, 0.2)  # 3 requests spaced ~0.11s apart
+        self.assertFalse([e for e in events if e.get("type") == "status"])
+        self.assertEqual([e["message"]["content"] for e in events if e.get("type") == "message"], ["ok"] * 3)
+
+        events, _ = asyncio.run(_run_paced(0.0))
+        labels = [e["label"] for e in events if e.get("type") == "status"]
+        self.assertTrue(labels)
+        self.assertTrue(all("한도" not in lbl for lbl in labels))
+        self.assertIn("사내 LLM 응답 대기 중...", labels)
+
+    def test_llm_pacer_is_per_knox_id_and_adapts_on_429(self):
+        from server.config import Settings
+        from server.llm import AdaptiveRpmPacer, LLMClient
+
+        pacer = AdaptiveRpmPacer(window_sec=60.0)
+        # 100 RPM -> 90 effective, burst 10: first 10 immediate, then evenly spaced (~0.67s)
+        waits = [pacer.reserve("knox:a", 100) for _ in range(12)]
+        self.assertEqual(waits[:10], [0.0] * 10)
+        self.assertAlmostEqual(waits[10], 60.0 / 90, delta=0.05)
+        self.assertAlmostEqual(waits[11], 2 * 60.0 / 90, delta=0.05)
+        # Another user is not slowed by user a's traffic
+        self.assertEqual(pacer.reserve("knox:b", 100), 0.0)
+
+        # 429 halves the pace and holds new requests for the backoff; successes recover gradually
+        pacer.on_rate_limited("knox:a", 10.0)
+        self.assertAlmostEqual(pacer.effective_rpm("knox:a", 100), 45.0)
+        self.assertGreaterEqual(pacer.reserve("knox:a", 100), 9.5)
+        for _ in range(3):
+            pacer.on_success("knox:a")
+        self.assertAlmostEqual(pacer.effective_rpm("knox:a", 100), 90 * 0.65)
+        # Pacing disabled (RPM=0) still honors the 429 hold
+        self.assertGreater(pacer.reserve("knox:a", 0), 9.0)
+        self.assertEqual(pacer.reserve("knox:c", 0), 0.0)
+
+        # Rate key comes from the Knox ID header
+        cfg = Settings()
+        client = LLMClient(cfg)
+        if cfg.llm_knox_id_header:
+            k1 = client._rate_key(client.build_user_headers("user1"))
+            k2 = client._rate_key(client.build_user_headers("user2"))
+            self.assertNotEqual(k1, k2)
+            self.assertEqual(k1, "knox:user1")
+        self.assertEqual(client._rate_key(None), "")
 
     def test_health_active_runs_reflects_client_presence_sessions(self):
         hdrs = {"X-Knox-Id": "user_active", "X-Agent-User": "os_active"}

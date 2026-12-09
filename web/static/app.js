@@ -10940,8 +10940,9 @@
     }
   });
 
-  $("harnessBadge").onclick = (e) => {
-    if (e.target.closest("#harnessRpmText")) {
+  // Connected: the whole badge opens the RPM explainer. Disconnected / updating: install guide as before.
+  $("harnessBadge").onclick = () => {
+    if (relay.connected && !state.agentUpdating) {
       openRpmInfoModal();
       return;
     }

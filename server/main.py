@@ -413,6 +413,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "job_monitor_filters": cfg.job_monitor_filters,
             "local_env_script": cfg.local_env_script,
             "default_python_venv": cfg.agent_python_venv,
+            "llm_image_max_kb": cfg.llm_image_max_kb,
+            "llm_image_max_dim": cfg.llm_image_max_dim,
             "max_local_tool_hops": cfg.max_local_tool_hops,
             "max_server_tool_hops": cfg.max_server_tool_hops,
             "is_admin": _is_admin_user(request),

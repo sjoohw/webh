@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-const agentVersion = "1.6.5"
+const agentVersion = "1.6.6"
 
 type rpcRequest struct {
 	ID     string         `json:"id"`
@@ -493,6 +493,18 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 					getInt(req.Params, "end_line", 0),
 					getInt(req.Params, "tail_lines", 0),
 					getBool(req.Params, "full", false),
+				)
+			}
+		case "tool.view_image":
+			wp, wpErr := resolveCallWorkspace(workspacePath, req.Params)
+			if wpErr != nil {
+				callErr = wpErr
+			} else {
+				res, callErr = toolViewImage(
+					wp,
+					getStr(req.Params, "path"),
+					getInt(req.Params, "max_dim", 0),
+					getInt(req.Params, "max_kb", 0),
 				)
 			}
 		case "tool.grep_file":

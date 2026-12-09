@@ -177,7 +177,7 @@ class Settings:
 
     # Local harness custom URL scheme (configurable by target system)
     agent_scheme: str = field(default_factory=lambda: os.getenv("AGENT_SCHEME", "myagent").strip())
-    agent_version: str = field(default_factory=lambda: os.getenv("AGENT_VERSION", "1.6.5").strip())
+    agent_version: str = field(default_factory=lambda: os.getenv("AGENT_VERSION", "1.6.6").strip())
     web_ui_version: str = field(default_factory=lambda: os.getenv("WEB_UI_VERSION", WEB_UI_VERSION).strip() or WEB_UI_VERSION)
     git_commit: str = field(default_factory=_detect_git_short_sha)
     # Local stdio MCP servers launched by the Go agent under the user's OS account
@@ -297,6 +297,14 @@ class Settings:
     # Never shown in the UI (settings field stays blank unless the user enters a custom path).
     agent_python_venv: str = field(
         default_factory=lambda: _sanitize_env_script_path(os.getenv("AGENT_PYTHON_VENV", "")).rstrip("/")
+    )
+    # view_image: images are re-encoded to JPEG by the local agent, longest side <= max_dim,
+    # encoded size <= max_kb (before base64). Keep small: the LLM API's request limit is tight.
+    llm_image_max_kb: int = field(
+        default_factory=lambda: _parse_positive_int(os.getenv("LLM_IMAGE_MAX_KB"), 200, min_val=20, max_val=5000)
+    )
+    llm_image_max_dim: int = field(
+        default_factory=lambda: _parse_positive_int(os.getenv("LLM_IMAGE_MAX_DIM"), 1024, min_val=160, max_val=4096)
     )
 
     def model_endpoint(self, model_id: str = "") -> Tuple[str, str]:

@@ -1465,6 +1465,20 @@ class HarnessRelay {
           return this._guardLegacyReadResult(res, args);
         });
       }
+      case "view_image":
+        return this._runInWorkspace(workspacePath, async (wp) => {
+          const lim = this.imageLimits || {};
+          const params = { path: args.path, max_dim: lim.max_dim || 1024, max_kb: lim.max_kb || 200 };
+          if (wp) params.workspace_path = wp;
+          try {
+            return await this.call("tool.view_image", params, false, cancelBucket);
+          } catch (err) {
+            if (err && /알 수 없는 메서드:\s*tool\.view_image/i.test(String(err.message || ""))) {
+              throw new Error("이미지 보기(view_image)는 로컬 에이전트 v1.6.6 이상이 필요합니다. 페이지를 새로고침해 자동 업데이트해 주세요.");
+            }
+            throw err;
+          }
+        });
       case "grep_file":
         return this.grepFile(args, workspacePath);
       case "write_file":

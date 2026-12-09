@@ -459,6 +459,7 @@
   // Personal venv wins; otherwise the server default (never shown in the UI); "" = login-shell python.
   function applyPythonVenv() {
     relay.setPythonVenv(state.userConfig.python_venv || state.config?.default_python_venv || "");
+    relay.imageLimits = { max_dim: Number(state.config?.llm_image_max_dim) || 1024, max_kb: Number(state.config?.llm_image_max_kb) || 200 };
   }
 
   function setSettingsPythonVenvError(msg = "") {
@@ -6519,6 +6520,7 @@
         const t = tr.tool;
         const a = tr.arguments || {};
         if (t === "read_file" && a.path) addEntry(String(a.path), String(a.path), "읽기", "file");
+        else if (t === "view_image" && a.path) addEntry(String(a.path), String(a.path), "이미지 확인", "file");
         else if (t === "grep_file" && a.path) addEntry(String(a.path), String(a.path), "검색", "file");
         else if (t === "write_file" && a.path) addEntry(String(a.path), String(a.path), "수정", "file");
         else if (t === "load_skill" && a.slug) addEntry(String(a.slug), `/${a.slug}`, "스킬", "skill");
@@ -7842,6 +7844,8 @@
     let retriedOverflowCompact = false;
     let activeExplicit = explicitForThisTurn;
     let pendingResumeRunId = resumeRunId;
+    // view_image results: sent to the LLM once (next hop) and never stored in session history
+    let pendingViewImages = [];
 
     const setRunStatus = (label) => {
       sRun.statusLabel = label || "";
@@ -7951,6 +7955,8 @@
         pendingResumeRunId = null;
 
         if (!currentRunId) {
+          const imagesForHop = pendingViewImages;
+          pendingViewImages = [];
           const createResp = await fetch("/api/chat/runs", {
             method: "POST",
             headers: apiHeaders(),
@@ -7970,6 +7976,7 @@
               autonomous_mode: isNightRunActiveForSession(sessionId),
               response_style: state.responseStyle,
               user_agents_md: state.personalAgentsMd || "",
+              images: imagesForHop,
             }),
           });
           activeExplicit = null;
@@ -8382,7 +8389,14 @@
                       sRun.onCancelAbort,
                     ]);
                     throwIfCancelled();
-                    const resultContent = JSON.stringify(localRes);
+                    let resultContent;
+                    if (fnName === "view_image" && localRes && typeof localRes.data_b64 === "string" && localRes.data_b64) {
+                      const { data_b64: imgB64, ...imgMeta } = localRes;
+                      pendingViewImages.push({ path: String(imgMeta.path || fnArgs.path || ""), mime: String(imgMeta.mime || "image/jpeg"), data_b64: imgB64 });
+                      resultContent = JSON.stringify({ ...imgMeta, note: "이미지는 바로 다음 메시지에 첨부되어 전달됩니다. 이후 단계에서는 다시 보이지 않으니 필요한 내용은 지금 확인해 기록하세요." });
+                    } else {
+                      resultContent = JSON.stringify(localRes);
+                    }
                     resultsByIdx[idx] = { resultContent, localRes };
 
                     if (fnName === "install_hub_skill") {

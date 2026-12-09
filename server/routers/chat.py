@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -27,6 +28,7 @@ SERVER_TOOL_NAMES = {"search_skill_hub", "get_hub_skill"}
 HYBRID_INSTALL_TOOL = "install_hub_skill"
 LOCAL_TOOL_NAMES = {
     "read_file",
+    "view_image",
     "grep_file",
     "write_file",
     "list_dir",
@@ -60,6 +62,28 @@ PLAN_MODE_BLOCKED_EXACT = {
 PLAN_MODE_BLOCKED_PREFIXES = ("submit_", "write_", "delete_", "remove_", "run_", "promote_", "monitor_")
 
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "view_image",
+            "description": (
+                "workspace_path 하위의 이미지 파일(PNG, JPEG, GIF)을 직접 봅니다. 파형·그래프·레이아웃 캡처 등 "
+                "그림으로만 확인 가능한 내용에 사용하세요. 로컬 에이전트가 JPEG로 축소 변환해 다음 메시지에 첨부하며, "
+                "이미지는 그 한 번만 보이므로 필요한 수치·특징은 바로 확인해 답변이나 메모에 남기세요. "
+                "텍스트 파일은 read_file을 사용하세요."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "workspace_path 기준 상대 경로 (예: plots/tran_vout.png)",
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -358,8 +382,16 @@ class MCPToolMeta(BaseModel):
     server: str = ""
 
 
+class ViewImagePayload(BaseModel):
+    path: str = ""
+    mime: str = "image/jpeg"
+    data_b64: str = ""
+
+
 class ChatTurnRequest(BaseModel):
     messages: List[Dict[str, Any]] = Field(default_factory=list)
+    # view_image results from the previous hop: attached to this request only, never stored in history
+    images: List[ViewImagePayload] = Field(default_factory=list)
     workspace_path: str = ""
     user_id: str = ""
     knox_id: str = ""
@@ -536,6 +568,49 @@ def _user_llm_headers(llm: Any, knox_id: str) -> Optional[Dict[str, str]]:
         hdrs = llm.build_user_headers(knox_id)
         return hdrs or None
     return {"X-Knox-Id": knox_id} if knox_id else None
+
+
+MAX_VIEW_IMAGES_PER_HOP = 4
+_B64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+
+
+def _with_view_images(
+    messages: List[Dict[str, Any]], images: List["ViewImagePayload"], max_kb: int
+) -> List[Dict[str, Any]]:
+    """Append one user message carrying view_image results as JPEG data URLs (OpenAI image_url parts).
+
+    Tool messages can't carry images on OpenAI-compatible APIs, so images ride in a user message right
+    after the tool results. Only JPEG is forwarded (the agent converts PNG/GIF); oversized or malformed
+    payloads are dropped with a note so the LLM knows the image was not delivered.
+    """
+    out = list(messages)
+    if not images:
+        return out
+    max_b64_len = ((max_kb * 1024 + 2) // 3) * 4
+    parts: List[Dict[str, Any]] = []
+    shown: List[str] = []
+    skipped: List[str] = []
+    for img in images:
+        name = (img.path or "image").strip()[:200]
+        data = (img.data_b64 or "").strip()
+        if (
+            len(shown) >= MAX_VIEW_IMAGES_PER_HOP
+            or (img.mime or "").lower() != "image/jpeg"
+            or not data
+            or len(data) > max_b64_len
+            or not _B64_RE.match(data)
+        ):
+            skipped.append(name)
+            continue
+        shown.append(name)
+        parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{data}"}})
+    note = ""
+    if shown:
+        note = "[view_image 결과] 방금 연 이미지입니다: " + ", ".join(shown)
+    if skipped:
+        note += ("\n" if note else "") + "[view_image] 전달하지 못한 이미지(형식·크기·개수 제한): " + ", ".join(skipped)
+    out.append({"role": "user", "content": [{"type": "text", "text": note}] + parts})
+    return out
 
 
 def _extract_latest_user_query(messages: List[Dict[str, Any]]) -> str:
@@ -1116,7 +1191,9 @@ async def chat_turn(
             llm_rate_limit_rpm=settings.llm_rate_limit_rpm,
         ),
     }
-    working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
+    working_messages: List[Dict[str, Any]] = [system_msg] + _with_view_images(
+        payload.messages, payload.images, settings.llm_image_max_kb
+    )
 
     active_tools = _build_active_tools(payload, active_defaults=active_defaults)
 
@@ -1232,7 +1309,9 @@ async def chat_stream(
             llm_rate_limit_rpm=settings.llm_rate_limit_rpm,
         ),
     }
-    working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
+    working_messages: List[Dict[str, Any]] = [system_msg] + _with_view_images(
+        payload.messages, payload.images, settings.llm_image_max_kb
+    )
 
     active_tools = _build_active_tools(payload, active_defaults=active_defaults)
 
@@ -1433,7 +1512,9 @@ async def _execute_background_chat_hop(
             llm_rate_limit_rpm=settings.llm_rate_limit_rpm,
         ),
     }
-    working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
+    working_messages: List[Dict[str, Any]] = [system_msg] + _with_view_images(
+        payload.messages, payload.images, settings.llm_image_max_kb
+    )
     active_tools = _build_active_tools(payload, active_defaults=active_defaults)
 
     server_tool_logs: List[Dict[str, Any]] = []

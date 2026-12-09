@@ -1421,6 +1421,51 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertIn('id="cfgPythonVenv"', html)
         self.assertNotIn("/tools/shared/venv", html)
 
+    def test_view_image_tool_and_one_shot_image_attachment(self):
+        cfg = self.client.get("/api/config").json()
+        self.assertEqual(cfg["llm_image_max_kb"], 200)
+        self.assertEqual(cfg["llm_image_max_dim"], 1024)
+
+        jpeg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0fakejpeg").decode("ascii")
+        history = [
+            {"role": "user", "content": "plots/vout.png 파형 봐줘"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "view_image", "arguments": "{\"path\": \"plots/vout.png\"}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "name": "view_image", "content": "{\"path\": \"plots/vout.png\"}"},
+        ]
+        res = self.client.post(
+            "/api/chat/turn",
+            json={
+                "messages": history,
+                "harness_connected": True,
+                "images": [
+                    {"path": "plots/vout.png", "mime": "image/jpeg", "data_b64": jpeg_b64},
+                    {"path": "raw.png", "mime": "image/png", "data_b64": jpeg_b64},
+                    {"path": "huge.jpg", "mime": "image/jpeg", "data_b64": "A" * (300 * 1024)},
+                ],
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        call = self.fake_llm.calls[-1]
+        self.assertIn("view_image", [t["function"]["name"] for t in call["tools"]])
+        last = call["messages"][-1]
+        self.assertEqual(last["role"], "user")
+        self.assertEqual(call["messages"][-2]["role"], "tool")
+        image_parts = [p for p in last["content"] if p.get("type") == "image_url"]
+        self.assertEqual(len(image_parts), 1)
+        self.assertEqual(image_parts[0]["image_url"]["url"], f"data:image/jpeg;base64,{jpeg_b64}")
+        note = last["content"][0]["text"]
+        self.assertIn("plots/vout.png", note)
+        self.assertIn("raw.png", note)
+        self.assertIn("huge.jpg", note)
+
+        # No images → history is forwarded unchanged (nothing appended)
+        self.client.post("/api/chat/turn", json={"messages": history, "harness_connected": True})
+        self.assertEqual(self.fake_llm.calls[-1]["messages"][-1]["role"], "tool")
+
     def test_default_category_is_admin_only_on_skill_hub(self):
         from server.db import is_default_category_alias, normalize_category
 

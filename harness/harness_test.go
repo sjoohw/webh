@@ -1,7 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -427,5 +431,56 @@ func TestPersonalAgentsMdSaveLoadDelete(t *testing.T) {
 	}
 	if cleared["exists"] != false {
 		t.Fatalf("expected exists=false after clearing, got %v", cleared)
+	}
+}
+
+func TestViewImageReencodesAndCapsSize(t *testing.T) {
+	ws := t.TempDir()
+	// 3000x1200 noisy PNG with transparency: forces downscale and JPEG re-encode
+	src := image.NewNRGBA(image.Rect(0, 0, 3000, 1200))
+	for y := 0; y < 1200; y++ {
+		for x := 0; x < 3000; x++ {
+			v := uint8((x*7 + y*13 + (x*y)%251) % 256)
+			src.SetNRGBA(x, y, color.NRGBA{R: v, G: 255 - v, B: uint8(x % 256), A: uint8(128 + y%128)})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, src); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "wave.png"), buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := toolViewImage(ws, "wave.png", 1024, 120)
+	if err != nil {
+		t.Fatalf("view_image failed: %v", err)
+	}
+	if res["mime"] != "image/jpeg" {
+		t.Fatalf("expected jpeg, got %v", res["mime"])
+	}
+	w, h := res["width"].(int), res["height"].(int)
+	if w > 1024 || h > 1024 || w*1200 < h*3000-3000 {
+		t.Fatalf("unexpected size %dx%d", w, h)
+	}
+	if res["bytes"].(int) > 120*1024 {
+		t.Fatalf("exceeds cap: %v", res["bytes"])
+	}
+	raw, err := base64.StdEncoding.DecodeString(res["data_b64"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, format, err := image.Decode(bytes.NewReader(raw)); err != nil || format != "jpeg" {
+		t.Fatalf("output not decodable jpeg: %v %v", format, err)
+	}
+
+	if err := os.WriteFile(filepath.Join(ws, "note.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := toolViewImage(ws, "note.txt", 0, 0); err == nil {
+		t.Fatal("expected error for non-image file")
+	}
+	if _, err := toolViewImage(ws, "../outside.png", 0, 0); err == nil {
+		t.Fatal("expected error for path escaping workspace")
 	}
 }

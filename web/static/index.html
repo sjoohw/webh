@@ -250,7 +250,13 @@
               </div>
 
               <div id="nightRunBanner" class="night-run-banner hidden">
-                <span class="night-pill">🌙 자율 실행</span>
+                <span class="night-pill">
+                  <svg class="auto-run-icon" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 12a9 9 0 0 1-15.36 6.36L3 16"/><path d="M3 12a9 9 0 0 1 15.36-6.36L21 8"/>
+                    <polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/>
+                  </svg>
+                  자율 실행
+                </span>
                 <span id="nightRunBannerText">진행 준비 중...</span>
                 <button type="button" id="stopNightRunBtn" class="btn btn-xs btn-danger">중지</button>
               </div>
@@ -279,7 +285,7 @@
                       Skill화
                     </button>
                     <div id="composerOptionsWrap" class="composer-options-wrap">
-                      <button type="button" id="composerOptionsBtn" class="btn btn-xs mode-toggle-btn" aria-haspopup="menu" aria-expanded="false" title="실행 옵션 (Plan 모드 · 승인 확인 · 야간 자율실행)">
+                      <button type="button" id="composerOptionsBtn" class="btn btn-xs mode-toggle-btn" aria-haspopup="menu" aria-expanded="false" title="실행 옵션 (Plan 모드 · 승인 확인 · 자율 실행)">
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
                           <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
@@ -306,8 +312,14 @@
                         <div class="composer-opt-sep"></div>
                         <button type="button" id="openNightRunBtn" class="composer-opt-item" role="menuitem">
                           <span class="composer-opt-main">
-                            <strong>🌙 야간 · 자율 실행</strong>
-                            <small>종료 시각·반복 횟수 지정 자동 수행</small>
+                            <strong class="auto-run-title">
+                              <svg class="auto-run-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M21 12a9 9 0 0 1-15.36 6.36L3 16"/><path d="M3 12a9 9 0 0 1 15.36-6.36L21 8"/>
+                                <polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/>
+                              </svg>
+                              자율 실행
+                            </strong>
+                            <small>지정한 시간까지 자율 수행</small>
                           </span>
                           <span id="nightRunStatePill" class="composer-opt-pill">열기</span>
                         </button>
@@ -340,6 +352,30 @@
         <!-- Skill Hub Tab -->
         <section id="tab-hub" class="tab-panel">
           <div class="hub-container">
+            <div id="hubGuideBanner" class="hub-guide-banner" role="region" aria-label="Skill Hub 활용 안내">
+              <div class="hub-guide-head">
+                <span class="hub-guide-badge">AUTO</span>
+                <p class="hub-guide-headline">Skill을 받아두면 필요할 때 LLM이 알아서 꺼내 씁니다.</p>
+              </div>
+              <div class="hub-guide-tips" role="group" aria-label="Skill 활용 Tip">
+                <span class="hub-guide-tips-label">활용 Tip</span>
+                <button type="button" class="hub-tip-btn" data-hub-tip="explicit" aria-expanded="false">직접 지정 (<code>/스킬명</code>)</button>
+                <button type="button" class="hub-tip-btn" data-hub-tip="curate" aria-expanded="false">자주 쓰는 스킬만 받기</button>
+                <button type="button" class="hub-tip-btn" data-hub-tip="tech" aria-expanded="false">공정(Tech) 확인</button>
+                <button type="button" class="hub-tip-btn" data-hub-tip="zip" aria-expanded="false">스크립트 포함 (.zip)</button>
+                <button type="button" class="hub-tip-btn" data-hub-tip="agents" aria-expanded="false">항상 적용할 규칙</button>
+              </div>
+              <div id="hubTipDetail" class="hub-tip-detail hidden" role="status" aria-live="polite">
+                <div class="hub-tip-detail-body">
+                  <strong id="hubTipDetailTitle" class="hub-tip-detail-title"></strong>
+                  <p id="hubTipDetailText" class="hub-tip-detail-text"></p>
+                </div>
+                <button type="button" id="hubTipDetailClose" class="btn-icon hub-tip-detail-close" title="Tip 닫기" aria-label="Tip 닫기">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                </button>
+              </div>
+            </div>
+
             <div class="hub-toolbar">
               <div class="search-wrap">
                 <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -428,25 +464,31 @@
         <!-- Right Tab 2: HSPICE Job State (read-only get_managed_hspice_job polling) -->
         <div id="rightTab-hspice" class="right-tab-panel">
           <div class="right-sidebar-top">
-            <div id="hspiceMcpStatus" class="hspice-mcp-status">스케줄러 / MCP 미연결</div>
+            <div id="hspiceMcpStatus" class="hspice-mcp-status">Monitor 대상 Process: -</div>
             <div class="hspice-controls-row">
               <label class="hspice-autopoll-label">
                 <input id="hspiceAutoPollCheck" type="checkbox" checked />
                 <span>10초 자동 갱신</span>
               </label>
-              <span id="hspicePollMeta" class="hspice-poll-meta" title="마지막 갱신 시각 및 다음 자동 갱신까지 남은 시간">bjobs · jjobs · MCP</span>
+              <span id="hspicePollMeta" class="hspice-poll-meta" title="마지막 갱신 시각 및 다음 자동 갱신까지 남은 시간">대기 중</span>
+            </div>
+            <div class="hspice-controls-row">
+              <label class="hspice-autopoll-label" title="정상 완료(DONE)된 Job을 목록에서 자동으로 제외합니다 (오류·실패 Job은 유지)">
+                <input id="hspiceAutoPruneCheck" type="checkbox" />
+                <span>완료 시 자동 목록 제외</span>
+              </label>
             </div>
             <div id="hspicePollProgress" class="hspice-poll-segments hidden" aria-hidden="true">
               <span class="hspice-poll-seg"></span><span class="hspice-poll-seg"></span><span class="hspice-poll-seg"></span><span class="hspice-poll-seg"></span><span class="hspice-poll-seg"></span><span class="hspice-poll-seg"></span><span class="hspice-poll-seg"></span><span class="hspice-poll-seg"></span><span class="hspice-poll-seg"></span><span class="hspice-poll-seg"></span>
             </div>
             <form id="addHspiceJobForm" class="hspice-add-form">
-              <input id="addHspiceJobInput" type="text" class="file-custom-filter" spellcheck="false" placeholder="Job ID 추가 추적 (bjobs/jjobs/MCP)..." />
+              <input id="addHspiceJobInput" type="text" class="file-custom-filter" spellcheck="false" placeholder="Job ID 추가 추적..." />
               <button type="submit" class="btn btn-xs">추가</button>
             </form>
           </div>
 
-          <ul id="hspiceJobsList" class="file-explorer-list">
-            <li class="empty-hint">로컬 에이전트를 연결하면 실행 중인 Jobs(bjobs/jjobs/MCP)가 자동 추적됩니다.</li>
+          <ul id="hspiceJobsList" class="file-explorer-list hspice-jobs-compact-list">
+            <li class="empty-hint">로컬 에이전트를 연결하면 실행 중인 Jobs가 자동 추적됩니다.</li>
           </ul>
         </div>
       </aside>
@@ -1124,8 +1166,14 @@
     <div class="modal-card modal-sm">
       <div class="modal-header">
         <div>
-          <h2 id="nightRunModalTitle">🌙 야간 · 장시간 자율 실행</h2>
-          <p class="modal-sub">목표 달성 또는 종료 시각까지 자동으로 점검·수정을 반복합니다.</p>
+          <h2 id="nightRunModalTitle" class="auto-run-title">
+            <svg class="auto-run-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 0 1-15.36 6.36L3 16"/><path d="M3 12a9 9 0 0 1 15.36-6.36L21 8"/>
+              <polyline points="21 3 21 8 16 8"/><polyline points="3 21 3 16 8 16"/>
+            </svg>
+            자율 실행
+          </h2>
+          <p class="modal-sub">지정한 시간까지 목표 달성을 위해 자동으로 점검·수정을 반복합니다.</p>
         </div>
         <button class="btn-icon modal-close" data-close="nightRunModal" aria-label="닫기">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -1134,7 +1182,7 @@
       <form id="nightRunForm">
         <div class="modal-body">
           <div class="night-run-note">
-            로컬 툴(<code>run_cmd</code>, 파일 수정 등) 실행을 위해 <strong>이 브라우저 탭과 PC를 켜 둔 상태</strong>를 유지해 주세요. 완료 시 알림(🔔)으로 안내합니다.
+            로컬 툴 실행을 위해 <strong>이 브라우저 탭과 PC를 켜 둔 상태</strong>를 유지해 주세요. 부재중 애매한 조건은 합리적 기본값으로 자동 결정하며, 종료 시각 도달 또는 완료 시 알림(🔔)으로 안내합니다.
           </div>
           <label class="form-row">
             <span>최종 목표 및 지켜야 할 조건 <span class="req-mark">*</span></span>

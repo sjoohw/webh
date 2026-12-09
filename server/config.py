@@ -168,6 +168,12 @@ class Settings:
     llm_verify_ssl: bool = field(
         default_factory=lambda: os.getenv("LLM_VERIFY_SSL", "true").lower() not in ("0", "false", "no")
     )
+    # Proactive LLM API rate limit (requests per minute; default 100, 0 disables pacing)
+    llm_rate_limit_rpm: int = field(
+        default_factory=lambda: _parse_positive_int(
+            os.getenv("LLM_RATE_LIMIT_RPM"), 100, min_val=0, max_val=10000
+        )
+    )
 
     # Local harness custom URL scheme (configurable by target system)
     agent_scheme: str = field(default_factory=lambda: os.getenv("AGENT_SCHEME", "myagent").strip())

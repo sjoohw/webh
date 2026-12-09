@@ -17,6 +17,7 @@
   const STORAGE_AUTO_COMPACT = "spicemate_auto_compact_v1";
   const STORAGE_APPROVAL_GATE = "spicemate_approval_gate_v1";
   const STORAGE_SCHEDULER_JOBS = "spicemate_scheduler_jobs_v1";
+  const STORAGE_HSPICE_AUTO_PRUNE = "spicemate_hspice_auto_prune_v1";
   const STORAGE_LOCAL_SKILL_CATS = "spicemate_local_skill_cats_v1";
   const STORAGE_LOCAL_SKILL_VERS = "spicemate_local_skill_vers_v1";
   const STORAGE_THOUGHT_MODE = "spicemate_thought_mode_v1";
@@ -2769,7 +2770,7 @@
           state.trackedSchedulerJobs = parsed.jobs;
         }
         if (Array.isArray(parsed?.dismissed)) {
-          state.dismissedSchedulerJobs = parsed.dismissed.slice(-100);
+          state.dismissedSchedulerJobs = parsed.dismissed.slice(-500);
         }
       }
     } catch (_) {}
@@ -2777,10 +2778,10 @@
 
   function saveTrackedSchedulerJobs() {
     try {
-      // Cap stored entries to latest 40 jobs
+      // Cap stored entries to latest 500 jobs to support high-volume batch runs
       const entries = Object.values(state.trackedSchedulerJobs || {})
         .sort((a, b) => (b.added_at || 0) - (a.added_at || 0))
-        .slice(0, 40);
+        .slice(0, 500);
       const compact = {};
       entries.forEach((it) => { if (it && it.job_id) compact[it.job_id] = it; });
       state.trackedSchedulerJobs = compact;
@@ -2788,7 +2789,7 @@
         STORAGE_SCHEDULER_JOBS,
         JSON.stringify({
           jobs: compact,
-          dismissed: (state.dismissedSchedulerJobs || []).slice(-100),
+          dismissed: (state.dismissedSchedulerJobs || []).slice(-500),
         })
       );
     } catch (_) {}
@@ -2821,36 +2822,206 @@
     saveTrackedSchedulerJobs();
   }
 
+  function isHspiceAutoPruneEnabled() {
+    const chk = $("hspiceAutoPruneCheck");
+    return Boolean(chk && chk.checked);
+  }
+
+  function isJobCompletedStatus(raw) {
+    return /^(DONE|COMP|COMPLETED|SUCC|SUCCEEDED|OK|PASS|FINISH|FINISHED)$/i.test(String(raw || "").trim());
+  }
+
+  function pruneCompletedJobs(jobsList) {
+    const list = Array.isArray(jobsList) ? jobsList : [];
+    const kept = [];
+    let prunedAny = false;
+    for (const job of list) {
+      if (isJobCompletedStatus(job?.status)) {
+        prunedAny = true;
+        const jid = String(job.job_id || "").trim();
+        if (jid) {
+          if (state.watchedNotifyJobIds.delete(jid)) saveWatchedJobAlerts();
+          delete state.trackedSchedulerJobs[jid];
+          if (!state.dismissedSchedulerJobs.includes(jid)) {
+            state.dismissedSchedulerJobs.push(jid);
+          }
+          if (job.scheduler_job_id) {
+            const sjid = String(job.scheduler_job_id).trim();
+            delete state.trackedSchedulerJobs[sjid];
+            if (sjid && !state.dismissedSchedulerJobs.includes(sjid)) {
+              state.dismissedSchedulerJobs.push(sjid);
+            }
+          }
+          if (job.source !== "scheduler" && state.hspiceMcpReady) {
+            relay.trackHspiceJob(jid, "remove").catch(() => {});
+          }
+        }
+        continue;
+      }
+      kept.push(job);
+    }
+    if (prunedAny) saveTrackedSchedulerJobs();
+    return kept;
+  }
+
+  function stripPathForFilename(raw) {
+    const clean = String(raw || "").trim().replace(/^['"]+|['"]+$/g, "");
+    if (!clean) return "";
+    const normalized = clean.replace(/\\/g, "/").replace(/\/+$/, "");
+    const idx = normalized.lastIndexOf("/");
+    return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+  }
+
+  function extractJobProcessAndInput(job) {
+    const filters = Array.isArray(state.config.job_monitor_filters) ? state.config.job_monitor_filters : [];
+    const rawCmd = String(job?.command || "").trim();
+    const rawName = String(job?.name || "").trim();
+    const text = rawCmd || rawName;
+    const explicitInput = stripPathForFilename(
+      job?.input_file || job?.netlist || job?.sp_file || job?.input || ""
+    );
+
+    // Tokenize respecting simple single/double quotes
+    const rawTokens = text
+      ? (text.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || []).map((t) => t.replace(/^['"]+|['"]+$/g, ""))
+      : [];
+
+    // Strip leading scheduler/shell wrappers (bsub/jsub/env/nohup/sh -c etc.)
+    const wrappers = new Set(["bsub", "jsub", "qsub", "sbatch", "nohup", "time", "env", "nice", "sh", "bash", "csh", "tcsh", "zsh"]);
+    const wrapperFlagWithArg = new Set(["-q", "-J", "-o", "-e", "-eo", "-oo", "-n", "-R", "-m", "-W", "-P", "-M", "-u", "-L", "-c"]);
+    let startIdx = 0;
+    while (startIdx < rawTokens.length) {
+      const tok = stripPathForFilename(rawTokens[startIdx]).toLowerCase();
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[startIdx])) {
+        startIdx += 1;
+        continue;
+      }
+      if (wrappers.has(tok)) {
+        startIdx += 1;
+        // Skip wrapper flags until the inner command
+        while (startIdx < rawTokens.length && rawTokens[startIdx].startsWith("-")) {
+          const fl = rawTokens[startIdx];
+          startIdx += 1;
+          if (wrapperFlagWithArg.has(fl) && startIdx < rawTokens.length) {
+            if (fl === "-c") {
+              // Inner command string after sh -c "..."
+              const inner = rawTokens[startIdx].match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [];
+              rawTokens.splice(startIdx, 1, ...inner.map((t) => t.replace(/^['"]+|['"]+$/g, "")));
+              break;
+            }
+            startIdx += 1;
+          }
+        }
+        continue;
+      }
+      break;
+    }
+
+    const tokens = rawTokens.slice(startIdx);
+    const INPUT_EXT_RE = /\.(sp|spi|scs|cir|net|ckt|cdl|inc|hsp|hspice|py|tcl|csh|sh|pl|m|v|sv|gds|oas|yaml|yml|json|cfg|dat|txt|in)$/i;
+
+    let processName = stripPathForFilename(job?.process || "");
+    let inputFile = explicitInput;
+
+    if (!processName && tokens.length > 0) {
+      const firstBase = stripPathForFilename(tokens[0]);
+      if (firstBase && !firstBase.startsWith("-") && !INPUT_EXT_RE.test(firstBase)) {
+        processName = firstBase;
+      }
+    }
+
+    if (!inputFile && tokens.length > 0) {
+      // 1) Look for explicit input flag (-i, -in, --input, -f)
+      for (let i = 0; i < tokens.length - 1; i++) {
+        if (/^(-i|-in|--input|-f)$/i.test(tokens[i])) {
+          const cand = stripPathForFilename(tokens[i + 1]);
+          if (cand && !cand.startsWith("-")) {
+            inputFile = cand;
+            break;
+          }
+        }
+      }
+      // 2) Look for token with known simulation/script input extension (skipping output args after -o)
+      if (!inputFile) {
+        for (let i = 0; i < tokens.length; i++) {
+          if (i > 0 && /^(-o|-out|--output|-l|-log)$/i.test(tokens[i - 1])) continue;
+          const base = stripPathForFilename(tokens[i]);
+          if (base && !base.startsWith("-") && INPUT_EXT_RE.test(base)) {
+            inputFile = base;
+            break;
+          }
+        }
+      }
+      // 3) Fallback to second non-flag token if available
+      if (!inputFile) {
+        for (let i = 1; i < tokens.length; i++) {
+          if (/^(-o|-out|--output|-np|-mt|-n|-t|-q|-J|-l|-log)$/i.test(tokens[i - 1])) continue;
+          const tok = tokens[i];
+          if (!tok.startsWith("-") && !tok.startsWith("+")) {
+            const base = stripPathForFilename(tok);
+            if (base && base !== processName) {
+              inputFile = base;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    // Fallback process name if job.name was just an input file (e.g. MCP or bsub -J foo.sp)
+    if (!processName) {
+      if (job?.source === "mcp") {
+        processName = "hspice";
+      } else if (filters.length > 0) {
+        const hay = `${job?.queue || ""} ${rawName} ${rawCmd}`.toLowerCase();
+        const matchedFilter = filters.find((f) => {
+          const clean = String(f || "").replace(/\*/g, "").trim().toLowerCase();
+          return clean && hay.includes(clean);
+        });
+        processName = matchedFilter ? String(matchedFilter).replace(/\*/g, "").trim() : (job?.scheduler || "-");
+      } else {
+        processName = job?.scheduler || job?.queue || "-";
+      }
+    }
+
+    if (!inputFile) {
+      const nameBase = stripPathForFilename(rawName);
+      if (nameBase && nameBase !== processName) {
+        inputFile = nameBase;
+      } else {
+        inputFile = "-";
+      }
+    }
+
+    return { processName, inputFile };
+  }
+
   function renderHspiceStatusBanner() {
     const el = $("hspiceMcpStatus");
     if (!el) return;
     el.classList.remove("is-ready", "is-error");
+    const filters = Array.isArray(state.config.job_monitor_filters) ? state.config.job_monitor_filters : [];
+    const targetLabel = filters.length > 0 ? filters.join(", ") : "전체";
     if (!relay.connected) {
-      el.textContent = "로컬 에이전트 미연결";
+      el.textContent = `Monitor 대상 Process: ${targetLabel}`;
+      el.title = "로컬 에이전트 미연결";
       return;
     }
     const schedNames = state.hspiceSchedulers || [];
-    const filters = Array.isArray(state.config.job_monitor_filters) ? state.config.job_monitor_filters : [];
     const readySrvs = (relay.mcpServers || []).filter((s) => s.ready);
     const failedSrvs = (relay.mcpServers || []).filter((s) => !s.ready && s.error);
-    const parts = [];
-    if (schedNames.length > 0) {
-      parts.push(`스케줄러(${schedNames.join("/")})`);
-    }
-    if (readySrvs.length > 0) {
-      parts.push(`MCP(${readySrvs.map((s) => `${s.name}:${s.tool_count}`).join(", ")})`);
-    }
-    if (filters.length > 0) {
-      parts.push(`대상: ${filters.join(", ")}`);
-    }
-    if (parts.length > 0) {
+    const tipParts = [];
+    if (schedNames.length > 0) tipParts.push(`스케줄러: ${schedNames.join("/")}`);
+    if (readySrvs.length > 0) tipParts.push(`MCP: ${readySrvs.map((s) => `${s.name}(${s.tool_count})`).join(", ")}`);
+    el.textContent = `Monitor 대상 Process: ${targetLabel}`;
+    if (schedNames.length > 0 || readySrvs.length > 0) {
       el.classList.add("is-ready");
-      el.textContent = parts.join(" · ");
+      el.title = tipParts.join(" · ");
     } else if (failedSrvs.length > 0) {
       el.classList.add("is-error");
-      el.textContent = `MCP 오류: ${failedSrvs[0].error}`;
+      el.title = `MCP 오류: ${failedSrvs[0].error}`;
     } else {
-      el.textContent = "스케줄러(bjobs/jjobs) 및 MCP 확인 중...";
+      el.title = "스케줄러 및 MCP 확인 중...";
     }
   }
 
@@ -2871,7 +3042,7 @@
     if (countEl) countEl.textContent = String(state.hspiceJobs.length);
 
     if (!relay.connected) {
-      ul.innerHTML = `<li class="empty-hint">로컬 에이전트를 연결하면 실행 중인 Jobs(bjobs/jjobs/MCP)를 실시간으로 조회할 수 있습니다.</li>`;
+      ul.innerHTML = `<li class="empty-hint">로컬 에이전트를 연결하면 실행 중인 Jobs를 실시간으로 조회할 수 있습니다.</li>`;
       return;
     }
     if (state.hspiceLoading && !state.hspiceJobs.length) {
@@ -2880,59 +3051,59 @@
     }
     const hasAnyBackend = state.hspiceMcpReady || (state.hspiceSchedulers && state.hspiceSchedulers.length > 0);
     if (!hasAnyBackend && !state.hspiceJobs.length) {
-      ul.innerHTML = `<li class="empty-hint">로컬에서 <code>bjobs</code>/<code>jjobs</code> 또는 MCP를 찾지 못했습니다. 로그인 쉘 PATH 또는 서버 <code>.env</code> 설정을 확인해 주세요.</li>`;
+      ul.innerHTML = `<li class="empty-hint">로컬에서 스케줄러 또는 MCP를 찾지 못했습니다. 로그인 쉘 PATH 또는 서버 <code>.env</code> 설정을 확인해 주세요.</li>`;
       return;
     }
     if (!state.hspiceJobs.length) {
-      const filters = Array.isArray(state.config.job_monitor_filters) ? state.config.job_monitor_filters : [];
-      const filterHint = filters.length ? `<br/>모니터링 대상: <code>${escapeHtml(filters.join(", "))}</code>` : "";
-      ul.innerHTML = `<li class="empty-hint">추적 중인 Job이 없습니다.<br/>채팅에서 작업을 실행하면 자동 등록되며, 위 입력란에서 Job ID를 직접 추가할 수도 있습니다.${filterHint}</li>`;
+      ul.innerHTML = `<li class="empty-hint">추적 중인 Job이 없습니다.<br/>채팅에서 작업을 실행하면 자동 등록되며, 위 입력란에서 Job ID를 직접 추가할 수도 있습니다.</li>`;
       return;
     }
 
     ul.innerHTML = "";
+    const frag = document.createDocumentFragment();
     state.hspiceJobs.forEach((job) => {
       const li = document.createElement("li");
       li.className = "hspice-job-card";
       const mainStatus = job.status || "unknown";
-      const lsfStatus = job.scheduler_status && job.scheduler_status !== mainStatus ? job.scheduler_status : "";
+      const statusCls = hspiceStatusBadgeClass(mainStatus);
       const runDir = job.run_directory || "";
-      const schedTag = job.scheduler ? job.scheduler.toUpperCase() : "";
-      const metaParts = [];
-      if (job.queue) metaParts.push(job.queue);
-      if (job.exec_host) metaParts.push(`@${job.exec_host}`);
-      if (job.attempt_count) metaParts.push(`#${job.attempt_count}`);
-      const metaLabel = metaParts.join(" · ");
       const jidStr = String(job.job_id || "");
       const isArmed = state.watchedNotifyJobIds.has(jidStr);
       const isTerminal = /^(DONE|COMP|SUCC|FINISH|EXIT|FAIL|ERR|KILL|ABORT|CANC)/i.test(String(mainStatus));
+      const { processName, inputFile } = extractJobProcessAndInput(job);
+
+      const tooltipLines = [
+        `Job ID: ${jidStr}`,
+        `상태: ${mainStatus}`,
+        `Process: ${processName}`,
+        `Input: ${inputFile}`,
+      ];
+      if (job.name && job.name !== inputFile) tooltipLines.push(`이름/명령: ${job.name}`);
+      if (job.queue || job.exec_host) {
+        tooltipLines.push(`실행: ${[job.queue, job.exec_host ? `@${job.exec_host}` : ""].filter(Boolean).join(" ")}`);
+      }
+      if (runDir) tooltipLines.push(`경로: ${runDir} (파일명 클릭 시 폴더 열기)`);
+      if (job.error) tooltipLines.push(`오류: ${job.error}`);
+      const fullTooltip = tooltipLines.join("\n");
+
       li.innerHTML = `
-        <div class="hspice-job-head">
-          <span class="hspice-job-id" title="${escapeHtml(job.job_id)}">${escapeHtml(job.job_id)}</span>
-          <span class="hspice-job-head-actions">
-            <button type="button" class="btn-icon hspice-job-bell${isArmed ? " is-armed" : ""}" title="${isArmed ? "이 Job 완료/오류 알림 켜짐 (클릭해 끄기)" : isTerminal ? "이미 종료된 Job입니다" : "이 Job 완료/오류 시 개별 알림 켜기"}" aria-pressed="${isArmed ? "true" : "false"}">${isArmed ? "🔔" : "🔕"}</button>
-            <button type="button" class="btn-icon hspice-job-rm" title="추적 목록에서 제거">×</button>
-          </span>
-        </div>
-        <div class="hspice-job-pills">
-          <span class="hspice-pill ${hspiceStatusBadgeClass(mainStatus)}">${escapeHtml(mainStatus)}</span>
-          ${lsfStatus ? `<span class="hspice-pill ${hspiceStatusBadgeClass(lsfStatus)}">LSF: ${escapeHtml(lsfStatus)}</span>` : ""}
-          ${schedTag ? `<span class="hspice-pill hspice-pill-neutral">${escapeHtml(schedTag)}</span>` : ""}
-          ${metaLabel ? `<span class="hspice-meta-txt">${escapeHtml(metaLabel)}</span>` : ""}
-        </div>
-        ${job.name ? `<div class="hspice-job-sub" title="${escapeHtml(job.name)}">${escapeHtml(job.name)}</div>` : ""}
-        ${job.error ? `<div class="hspice-job-err">${escapeHtml(job.error)}</div>` : ""}
-        ${runDir ? `
-          <div class="hspice-job-dir-row">
-            <span class="hspice-job-dir" title="${escapeHtml(runDir)}">${escapeHtml(runDir)}</span>
-            <button type="button" class="btn btn-xs hspice-open-dir-btn" title="이 결과 폴더를 파일 탭에서 열기">폴더 보기</button>
-          </div>
-        ` : ""}
+        <span class="hspice-job-dot ${statusCls}" title="${escapeHtml(mainStatus)}"></span>
+        <span class="hspice-job-id" title="${escapeHtml(fullTooltip)}">${escapeHtml(jidStr)}</span>
+        <span class="hspice-job-proc" title="${escapeHtml(processName)}">${escapeHtml(processName)}</span>
+        <span class="hspice-job-input${runDir ? " is-clickable" : ""}" title="${escapeHtml(fullTooltip)}">${escapeHtml(inputFile)}</span>
+        <span class="hspice-job-head-actions">
+          <button type="button" class="btn-icon hspice-job-bell${isArmed ? " is-armed" : ""}" title="${isArmed ? "완료/오류 알림 켜짐 (클릭해 끄기)" : isTerminal ? "이미 종료된 Job입니다" : "완료/오류 시 개별 알림 켜기"}" aria-pressed="${isArmed ? "true" : "false"}">${isArmed ? "🔔" : "🔕"}</button>
+          <button type="button" class="btn-icon hspice-job-rm" title="추적 목록에서 삭제">×</button>
+        </span>
       `;
+      if (runDir) {
+        const inputEl = li.querySelector(".hspice-job-input");
+        if (inputEl) inputEl.onclick = () => openRunDirectoryInFileExplorer(runDir);
+      }
       const bellBtn = li.querySelector(".hspice-job-bell");
       if (bellBtn) {
         bellBtn.onclick = () => {
-          toggleWatchedJobAlert(jidStr, { name: job.name || "", status: mainStatus });
+          toggleWatchedJobAlert(jidStr, { name: inputFile !== "-" ? inputFile : (job.name || ""), status: mainStatus });
         };
       }
       li.querySelector(".hspice-job-rm").onclick = async () => {
@@ -2949,12 +3120,9 @@
           showToast(`Job 제거 실패: ${e.message}`);
         }
       };
-      const openDirBtn = li.querySelector(".hspice-open-dir-btn");
-      if (openDirBtn && runDir) {
-        openDirBtn.onclick = () => openRunDirectoryInFileExplorer(runDir);
-      }
-      ul.appendChild(li);
+      frag.appendChild(li);
     });
+    ul.appendChild(frag);
   }
 
   async function openRunDirectoryInFileExplorer(runDir) {
@@ -3105,8 +3273,8 @@
         return 4;
       };
       merged.sort((a, b) => rank(a) - rank(b));
-      state.hspiceJobs = merged;
       checkWatchedJobAlerts(merged);
+      state.hspiceJobs = isHspiceAutoPruneEnabled() ? pruneCompletedJobs(merged) : merged;
     } catch (e) {
       if (!silent) showToast(`Jobs 상태 조회 실패: ${e.message}`);
     } finally {
@@ -7302,6 +7470,42 @@
       let lastToolSig = "";
       let repeatToolSigCount = 0;
       let stoppedByRepeatLoop = false;
+      const RATE_LIMIT_WAIT_SCHEDULE_SEC = [20, 40, 60];
+      let rateLimitResumeCount = 0;
+      const isRateLimitMsg = (msg) =>
+        /(rate[\s_-]?limit|too\s+many\s+requests|quota\s+exceeded|limit\s+exceeded|한도\s*초과|\b429\b)/i.test(
+          String(msg || "")
+        );
+      const waitForRateLimitResume = async (attemptIdx, signal) => {
+        const totalSec =
+          RATE_LIMIT_WAIT_SCHEDULE_SEC[Math.min(attemptIdx, RATE_LIMIT_WAIT_SCHEDULE_SEC.length - 1)];
+        for (let remain = totalSec; remain > 0; remain--) {
+          if (signal && signal.aborted) {
+            const abortErr = new Error("Aborted");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
+          setRunStatus(
+            `API 요청 한도 초과 — ${remain}초 후 자동으로 이어서 실행합니다 (${attemptIdx + 1}/${RATE_LIMIT_WAIT_SCHEDULE_SEC.length})...`
+          );
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              if (signal) signal.removeEventListener("abort", onAbort);
+              resolve();
+            }, 1000);
+            const onAbort = () => {
+              clearTimeout(timer);
+              const abortErr = new Error("Aborted");
+              abortErr.name = "AbortError";
+              reject(abortErr);
+            };
+            if (signal) signal.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+        setRunStatus(
+          `API 요청 한도 대기 완료 — 이어서 재시도 중 (${attemptIdx + 1}/${RATE_LIMIT_WAIT_SCHEDULE_SEC.length})...`
+        );
+      };
 
       for (let hop = startHop; hop < maxHops; hop++) {
         sRun.hop = hop;
@@ -7326,6 +7530,7 @@
               explicit_skill: activeExplicit,
               harness_connected: relay.connected,
               plan_mode: state.planMode,
+              autonomous_mode: isNightRunActiveForSession(sessionId),
               response_style: state.responseStyle,
               user_agents_md: state.personalAgentsMd || "",
             }),
@@ -7346,7 +7551,17 @@
               finished = true;
               break;
             }
+            if (createResp.status === 429 || isRateLimitMsg(err?.detail || createResp.statusText)) {
+              if (rateLimitResumeCount < RATE_LIMIT_WAIT_SCHEDULE_SEC.length) {
+                const attemptIdx = rateLimitResumeCount++;
+                sRun.runId = null;
+                await waitForRateLimitResume(attemptIdx, sRun.abortController.signal);
+                hop -= 1;
+                continue;
+              }
+            }
             finalAssistantText = `**오류:** ${err.detail || createResp.statusText}`;
+            hadRunError = true;
             finished = true;
             break;
           }
@@ -7497,6 +7712,18 @@
               continue;
             }
           }
+          if (
+            isRateLimitMsg(streamError) &&
+            rateLimitResumeCount < RATE_LIMIT_WAIT_SCHEDULE_SEC.length
+          ) {
+            const attemptIdx = rateLimitResumeCount++;
+            sRun.runId = null;
+            sRun.liveReasoning = "";
+            sRun.streamedText = "";
+            await waitForRateLimitResume(attemptIdx, sRun.abortController.signal);
+            hop -= 1;
+            continue;
+          }
           finalAssistantText = `**오류:** ${streamError}`;
           hadRunError = true;
           finished = true;
@@ -7560,6 +7787,31 @@
               continue;
             }
             if (fnName === "ask_user_question") {
+              if (isNightRunActiveForSession(sessionId)) {
+                const autoAns = {
+                  answered: true,
+                  autonomous_auto_decision: true,
+                  note: "현재 자율 실행(사용자 부재중) 상태입니다. 사용자에게 되묻지 말고 추천 옵션(1번) 또는 Workspace 기준 합리적 기본값을 스스로 선택해 작업을 끝까지 진행하고, 결정한 가정 사항을 최종 결과에 명시해 주세요.",
+                };
+                sRun.qaRecords.push({
+                  title: `${String(fnArgs?.title || "추가 조건 확인").trim()} (자율 실행 자동 결정)`,
+                  narration: splitInlineThinkTags(stepNarration).cleanText.trim(),
+                  questions: Array.isArray(fnArgs?.questions) ? fnArgs.questions : [],
+                  result: autoAns,
+                });
+                if (sRun.view) {
+                  sRun.view.setQaRecords(sRun.qaRecords, false);
+                }
+                preparedCalls.push({
+                  idx,
+                  tc,
+                  fnName,
+                  fnArgs,
+                  allowed: true,
+                  presetResult: JSON.stringify(autoAns),
+                });
+                continue;
+              }
               const sessTag = session?.title ? `[${session.title}] ` : "";
               const questionNarration = splitInlineThinkTags(stepNarration).cleanText.trim();
               notifyUserEvent("추가 조건 확인", `${sessTag}${fnArgs?.title || "에이전트가 질문 카드를 보냈습니다."}`, { urgent: true });
@@ -8001,6 +8253,15 @@
   }
 
   // ---- Night / Autonomous Multi-Iteration Execution (#10) ----
+  function isNightRunActiveForSession(sessionId) {
+    return Boolean(
+      sessionId &&
+      state.nightRun &&
+      state.nightRun.active &&
+      state.nightRun.sessionId === sessionId
+    );
+  }
+
   function formatLocalDatetimeInput(date) {
     const d = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
     return d.toISOString().slice(0, 16);
@@ -8055,7 +8316,7 @@
   async function stopNightRun() {
     if (!state.nightRun || !state.nightRun.active) return;
     state.nightRun.cancelled = true;
-    showToast("🌙 자율 실행 중지를 요청했습니다...");
+    showToast("⚡ 자율 실행 중지를 요청했습니다...");
     await stopGeneration(state.nightRun.sessionId);
   }
 
@@ -8094,6 +8355,7 @@
     const nr = {
       active: true,
       cancelled: false,
+      timedOut: false,
       wsId: targetWsId,
       sessionId: targetSessionId,
       task,
@@ -8104,42 +8366,64 @@
       timer: null,
     };
     state.nightRun = nr;
-    nr.timer = setInterval(updateNightRunBannerUI, 15000);
+    nr.timer = setInterval(() => {
+      updateNightRunBannerUI();
+      if (nr.active && !nr.cancelled && !nr.timedOut && Date.now() >= nr.endAt) {
+        nr.timedOut = true;
+        stopGeneration(nr.sessionId);
+      }
+    }, 10000);
     updateNightRunBannerUI();
+
+    const sleepInterruptible = async (ms) => {
+      const deadline = Date.now() + ms;
+      while (!nr.cancelled && !nr.timedOut && Date.now() < nr.endAt && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, Math.min(1000, deadline - Date.now())));
+      }
+    };
 
     let stopReason = "최대 반복 횟수 도달";
     try {
+      let lastWasError = false;
+      let lastWasRateLimit = false;
       for (let iter = 1; iter <= maxIter; iter++) {
         if (nr.cancelled) { stopReason = "사용자 중지"; break; }
-        if (Date.now() >= nr.endAt) { stopReason = "종료 시각 도달"; break; }
+        if (nr.timedOut || Date.now() >= nr.endAt) { stopReason = "종료 시각 도달"; break; }
 
         nr.currentIter = iter;
         updateNightRunBannerUI();
 
         const iterPrompt =
           iter === 1
-            ? `[야간·자율 실행 모드 1/${maxIter}]\n` +
-              `아래 최종 목표를 달성할 때까지 단계적으로 실행·검증해 주세요. 필요하면 update_task_plan으로 진행 단계를 표시하고, 결과가 완전히 검증되어 더 이상 추가 반복이 필요 없을 때만 응답 맨 마지막 줄에 정확히 \`[AUTONOMOUS_DONE]\`을 표기해 주세요.\n\n` +
+            ? `[자율 실행 모드 1/${maxIter}]\n` +
+              `현재 사용자는 부재중입니다. 아래 규칙을 반드시 지키며 최종 목표의 검증된 결과물을 만들어 주세요:\n` +
+              `1. 애매하거나 누락된 조건이 있어도 절대 질문하며 멈추지 말고, Workspace 기존 파일·표준 기본값으로 합리적 가정을 스스로 결정해 진행하세요.\n` +
+              `2. 에러·수렴 실패·실행 오류가 나면 원인을 분석하고 대안(.option 조정, 스크립트 수정 등)을 시도해 끝까지 결과물(수치 표·파일·플롯)을 확보하세요.\n` +
+              `3. 필요하면 update_task_plan으로 단계를 기록하고, 모든 목표가 검증되어 최종 요약(적용한 가정 사항 포함)까지 완료됐을 때만 맨 마지막 줄에 정확히 \`[AUTONOMOUS_DONE]\`을 표기하세요.\n\n` +
               `[최종 목표]\n${task}`
-            : `[야간·자율 실행 후속 점검 ${iter}/${maxIter}]\n` +
-              `직전 결과를 검토하고 미완료 항목·수렴 오류·검증 누락이 있으면 수정 및 재실행을 이어서 진행해 주세요. 원래 목표가 모두 완료·검증되었다면 최종 요약 후 맨 마지막 줄에 \`[AUTONOMOUS_DONE]\`을 표기해 주세요.`;
+            : lastWasError
+              ? `[자율 실행 오류 복구 ${iter}/${maxIter}]\n` +
+                `직전 시도가 일시적 오류로 중단되었습니다. 마지막으로 확인된 지점부터 이어서 작업을 계속 진행하고, 결과물이 완전히 검증되었을 때만 맨 마지막 줄에 \`[AUTONOMOUS_DONE]\`을 표기하세요.`
+              : `[자율 실행 후속 점검 ${iter}/${maxIter}]\n` +
+                `사용자는 부재중이므로 응답할 수 없습니다. 직전에 질문하거나 보류한 항목이 있다면 합리적 기본값으로 스스로 결정해 바로 실행하고, 에러·수렴 실패·미완료 항목을 모두 해결해 실제 결과물과 가정 사항 요약을 완성한 뒤 맨 마지막 줄에 \`[AUTONOMOUS_DONE]\`을 표기해 주세요.`;
 
         await sendChatMessage(iterPrompt, { targetWsId, targetSessionId });
 
         if (nr.cancelled) { stopReason = "사용자 중지"; break; }
+        if (nr.timedOut || Date.now() >= nr.endAt) { stopReason = "종료 시각 도달"; break; }
         const { sess } = findWorkspaceAndSession(targetWsId, targetSessionId);
         const lastTurn = (sess?.uiTurns || []).slice().reverse().find((t) => t.role === "assistant");
         const lastText = String(lastTurn?.text || "");
-        if (/\[AUTONOMOUS_DONE\]/i.test(lastText)) {
+        lastWasError = /^\*\*(?:통신\s*)?오류:/i.test(lastText.trim());
+        lastWasRateLimit =
+          lastWasError &&
+          /(rate[\s_-]?limit|too\s+many\s+requests|quota\s+exceeded|한도\s*초과|\b429\b)/i.test(lastText);
+        if (!lastWasError && /\[AUTONOMOUS_DONE\]/i.test(lastText)) {
           stopReason = "목표 달성 완료";
           break;
         }
-        if (Date.now() >= nr.endAt) {
-          stopReason = "종료 시각 도달";
-          break;
-        }
         if (iter < maxIter) {
-          await new Promise((r) => setTimeout(r, 2000));
+          await sleepInterruptible(lastWasRateLimit ? 45000 : lastWasError ? 15000 : 2500);
         }
       }
     } finally {
@@ -8152,7 +8436,7 @@
       }
       updatePowerModeButtons();
       updateNightRunBannerUI();
-      const summaryMsg = `🌙 자율 실행 종료 (${nr.currentIter}/${nr.maxIter}회 · ${stopReason})`;
+      const summaryMsg = `⚡ 자율 실행 종료 (${nr.currentIter}/${nr.maxIter}회 · ${stopReason})`;
       if (targetSess) {
         targetSess.uiTurns = targetSess.uiTurns || [];
         targetSess.uiTurns.push({ role: "compact", text: summaryMsg });
@@ -8162,7 +8446,7 @@
         appendCompactDivider(summaryMsg);
       }
       showToast(summaryMsg);
-      notifyUserEvent("🌙 자율 실행 종료", summaryMsg, { urgent: true });
+      notifyUserEvent("⚡ 자율 실행 종료", summaryMsg, { urgent: true });
     }
   }
 
@@ -9616,6 +9900,21 @@
     else loadWorkspaceFiles(state.fileExplorerSubPath);
   };
   $("hspiceAutoPollCheck").onchange = () => syncHspiceAutoPoll();
+  const autoPruneChk = $("hspiceAutoPruneCheck");
+  if (autoPruneChk) {
+    try {
+      autoPruneChk.checked = localStorage.getItem(STORAGE_HSPICE_AUTO_PRUNE) === "1";
+    } catch (_) {}
+    autoPruneChk.onchange = () => {
+      try {
+        localStorage.setItem(STORAGE_HSPICE_AUTO_PRUNE, autoPruneChk.checked ? "1" : "0");
+      } catch (_) {}
+      if (autoPruneChk.checked && state.hspiceJobs.length) {
+        state.hspiceJobs = pruneCompletedJobs(state.hspiceJobs);
+        renderHspiceJobsList();
+      }
+    };
+  }
   $("addHspiceJobForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const jid = $("addHspiceJobInput").value.trim();
@@ -10061,6 +10360,58 @@
   $("refreshTop5Btn").onclick = loadTop5;
 
   // Hub search & segmented sort
+  const HUB_USAGE_TIPS = {
+    explicit: {
+      title: "비슷한 스킬이 많을 땐 직접 지정하기",
+      text: "비슷한 스킬이 여러 개 있거나 특정 절차를 꼭 따르고 싶을 때는 채팅에 '/스킬명' 또는 스킬 이름을 직접 적어주면 가장 정확하게 적용됩니다.",
+    },
+    curate: {
+      title: "자주 쓰는 스킬 위주로 받아두기",
+      text: "내 로컬에 설치한 스킬은 작업 시 자동으로 탐색되므로, 자주 쓰는 스킬만 받아두면 LLM이 더 빠르고 정확하게 선택합니다. 안 쓰는 스킬은 상단 'Skill' 메뉴에서 정리할 수 있습니다.",
+    },
+    tech: {
+      title: "공정(Tech)에 맞는 스킬 골라 쓰기",
+      text: "같은 시뮬레이션·분석 작업이라도 공정(Tech)마다 조건이나 파일 규칙이 다를 수 있으니, 카드의 Tech 카테고리를 확인하고 해당 공정에 맞는 스킬을 받아두세요.",
+    },
+    zip: {
+      title: "스크립트·예제까지 함께 공유하기",
+      text: "설명서(.md)뿐 아니라 참고 넷리스트·Python/TCL 스크립트를 함께 묶은 .zip 패키지로 올려두면, LLM이 실제 예제를 참고해 실수를 크게 줄입니다.",
+    },
+    agents: {
+      title: "Skill vs AGENTS.md 구분해서 쓰기",
+      text: "특정 업무 절차·노하우는 Skill로 관리하고, 모든 대화에 매번 적용할 개인 규칙(선호 출력 형식, 기본 경로 관례 등)은 상단 '설정 → AGENTS.md'에 적어두는 것이 효과적입니다.",
+    },
+  };
+  let activeHubTipKey = null;
+  function renderHubTipDetail(tipKey) {
+    const detailEl = $("hubTipDetail");
+    const titleEl = $("hubTipDetailTitle");
+    const textEl = $("hubTipDetailText");
+    if (!detailEl || !titleEl || !textEl) return;
+    const nextKey = tipKey && HUB_USAGE_TIPS[tipKey] && tipKey !== activeHubTipKey ? tipKey : null;
+    activeHubTipKey = nextKey;
+    document.querySelectorAll(".hub-tip-btn").forEach((btn) => {
+      const isOn = btn.dataset.hubTip === activeHubTipKey;
+      btn.classList.toggle("active", isOn);
+      btn.setAttribute("aria-expanded", isOn ? "true" : "false");
+    });
+    if (!activeHubTipKey) {
+      detailEl.classList.add("hidden");
+      return;
+    }
+    const item = HUB_USAGE_TIPS[activeHubTipKey];
+    titleEl.textContent = item.title;
+    textEl.textContent = item.text;
+    detailEl.classList.remove("hidden");
+  }
+  document.querySelectorAll(".hub-tip-btn").forEach((btn) => {
+    btn.addEventListener("click", () => renderHubTipDetail(btn.dataset.hubTip));
+  });
+  const hubTipCloseBtn = $("hubTipDetailClose");
+  if (hubTipCloseBtn) {
+    hubTipCloseBtn.addEventListener("click", () => renderHubTipDetail(null));
+  }
+
   let searchDebounce = null;
   $("hubSearchInput").addEventListener("input", () => {
     clearTimeout(searchDebounce);

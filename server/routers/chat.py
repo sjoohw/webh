@@ -373,6 +373,7 @@ class ChatTurnRequest(BaseModel):
     explicit_skill: Optional[ExplicitSkillPayload] = None
     harness_connected: bool = False
     plan_mode: bool = False
+    autonomous_mode: bool = False
     response_style: str = "fluent"
     user_agents_md: str = ""
 
@@ -525,6 +526,8 @@ def _build_active_tools(
         )
     if payload.plan_mode:
         tools = [t for t in tools if not _is_blocked_in_plan_mode(t["function"]["name"])]
+    if payload.autonomous_mode:
+        tools = [t for t in tools if t["function"]["name"] != "ask_user_question"]
     return tools
 
 
@@ -585,6 +588,7 @@ def _build_system_prompt(
     db: Optional[SkillDB] = None,
     default_skills_dir: Optional[Any] = None,
     server_agents_md_path: Optional[Any] = None,
+    llm_rate_limit_rpm: int = 100,
 ) -> str:
     lines = [
         "당신은 DVC/SRAM2 HSPICE 및 사내 엔지니어링 워크플로우를 지원하는 LLM 에이전트입니다.",
@@ -739,12 +743,28 @@ def _build_system_prompt(
         lines.append(f"\n## 사용자가 명시적으로 호출한 스킬 (/{payload.explicit_skill.slug})")
         lines.append(payload.explicit_skill.content_md)
 
+    if llm_rate_limit_rpm and llm_rate_limit_rpm > 0:
+        lines.append(f"\n## API 호출 한도 및 대량 Job 제출 원칙 (현재 설정: {llm_rate_limit_rpm}회/분)")
+        lines.append(
+            f"- LLM API 호출 한도가 분당 {llm_rate_limit_rpm}회로 제한되어 있습니다. 수십~수백 개의 시뮬레이션 Job을 제출하거나 상태를 확인할 때는 Job당 1턴씩 개별 호출하지 말고, 셸/파이썬 스크립트(`run_cmd`)·배열 Job(`bsub -J \"sim[1-N]\"`)·일괄 상태 조회(`bjobs`/`jjobs`) 또는 한 턴 병렬 툴 호출로 묶어 API 호출 횟수를 최소화하세요.\n"
+            "- 대량 Job 투입 시 스케줄러 및 API 한도를 고려해 필요하면 스크립트 내에서 배치 분할·간격 제어를 적용하세요."
+        )
+
     if payload.plan_mode:
         lines.append("\n## 현재 모드: PLAN 모드 (읽기 전용 계획 수립)")
         lines.append(
             "- 지금은 파일을 수정하거나 명령·시뮬레이션을 실행할 수 없습니다.\n"
             "- 읽기/검색 툴(read_file, grep_file, list_dir, PDK/ModelGuide 조회 등)만 활용해 현황을 분석하고,\n"
             "- 수정할 파일·옵션·실행할 코너/검증 단계를 번호 매긴 명확한 실행 계획으로 제시해 사용자 승인을 받으세요."
+        )
+
+    if payload.autonomous_mode:
+        lines.append("\n## 현재 모드: 자율 실행 모드 (사용자 부재중 · 최우선 규칙)")
+        lines.append(
+            "- 현재 사용자는 부재중이므로 답변할 수 없습니다. **절대 사용자에게 되묻거나 확인을 요청하며 멈추지 마세요** (위 기본 하네스의 사전 확인 규칙보다 이 규칙이 우선합니다).\n"
+            "- 누락되거나 애매한 조건(코너·온도·옵션·소자 치수·출력 형식 등)은 Workspace 내 기존 파일, 이전 대화, 표준 기본값 또는 합리적 대표 조건을 스스로 선택해 끝까지 실행하세요.\n"
+            "- 선택한 가정 사항과 근거는 최종 결과 보고에 명확히 기록하세요.\n"
+            "- 시뮬레이션 수렴 실패·스크립트 에러·툴 오류가 발생하면 포기하지 말고 원인을 진단해 대안(.option 조정, 파라미터 보정, 축소 검증 등)을 시도하여 반드시 검증된 결과물(수치 표·파일·플롯 등)을 만들어 내세요."
         )
 
     server_agents = load_server_agents_md(server_agents_md_path)
@@ -919,6 +939,7 @@ def chat_context_info(
         db=db,
         default_skills_dir=settings.default_skills_dir,
         server_agents_md_path=settings.server_agents_md_path,
+        llm_rate_limit_rpm=settings.llm_rate_limit_rpm,
     )
     active_tools = _build_active_tools(payload, active_defaults=active_defaults)
     return _compute_context_breakdown(sys_prompt, active_tools, payload.messages)
@@ -1092,6 +1113,7 @@ async def chat_turn(
             db=db,
             default_skills_dir=settings.default_skills_dir,
             server_agents_md_path=settings.server_agents_md_path,
+            llm_rate_limit_rpm=settings.llm_rate_limit_rpm,
         ),
     }
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
@@ -1207,6 +1229,7 @@ async def chat_stream(
             db=db,
             default_skills_dir=settings.default_skills_dir,
             server_agents_md_path=settings.server_agents_md_path,
+            llm_rate_limit_rpm=settings.llm_rate_limit_rpm,
         ),
     }
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)
@@ -1405,6 +1428,7 @@ async def _execute_background_chat_hop(
             db=db,
             default_skills_dir=settings.default_skills_dir,
             server_agents_md_path=settings.server_agents_md_path,
+            llm_rate_limit_rpm=settings.llm_rate_limit_rpm,
         ),
     }
     working_messages: List[Dict[str, Any]] = [system_msg] + list(payload.messages)

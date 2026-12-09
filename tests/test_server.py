@@ -2300,6 +2300,187 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertTrue(flt.filter(mk('127.0.0.1 - "POST /api/presence HTTP/1.1" 404')))
         self.assertTrue(flt.filter(mk('127.0.0.1 - "POST /api/chat/runs HTTP/1.1" 200')))
 
+    def test_autonomous_night_run_mode_suppresses_questions_and_injects_directive(self):
+        self.fake_llm.scripted_responses = [
+            {"role": "assistant", "content": "normal"},
+            {"role": "assistant", "content": "autonomous ok [AUTONOMOUS_DONE]"},
+        ]
+        # Normal mode exposes ask_user_question
+        self.assertEqual(
+            self.client.post(
+                "/api/chat/turn",
+                json={"messages": [{"role": "user", "content": "시뮬레이션 돌려줘"}], "harness_connected": True},
+            ).status_code,
+            200,
+        )
+        normal_tools = {t["function"]["name"] for t in (self.fake_llm.calls[-1]["tools"] or [])}
+        self.assertIn("ask_user_question", normal_tools)
+        self.assertNotIn("자율 실행 모드", self.fake_llm.calls[-1]["messages"][0]["content"])
+
+        # Autonomous mode removes ask_user_question & injects no-stop autonomous directive
+        self.assertEqual(
+            self.client.post(
+                "/api/chat/turn",
+                json={
+                    "messages": [{"role": "user", "content": "끝까지 돌려줘"}],
+                    "harness_connected": True,
+                    "autonomous_mode": True,
+                },
+            ).status_code,
+            200,
+        )
+        auto_tools = {t["function"]["name"] for t in (self.fake_llm.calls[-1]["tools"] or [])}
+        self.assertNotIn("ask_user_question", auto_tools)
+        auto_sys = self.fake_llm.calls[-1]["messages"][0]["content"]
+        self.assertIn("자율 실행 모드", auto_sys)
+        self.assertIn("절대 사용자에게 되묻거나", auto_sys)
+
+    def test_llm_rate_limit_auto_retry_stream_and_completion(self):
+        import asyncio
+        import httpx
+        from server.llm import LLMClient, is_rate_limit_response, parse_retry_after_seconds
+
+        self.assertTrue(is_rate_limit_response(429, "anything"))
+        self.assertTrue(is_rate_limit_response(200, "API rate limit exceeded"))
+        self.assertFalse(is_rate_limit_response(500, "internal server error"))
+        self.assertEqual(parse_retry_after_seconds({"Retry-After": "12"}, ""), 12.0)
+        self.assertEqual(parse_retry_after_seconds(None, "Please try again in 15 seconds"), 15.0)
+
+        # 1) Streaming: HTTP 429 -> SSE error "API rate limit exceeded" -> Success
+        stream_attempts = {"n": 0}
+
+        def stream_handler(request: httpx.Request) -> httpx.Response:
+            stream_attempts["n"] += 1
+            if stream_attempts["n"] == 1:
+                return httpx.Response(
+                    429,
+                    headers={"content-type": "application/json"},
+                    json={"error": {"message": "API rate limit exceeded"}},
+                )
+            if stream_attempts["n"] == 2:
+                sse_err = 'data: {"error":{"message":"API rate limit exceeded"}}\n\n'
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_err.encode("utf-8"))
+            sse_ok = (
+                'data: {"choices":[{"delta":{"content":"복구 "}}]}\n\n'
+                'data: {"choices":[{"delta":{"content":"완료"}}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_ok.encode("utf-8"))
+
+        async def _run_stream():
+            client = LLMClient(self.app.state.settings)
+            client.rate_limit_retry_delays = (0.02, 0.02, 0.02)
+            client.rate_limit_tick_sec = 0.01
+            client._client = httpx.AsyncClient(transport=httpx.MockTransport(stream_handler))
+            events = []
+            try:
+                async for ev in client.chat_completion_stream(
+                    messages=[{"role": "user", "content": "hi"}]
+                ):
+                    events.append(ev)
+            finally:
+                await client.aclose()
+            return events
+
+        events = asyncio.run(_run_stream())
+        self.assertEqual(stream_attempts["n"], 3)
+        status_labels = [e["label"] for e in events if e.get("type") == "status"]
+        self.assertTrue(any("API 요청 한도 초과" in lbl for lbl in status_labels))
+        final_msg = [e["message"] for e in events if e.get("type") == "message"][-1]
+        self.assertEqual(final_msg["content"], "복구 완료")
+
+        # 2) Non-streaming chat_completion: HTTP 429 -> Success
+        comp_attempts = {"n": 0}
+
+        def comp_handler(request: httpx.Request) -> httpx.Response:
+            comp_attempts["n"] += 1
+            if comp_attempts["n"] == 1:
+                return httpx.Response(429, json={"error": {"message": "API rate limit exceeded"}})
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": "ok-after-429"}}]},
+            )
+
+        async def _run_comp():
+            client = LLMClient(self.app.state.settings)
+            client.rate_limit_retry_delays = (0.01, 0.01)
+            client._client = httpx.AsyncClient(transport=httpx.MockTransport(comp_handler))
+            try:
+                return await client.chat_completion(messages=[{"role": "user", "content": "hi"}])
+            finally:
+                await client.aclose()
+
+        msg = asyncio.run(_run_comp())
+        self.assertEqual(comp_attempts["n"], 2)
+        self.assertEqual(msg["content"], "ok-after-429")
+
+    def test_llm_rate_limit_rpm_env_default_pacer_and_prompt_guidance(self):
+        import asyncio
+        import os
+        import httpx
+        from server.config import Settings
+        from server.llm import LLMClient
+
+        # 1) Default is 100 when LLM_RATE_LIMIT_RPM is unset
+        prev_env = os.environ.pop("LLM_RATE_LIMIT_RPM", None)
+        try:
+            self.assertEqual(Settings().llm_rate_limit_rpm, 100)
+            os.environ["LLM_RATE_LIMIT_RPM"] = "60"
+            self.assertEqual(Settings().llm_rate_limit_rpm, 60)
+            os.environ["LLM_RATE_LIMIT_RPM"] = "0"
+            self.assertEqual(Settings().llm_rate_limit_rpm, 0)
+        finally:
+            if prev_env is None:
+                os.environ.pop("LLM_RATE_LIMIT_RPM", None)
+            else:
+                os.environ["LLM_RATE_LIMIT_RPM"] = prev_env
+
+        # 2) System prompt reflects configured llm_rate_limit_rpm for bulk job batching
+        self.fake_llm.responses = [{"role": "assistant", "content": "batched"}]
+        self.app.state.settings.llm_rate_limit_rpm = 100
+        self.assertEqual(
+            self.client.post(
+                "/api/chat/turn",
+                json={"messages": [{"role": "user", "content": "200개 job 돌려줘"}], "harness_connected": True},
+            ).status_code,
+            200,
+        )
+        sys_msg = self.fake_llm.calls[-1]["messages"][0]["content"]
+        self.assertIn("현재 설정: 100회/분", sys_msg)
+        self.assertIn("배열 Job", sys_msg)
+
+        # 3) Proactive sliding-window pacer delays the 3rd request when RPM=2
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            sse_ok = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_ok.encode("utf-8"))
+
+        async def _run_paced():
+            cfg = Settings()
+            cfg.llm_rate_limit_rpm = 2
+            client = LLMClient(cfg)
+            client._rate_limiter.window_sec = 0.08
+            client.rate_limit_tick_sec = 0.02
+            client._client = httpx.AsyncClient(transport=httpx.MockTransport(ok_handler))
+            third_events = []
+            try:
+                for idx in range(3):
+                    evs = []
+                    async for ev in client.chat_completion_stream(
+                        messages=[{"role": "user", "content": f"req-{idx}"}]
+                    ):
+                        evs.append(ev)
+                    if idx == 2:
+                        third_events = evs
+            finally:
+                await client.aclose()
+            return third_events
+
+        third_events = asyncio.run(_run_paced())
+        labels = [e["label"] for e in third_events if e.get("type") == "status"]
+        self.assertTrue(any("API 요청 한도(2/분) 보호 대기" in lbl for lbl in labels))
+        final_msg = [e["message"] for e in third_events if e.get("type") == "message"][-1]
+        self.assertEqual(final_msg["content"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

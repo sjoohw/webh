@@ -651,6 +651,60 @@ class HarnessRelay {
     });
   }
 
+  async openLocalSkillInGedit(slug, relPath = "") {
+    if (!this.connected) {
+      throw new Error("로컬 에이전트가 연결되어 있어야 gedit으로 열 수 있습니다.");
+    }
+    const cleanSlug = String(slug || "").trim();
+    if (!cleanSlug) {
+      throw new Error("스킬 슬러그가 비어 있습니다.");
+    }
+    const res = await this.readLocalSkill(cleanSlug);
+    const hasFiles = Array.isArray(res?.files) && res.files.length > 0;
+    const cfgPath = String(this.userConfig?.path || "").trim();
+    const baseSkillsDir = cfgPath
+      ? cfgPath.replace(/\\/g, "/").replace(/\/[^/]+$/, "") + "/skills"
+      : "";
+
+    if (res?.skill_dir || hasFiles) {
+      const skillDir = String(res?.skill_dir || (baseSkillsDir ? `${baseSkillsDir}/${cleanSlug}` : "")).trim();
+      if (skillDir) {
+        const cleanRel = String(relPath || "").trim();
+        if (cleanRel) {
+          return this.openInGedit(cleanRel, skillDir);
+        }
+        try {
+          return await this.openInGedit("SKILL.md", skillDir);
+        } catch (err) {
+          return await this.openInGedit("skill.md", skillDir);
+        }
+      }
+    }
+
+    if (baseSkillsDir) {
+      return this.openInGedit(`${cleanSlug}.md`, baseSkillsDir);
+    }
+
+    // Legacy fallback if userConfig.path is unavailable
+    const relTarget = relPath
+      ? `${cleanSlug}/${String(relPath).replace(/^\/+/, "")}`
+      : hasFiles
+        ? `${cleanSlug}/SKILL.md`
+        : `${cleanSlug}.md`;
+    const safeRel = "'" + relTarget.replace(/'/g, "'\\''") + "'";
+    const cmd =
+      `command -v gedit >/dev/null 2>&1 || { echo "gedit 명령어를 찾을 수 없습니다." >&2; exit 127; }; ` +
+      `[ -n "$DISPLAY" ] || [ -n "$WAYLAND_DISPLAY" ] || { echo "DISPLAY가 설정되지 않았습니다." >&2; exit 1; }; ` +
+      `_target="$HOME/.agent-harness/skills/"${safeRel}; ` +
+      `[ -f "$_target" ] || { echo "로컬 스킬 파일을 찾을 수 없습니다: $_target" >&2; exit 1; }; ` +
+      `nohup gedit -- "$_target" >/dev/null 2>&1 </dev/null &`;
+    const runRes = await this.call("tool.run_cmd", { command: cmd, timeout_sec: 10 });
+    if (runRes && runRes.exit_code !== 0) {
+      throw new Error((runRes.stderr || "gedit 실행 실패").trim());
+    }
+    return { opened: true, path: relTarget };
+  }
+
   async openInGedit(path, workspacePath = "") {
     return this._runInWorkspace(workspacePath, async (wp) => {
       const params = wp ? { path, workspace_path: wp } : { path };
@@ -674,6 +728,60 @@ class HarnessRelay {
         throw err;
       }
     });
+  }
+
+  async openLocalSkillInGedit(slug, relPath = "") {
+    if (!this.connected) {
+      throw new Error("로컬 에이전트가 연결되어 있어야 gedit으로 열 수 있습니다.");
+    }
+    const cleanSlug = String(slug || "").trim();
+    if (!cleanSlug) {
+      throw new Error("스킬 슬러그가 비어 있습니다.");
+    }
+    const res = await this.readLocalSkill(cleanSlug);
+    const hasFiles = Array.isArray(res?.files) && res.files.length > 0;
+    const cfgPath = String(this.userConfig?.path || "").trim();
+    const baseSkillsDir = cfgPath
+      ? cfgPath.replace(/\\/g, "/").replace(/\/[^/]+$/, "") + "/skills"
+      : "";
+
+    if (res?.skill_dir || hasFiles) {
+      const skillDir = String(res?.skill_dir || (baseSkillsDir ? `${baseSkillsDir}/${cleanSlug}` : "")).trim();
+      if (skillDir) {
+        const cleanRel = String(relPath || "").trim();
+        if (cleanRel) {
+          return this.openInGedit(cleanRel, skillDir);
+        }
+        try {
+          return await this.openInGedit("SKILL.md", skillDir);
+        } catch (err) {
+          return await this.openInGedit("skill.md", skillDir);
+        }
+      }
+    }
+
+    if (baseSkillsDir) {
+      return this.openInGedit(`${cleanSlug}.md`, baseSkillsDir);
+    }
+
+    // Legacy fallback if userConfig.path is unavailable
+    const relTarget = relPath
+      ? `${cleanSlug}/${String(relPath).replace(/^\/+/, "")}`
+      : hasFiles
+        ? `${cleanSlug}/SKILL.md`
+        : `${cleanSlug}.md`;
+    const safeRel = "'" + relTarget.replace(/'/g, "'\\''") + "'";
+    const cmd =
+      `command -v gedit >/dev/null 2>&1 || { echo "gedit 명령어를 찾을 수 없습니다." >&2; exit 127; }; ` +
+      `[ -n "$DISPLAY" ] || [ -n "$WAYLAND_DISPLAY" ] || { echo "DISPLAY가 설정되지 않았습니다." >&2; exit 1; }; ` +
+      `_target="$HOME/.agent-harness/skills/"${safeRel}; ` +
+      `[ -f "$_target" ] || { echo "로컬 스킬 파일을 찾을 수 없습니다: $_target" >&2; exit 1; }; ` +
+      `nohup gedit -- "$_target" >/dev/null 2>&1 </dev/null &`;
+    const runRes = await this.call("tool.run_cmd", { command: cmd, timeout_sec: 10 });
+    if (runRes && runRes.exit_code !== 0) {
+      throw new Error((runRes.stderr || "gedit 실행 실패").trim());
+    }
+    return { opened: true, path: relTarget };
   }
 
   static imageMimeForPath(rawPath) {

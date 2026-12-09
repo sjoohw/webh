@@ -52,7 +52,7 @@
           <span id="settingsAlertDot" class="alert-dot hidden" aria-hidden="true"></span>
         </button>
 
-        <button id="openSkillPopupBtn" class="btn btn-sm" title="내 로컬 스킬 및 인기 Skill Top 5 보기">
+        <button id="openSkillPopupBtn" class="btn btn-sm" title="카테고리별 Skill 목록 및 ON/OFF 관리">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
           </svg>
@@ -352,28 +352,53 @@
         <!-- Skill Hub Tab -->
         <section id="tab-hub" class="tab-panel">
           <div class="hub-container">
-            <div id="hubGuideBanner" class="hub-guide-banner" role="region" aria-label="Skill Hub 활용 안내">
-              <div class="hub-guide-head">
-                <span class="hub-guide-badge">AUTO</span>
-                <p class="hub-guide-headline">Skill을 받아두면 필요할 때 LLM이 알아서 꺼내 씁니다.</p>
-              </div>
-              <div class="hub-guide-tips" role="group" aria-label="Skill 활용 Tip">
-                <span class="hub-guide-tips-label">활용 Tip</span>
-                <button type="button" class="hub-tip-btn" data-hub-tip="explicit" aria-expanded="false">직접 지정 (<code>/스킬명</code>)</button>
-                <button type="button" class="hub-tip-btn" data-hub-tip="curate" aria-expanded="false">자주 쓰는 스킬만 받기</button>
-                <button type="button" class="hub-tip-btn" data-hub-tip="tech" aria-expanded="false">공정(Tech) 확인</button>
-                <button type="button" class="hub-tip-btn" data-hub-tip="zip" aria-expanded="false">스크립트 포함 (.zip)</button>
-                <button type="button" class="hub-tip-btn" data-hub-tip="agents" aria-expanded="false">항상 적용할 규칙</button>
-              </div>
-              <div id="hubTipDetail" class="hub-tip-detail hidden" role="status" aria-live="polite">
-                <div class="hub-tip-detail-body">
-                  <strong id="hubTipDetailTitle" class="hub-tip-detail-title"></strong>
-                  <p id="hubTipDetailText" class="hub-tip-detail-text"></p>
+            <div class="hub-top-grid">
+              <div id="hubGuideBanner" class="hub-guide-banner" role="region" aria-label="Skill Hub 활용 안내">
+                <div class="hub-guide-head">
+                  <span class="hub-guide-badge">AUTO</span>
+                  <p class="hub-guide-headline">Skill을 받아두면 필요할 때 LLM이 알아서 꺼내 씁니다.</p>
                 </div>
-                <button type="button" id="hubTipDetailClose" class="btn-icon hub-tip-detail-close" title="Tip 닫기" aria-label="Tip 닫기">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
-                </button>
+                <div class="hub-guide-tips" role="group" aria-label="Skill 활용 Tip">
+                  <span class="hub-guide-tips-label">활용 Tip</span>
+                  <button type="button" class="hub-tip-btn" data-hub-tip="explicit" aria-expanded="false">직접 지정 (<code>/스킬명</code>)</button>
+                  <button type="button" class="hub-tip-btn" data-hub-tip="curate" aria-expanded="false">자주 쓰는 스킬만 받기</button>
+                  <button type="button" class="hub-tip-btn" data-hub-tip="tech" aria-expanded="false">공정(Tech) 확인</button>
+                  <button type="button" class="hub-tip-btn" data-hub-tip="zip" aria-expanded="false">스크립트 포함 (.zip)</button>
+                  <button type="button" class="hub-tip-btn" data-hub-tip="agents" aria-expanded="false">항상 적용할 규칙</button>
+                </div>
+                <div id="hubTipDetail" class="hub-tip-detail hidden" role="status" aria-live="polite">
+                  <div class="hub-tip-detail-body">
+                    <strong id="hubTipDetailTitle" class="hub-tip-detail-title"></strong>
+                    <p id="hubTipDetailText" class="hub-tip-detail-text"></p>
+                  </div>
+                  <button type="button" id="hubTipDetailClose" class="btn-icon hub-tip-detail-close" title="Tip 닫기" aria-label="Tip 닫기">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                  </button>
+                </div>
               </div>
+
+              <aside id="hubShowcaseCard" class="hub-showcase-card" aria-label="인기 Top 5 및 상위 기여자">
+                <div class="hub-showcase-head">
+                  <div class="hub-showcase-tabs" role="tablist" aria-label="Top 5 전환">
+                    <button type="button" id="hubFlipTabSkills" class="hub-showcase-tab active" data-showcase="skills" role="tab" aria-selected="true">Top 5 Skills</button>
+                    <button type="button" id="hubFlipTabContribs" class="hub-showcase-tab" data-showcase="contributors" role="tab" aria-selected="false">상위 기여자</button>
+                  </div>
+                  <button type="button" id="hubShowcaseFlipBtn" class="btn-icon hub-showcase-flip-btn" title="전환 (1분마다 자동 전환)" aria-label="Top 5 및 상위 기여자 전환">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/>
+                      <polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>
+                    </svg>
+                  </button>
+                </div>
+                <div id="hubShowcaseBody" class="hub-showcase-body">
+                  <ul id="top5List" class="hub-top5-list" data-showcase-panel="skills">
+                    <li class="empty-hint">불러오는 중...</li>
+                  </ul>
+                  <ul id="top5ContributorsList" class="hub-top5-list hidden" data-showcase-panel="contributors">
+                    <li class="empty-hint">불러오는 중...</li>
+                  </ul>
+                </div>
+              </aside>
             </div>
 
             <div class="hub-toolbar">
@@ -725,13 +750,13 @@
     </div>
   </div>
 
-  <!-- Modal: Skill Popup (Local Skills + Top 5 Hub) -->
+  <!-- Modal: Skills by Category -->
   <div id="skillPopupModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="skillPopupTitle">
     <div class="modal-card modal-lg">
       <div class="modal-header">
         <div>
-          <h2 id="skillPopupTitle">Skill 관리 · 인기 Top 5</h2>
-          <p class="modal-sub">내 PC 로컬 스킬(<code>~/.agent-harness/skills</code>)과 Skill Hub 인기 Top 5를 빠르게 확인합니다.</p>
+          <h2 id="skillPopupTitle">SKILLS BY CATEGORY</h2>
+          <p class="modal-sub">서버 제공 스킬(Default · Tech)과 내 로컬 스킬(<code>~/.agent-harness/skills</code>)을 카테고리별로 확인·활성화합니다.</p>
         </div>
         <button class="btn-icon modal-close" data-close="skillPopupModal" aria-label="닫기">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -741,12 +766,12 @@
         <section class="default-skills-section">
           <div class="section-head">
             <div class="section-title-group">
-              <h3>SKILLS BY CATEGORY (Default · Tech)</h3>
+              <h3>SKILLS BY CATEGORY (Default · Tech · Local)</h3>
               <span id="defaultSkillsCount" class="count-pill">0/0</span>
             </div>
             <div class="default-skills-head-actions">
               <button type="button" id="toggleAllSkillCatsBtn" class="btn btn-xs" title="모든 카테고리 접기/펼치기">모두 접기</button>
-              <button id="refreshDefaultSkillsBtn" class="btn-icon" title="서버 스킬 새로고침" aria-label="서버 스킬 새로고침">
+              <button id="refreshDefaultSkillsBtn" class="btn-icon" title="스킬 목록 새로고침" aria-label="스킬 목록 새로고침">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
                 </svg>
@@ -766,41 +791,6 @@
             <div class="empty-hint">불러오는 중...</div>
           </div>
         </section>
-
-        <div class="skill-popup-grid">
-          <section class="popup-col">
-            <div class="section-head">
-              <div class="section-title-group">
-                <h3>LOCAL SKILLS</h3>
-                <span id="localSkillsCount" class="count-pill">0</span>
-              </div>
-              <button id="refreshLocalSkillsBtn" class="btn-icon" title="로컬 스킬 새로고침" aria-label="로컬 스킬 새로고침">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
-                </svg>
-              </button>
-            </div>
-            <ul id="localSkillsList" class="compact-list">
-              <li class="empty-hint">로컬 에이전트를 연결하면 <code>~/.agent-harness/skills</code> 목록이 표시됩니다.</li>
-            </ul>
-          </section>
-
-          <section class="popup-col">
-            <div class="section-head">
-              <div class="section-title-group">
-                <h3>TOP 5 HUB</h3>
-              </div>
-              <button id="refreshTop5Btn" class="btn-icon" title="인기 스킬 새로고침" aria-label="인기 스킬 새로고침">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
-                </svg>
-              </button>
-            </div>
-            <ul id="top5List" class="compact-list">
-              <li class="empty-hint">불러오는 중...</li>
-            </ul>
-          </section>
-        </div>
       </div>
       <div class="modal-footer">
         <button id="goToHubFromPopupBtn" class="btn btn-sm">Skill Hub 전체 보기</button>
@@ -1218,6 +1208,60 @@
           <button type="submit" id="startNightRunBtn" class="btn btn-primary">자율 실행 시작</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Modal: Skill Version Conflict & LLM Combine -->
+  <div id="skillConflictModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="skillConflictModalTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h2 id="skillConflictModalTitle">버전 충돌 감지 · LLM 자동 병합</h2>
+          <p class="modal-sub">Skill Hub에 먼저 올라온 버전과 내 수정본을 LLM이 합쳐 새 버전으로 업로드할 수 있습니다.</p>
+        </div>
+        <button class="btn-icon modal-close" data-close="skillConflictModal" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div id="skillConflictAlert" class="conflict-alert-box"></div>
+        <div class="conflict-compare-grid">
+          <div class="conflict-col">
+            <div id="skillConflictHubHead" class="conflict-col-head">Skill Hub 최신 버전</div>
+            <pre id="skillConflictHubBody" class="conflict-code-box"></pre>
+          </div>
+          <div class="conflict-col">
+            <div id="skillConflictLocalHead" class="conflict-col-head">내 로컬 / 수정 버전</div>
+            <pre id="skillConflictLocalBody" class="conflict-code-box"></pre>
+          </div>
+        </div>
+        <div id="skillConflictMergedBox" class="conflict-merged-box hidden">
+          <div id="skillConflictMergeSummary" class="conflict-merge-summary"></div>
+          <div class="form-grid">
+            <label>
+              통합 제목
+              <input id="skillConflictMergedTitle" type="text" />
+            </label>
+            <label>
+              통합 1줄 설명
+              <input id="skillConflictMergedDesc" type="text" />
+            </label>
+          </div>
+          <label class="form-row">
+            <span>통합 SKILL.md 본문 (필요시 직접 다듬은 뒤 업로드 가능)</span>
+            <textarea id="skillConflictMergedContent" rows="10" class="mono-textarea"></textarea>
+          </label>
+        </div>
+        <div id="skillConflictError" class="add-ws-error hidden" role="alert"></div>
+      </div>
+      <div class="modal-footer conflict-modal-footer">
+        <button type="button" id="skillConflictForceBtn" class="btn btn-ghost">내 버전으로 덮어쓰기</button>
+        <div class="conflict-footer-right">
+          <button type="button" class="btn btn-ghost" data-close="skillConflictModal">취소</button>
+          <button type="button" id="skillConflictPreviewMergeBtn" class="btn">LLM 병합 미리보기</button>
+          <button type="button" id="skillConflictAutoMergePublishBtn" class="btn btn-primary">LLM 병합 후 바로 올리기</button>
+        </div>
+      </div>
     </div>
   </div>
 

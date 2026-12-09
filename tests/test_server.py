@@ -1510,19 +1510,37 @@ class TestWebHarnessPlatform(unittest.TestCase):
             ).status_code,
             403,
         )
-        self.assertEqual(
-            self.client.put(
-                f"/api/skills/{sk['id']}",
-                headers={"X-Agent-User": "dave"},
-                json={
-                    "title": "Team Shared Skill",
-                    "description": "Dave can now edit",
-                    "category": "TECH_TEAM",
-                    "content_md": "v1.3 body by dave",
-                },
-            ).status_code,
-            200,
+        dave_upd = self.client.put(
+            f"/api/skills/{sk['id']}",
+            headers={"X-Agent-User": "dave"},
+            json={
+                "title": "Team Shared Skill",
+                "description": "Dave can now edit",
+                "category": "TECH_TEAM",
+                "content_md": "v1.3 body by dave",
+            },
         )
+        self.assertEqual(dave_upd.status_code, 200)
+        self.assertEqual(dave_upd.json()["version"], "1.3")
+
+        # 7) Updating ONLY co_authors (without changing substantive content) does NOT bump version
+        cur = dave_upd.json()
+        co_only_upd = self.client.put(
+            f"/api/skills/{sk['id']}",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "title": cur["title"],
+                "description": cur["description"],
+                "category": cur["category"],
+                "tags": cur["tags"],
+                "co_authors": ["dave", "erin"],
+                "content_md": cur["content_md"],
+            },
+        )
+        self.assertEqual(co_only_upd.status_code, 200)
+        self.assertEqual(co_only_upd.json()["co_authors"], ["dave", "erin"])
+        self.assertEqual(co_only_upd.json()["version"], "1.3")
+        self.assertIn("version: 1.3", co_only_upd.json()["content_md"])
 
     def test_reasoning_and_step_end_sse_events(self):
         # Step 1: reasoning + server tool call (search_skill_hub), Step 2: reasoning + final answer
@@ -2495,6 +2513,160 @@ class TestWebHarnessPlatform(unittest.TestCase):
         h2 = self.client.get("/api/health").json()
         self.assertEqual(h2["active_runs"], 0)
         self.assertEqual(h2["active_users"], 0)
+
+    def test_skill_version_conflict_and_llm_merge_combine(self):
+        # 1) Alice creates v1.0 with co-author Bob and file a.sh
+        c_res = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "slug": "co-merge-skill",
+                "title": "Co-Author Merge Skill",
+                "description": "v1.0 base guide",
+                "category": "TECH_M",
+                "tags": ["base"],
+                "co_authors": ["bob"],
+                "content_md": "## Step 1\nRun base simulation",
+                "files": [{"path": "scripts/a.sh", "content_text": "echo base_a\n"}],
+            },
+        )
+        self.assertEqual(c_res.status_code, 201)
+        sk = c_res.json()
+        self.assertEqual(sk["version"], "1.0")
+        self.assertEqual(sk["updated_by"], "alice")
+
+        # 2) Bob updates from base_version=1.0 -> succeeds as v1.1
+        bob_res = self.client.put(
+            f"/api/skills/{sk['id']}",
+            headers={"X-Agent-User": "bob"},
+            json={
+                "title": "Co-Author Merge Skill",
+                "description": "v1.1 bob added FF corner",
+                "category": "TECH_M",
+                "base_version": "1.0",
+                "tags": ["base", "ff"],
+                "content_md": "## Step 1\nRun base simulation\n## Step 2\nCheck FF corner Vth",
+            },
+        )
+        self.assertEqual(bob_res.status_code, 200)
+        self.assertEqual(bob_res.json()["version"], "1.1")
+        self.assertEqual(bob_res.json()["updated_by"], "bob")
+
+        # 3) Alice tries to save her concurrent edit based on stale base_version=1.0 -> 409 conflict!
+        conflict_res = self.client.put(
+            f"/api/skills/{sk['id']}",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "title": "Co-Author Merge Skill",
+                "description": "alice added SS corner",
+                "category": "TECH_M",
+                "base_version": "1.0",
+                "tags": ["base", "ss"],
+                "content_md": "## Step 1\nRun base simulation\n## Step 2\nCheck SS corner leakage",
+            },
+        )
+        self.assertEqual(conflict_res.status_code, 409)
+        c_json = conflict_res.json()
+        self.assertEqual(c_json["error_code"], "SKILL_VERSION_CONFLICT")
+        self.assertEqual(c_json["base_version"], "1.0")
+        self.assertEqual(c_json["hub_version"], "1.1")
+        self.assertEqual(c_json["updated_by"], "bob")
+
+        # 4) Unauthorized user cannot call /merge (403)
+        self.assertEqual(
+            self.client.post(
+                f"/api/skills/{sk['id']}/merge",
+                headers={"X-Agent-User": "mallory"},
+                json={"title": "Co-Author Merge Skill", "content_md": "x"},
+            ).status_code,
+            403,
+        )
+
+        # 5) Alice requests LLM combine (/merge) with her local changes + new companion file b.sh
+        self.fake_llm.scripted_responses = [
+            {
+                "role": "assistant",
+                "content": (
+                    "MERGE_SUMMARY: Bob의 FF 코너 Vth 점검과 Alice의 SS 코너 누설전류 점검 절차를 모두 통합했습니다.\n"
+                    "TITLE: Co-Author Merge Skill\n"
+                    "DESCRIPTION: FF/SS 코너 통합 점검 가이드\n"
+                    "---BODY---\n"
+                    "## Step 1\nRun base simulation\n"
+                    "## Step 2 (FF)\nCheck FF corner Vth\n"
+                    "## Step 3 (SS)\nCheck SS corner leakage"
+                ),
+            }
+        ]
+        merge_res = self.client.post(
+            f"/api/skills/{sk['id']}/merge",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "title": "Co-Author Merge Skill",
+                "description": "alice added SS corner",
+                "category": "TECH_M",
+                "tags": ["base", "ss"],
+                "base_version": "1.0",
+                "content_md": "## Step 1\nRun base simulation\n## Step 2\nCheck SS corner leakage",
+                "files": [{"path": "scripts/b.sh", "content_text": "echo local_b\n"}],
+            },
+        )
+        self.assertEqual(merge_res.status_code, 200)
+        merged = merge_res.json()
+        self.assertEqual(merged["hub_version"], "1.1")
+        self.assertEqual(merged["next_version"], "1.2")
+        self.assertIn("FF 코너", merged["merge_summary"])
+        self.assertIn("Check FF corner Vth", merged["content_md"])
+        self.assertIn("Check SS corner leakage", merged["content_md"])
+        self.assertEqual(set(merged["tags"]), {"base", "ff", "ss"})
+        merged_paths = {f["path"] for f in merged["files"]}
+        self.assertEqual(merged_paths, {"scripts/a.sh", "scripts/b.sh"})
+
+        # 6) Alice publishes the combined v1.2 with base_version="1.1"
+        pub_res = self.client.put(
+            f"/api/skills/{sk['id']}",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "title": merged["title"],
+                "description": merged["description"],
+                "category": merged["category"],
+                "base_version": merged["hub_version"],
+                "tags": merged["tags"],
+                "content_md": merged["content_md"],
+                "files": [{"path": f["path"], "content_b64": f["content_b64"]} for f in merged["files"]],
+            },
+        )
+        self.assertEqual(pub_res.status_code, 200)
+        published = pub_res.json()
+        self.assertEqual(published["version"], "1.2")
+        self.assertEqual(published["file_count"], 2)
+        self.assertEqual(published["updated_by"], "alice")
+
+        # 7) Explicit force_overwrite=True bypasses stale base_version when user intentionally chooses it
+        force_res = self.client.put(
+            f"/api/skills/{sk['id']}",
+            headers={"X-Agent-User": "bob"},
+            json={
+                "title": published["title"],
+                "description": "Forced hotfix by bob",
+                "category": published["category"],
+                "base_version": "1.0",
+                "force_overwrite": True,
+                "tags": published["tags"],
+                "content_md": "## Hotfix\nUrgent override",
+            },
+        )
+        self.assertEqual(force_res.status_code, 200)
+        self.assertEqual(force_res.json()["version"], "1.3")
+
+        # 8) GET /api/skills/top5 returns both Top 5 skills and Top 5 contributors (including co-authors)
+        top5_res = self.client.get("/api/skills/top5")
+        self.assertEqual(top5_res.status_code, 200)
+        top5_data = top5_res.json()
+        self.assertIn("items", top5_data)
+        self.assertIn("contributors", top5_data)
+        contrib_names = [c["author"] for c in top5_data["contributors"]]
+        self.assertIn("alice", contrib_names)
+        self.assertIn("bob", contrib_names)
 
 
 if __name__ == "__main__":

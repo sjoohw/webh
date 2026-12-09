@@ -20,6 +20,7 @@
   const STORAGE_HSPICE_AUTO_PRUNE = "spicemate_hspice_auto_prune_v1";
   const STORAGE_LOCAL_SKILL_CATS = "spicemate_local_skill_cats_v1";
   const STORAGE_LOCAL_SKILL_VERS = "spicemate_local_skill_vers_v1";
+  const STORAGE_LOCAL_SKILL_BASE_VERS = "spicemate_local_skill_base_vers_v1";
   const STORAGE_THOUGHT_MODE = "spicemate_thought_mode_v1";
   const STORAGE_RESPONSE_STYLE = "spicemate_response_style_v1";
   const STORAGE_PERSONAL_AGENTS_MD = "spicemate_personal_agents_md_v1";
@@ -72,6 +73,7 @@
     hubTagFilter: "",
     localSkillCategories: {},
     localSkillVersions: {},
+    localSkillBaseVersions: {},
     editingHubSkillId: null,
     editingHubSkillCanManageCoAuthors: true,
     likingSkillIds: new Set(),
@@ -1603,6 +1605,7 @@
     $("previewOpenGeditBtn").classList.add("hidden");
     $("previewInstallLocalBtn").classList.add("hidden");
     $("previewUseInChatBtn").classList.add("hidden");
+    $("previewDownloadMdBtn").classList.remove("hidden");
     $("previewDownloadMdBtn").textContent = "이미지 다운로드";
     openModal("previewModal");
   }
@@ -3724,6 +3727,7 @@
       $("previewOpenGeditBtn").classList.remove("hidden");
       $("previewInstallLocalBtn").classList.add("hidden");
       $("previewUseInChatBtn").classList.add("hidden");
+      $("previewDownloadMdBtn").classList.remove("hidden");
       $("previewDownloadMdBtn").textContent = "파일 다운로드";
       const bar = $("previewFilesBar");
       if (bar) {
@@ -4208,6 +4212,39 @@
     return "1.0";
   }
 
+  function loadLocalSkillBaseVersions() {
+    try {
+      const raw = localStorage.getItem(STORAGE_LOCAL_SKILL_BASE_VERS);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") state.localSkillBaseVersions = parsed;
+      }
+    } catch (_) {}
+  }
+
+  function saveLocalSkillBaseVersions() {
+    try {
+      localStorage.setItem(
+        STORAGE_LOCAL_SKILL_BASE_VERS,
+        JSON.stringify(state.localSkillBaseVersions || {})
+      );
+    } catch (_) {}
+  }
+
+  function setLocalSkillBaseVersion(slug, version) {
+    const s = String(slug || "").trim();
+    if (!s) return;
+    state.localSkillBaseVersions[s] = normalizeVersionClient(version || "1.0");
+    saveLocalSkillBaseVersions();
+  }
+
+  function getLocalSkillBaseVersion(slug, fallbackVersion = "1.0") {
+    const s = String(slug || "").trim();
+    const cached = s ? state.localSkillBaseVersions[s] : "";
+    if (cached) return normalizeVersionClient(cached);
+    return normalizeVersionClient(fallbackVersion || "1.0");
+  }
+
   function findLocalSkillMatch(sk) {
     if (!sk || !relay.connected) return null;
     const locals = Array.isArray(relay.localSkills) ? relay.localSkills : [];
@@ -4221,23 +4258,37 @@
   }
 
   let hydratingLocalCats = false;
-  async function hydrateLocalSkillCategories() {
+  async function hydrateLocalSkillCategories({ force = false } = {}) {
     if (!relay.connected || hydratingLocalCats) return;
     const locals = Array.isArray(relay.localSkills) ? relay.localSkills : [];
-    const missing = locals.filter(
-      (sk) => sk && sk.slug && (!state.localSkillCategories[sk.slug] || !state.localSkillVersions[sk.slug])
-    );
-    if (!missing.length) return;
+    const targets = force
+      ? locals.filter((sk) => sk && sk.slug)
+      : locals.filter(
+          (sk) => sk && sk.slug && (!state.localSkillCategories[sk.slug] || !state.localSkillVersions[sk.slug])
+        );
+    if (!targets.length) return;
     hydratingLocalCats = true;
     let changed = false;
     try {
-      for (const sk of missing) {
+      for (const sk of targets) {
         try {
           const res = await relay.readLocalSkill(sk.slug);
           const fm = parseLocalSkillFrontmatter(res?.content_md || "");
-          setLocalSkillCategory(sk.slug, fm.category || "Default");
-          setLocalSkillVersion(sk.slug, fm.version || "1.0");
-          changed = true;
+          const nextCat = fm.category || "Default";
+          const nextVer = normalizeVersionClient(fm.version || "1.0");
+          if (state.localSkillCategories[sk.slug] !== nextCat) {
+            setLocalSkillCategory(sk.slug, nextCat);
+            changed = true;
+          }
+          if (state.localSkillVersions[sk.slug] !== nextVer) {
+            setLocalSkillVersion(sk.slug, nextVer);
+            changed = true;
+          }
+          // Preserve original Hub base version if already recorded so manual edits to `version:` in gedit
+          // never mask concurrent Hub updates from co-authors.
+          if (!state.localSkillBaseVersions[sk.slug]) {
+            setLocalSkillBaseVersion(sk.slug, nextVer);
+          }
         } catch (_) {}
       }
     } finally {
@@ -4535,9 +4586,14 @@
   }
 
   function renderLocalSkills(skills) {
-    const ul = $("localSkillsList");
-    $("localSkillsCount").textContent = String(skills.length);
     updateSkillBtnCount();
+    const cnt = $("localSkillsCount");
+    if (cnt) cnt.textContent = String(skills.length);
+    const ul = $("localSkillsList");
+    if (!ul) {
+      hydrateLocalSkillCategories();
+      return;
+    }
     if (!relay.connected) {
       ul.innerHTML = `<li class="empty-hint">로컬 에이전트를 연결하면 <code>~/.agent-harness/skills</code> 목록이 표시됩니다.</li>`;
       return;
@@ -4589,13 +4645,16 @@
     const prevSkills = Array.isArray(relay.localSkills) ? [...relay.localSkills] : [];
     const prevCat = state.localSkillCategories[sk.slug];
     const prevVer = state.localSkillVersions[sk.slug];
+    const prevBaseVer = state.localSkillBaseVersions[sk.slug];
 
     // Optimistic immediate removal (0ms UI feedback)
     relay.localSkills = prevSkills.filter((item) => item.slug !== sk.slug);
     delete state.localSkillCategories[sk.slug];
     delete state.localSkillVersions[sk.slug];
+    delete state.localSkillBaseVersions[sk.slug];
     saveLocalSkillCategories();
     saveLocalSkillVersions();
+    saveLocalSkillBaseVersions();
     renderLocalSkills(relay.localSkills);
     renderDefaultSkills();
     renderHubCards();
@@ -4609,8 +4668,10 @@
       relay.localSkills = prevSkills;
       if (prevCat) state.localSkillCategories[sk.slug] = prevCat;
       if (prevVer) state.localSkillVersions[sk.slug] = prevVer;
+      if (prevBaseVer) state.localSkillBaseVersions[sk.slug] = prevBaseVer;
       saveLocalSkillCategories();
       saveLocalSkillVersions();
+      saveLocalSkillBaseVersions();
       renderLocalSkills(relay.localSkills);
       renderDefaultSkills();
       renderHubCards();
@@ -4624,12 +4685,18 @@
       const res = await relay.readLocalSkill(slug);
       const localFiles = Array.isArray(res.files) ? res.files.map((p) => ({ path: p })) : [];
       const fm = parseLocalSkillFrontmatter(res.content_md || "");
+      const nextCat = fm.category || getLocalSkillCategory({ slug });
       const localVer = normalizeVersionClient(fm.version || getLocalSkillVersion({ slug }));
+      setLocalSkillCategory(slug, nextCat);
       setLocalSkillVersion(slug, localVer);
+      if (!state.localSkillBaseVersions[slug]) {
+        setLocalSkillBaseVersion(slug, localVer);
+      }
+      renderDefaultSkills();
       openPreviewModal({
         slug,
         title: res.title || slug,
-        category: fm.category || getLocalSkillCategory({ slug }),
+        category: nextCat,
         version: localVer,
         author: "로컬 설치됨",
         content_md: res.content_md || "",
@@ -4639,6 +4706,20 @@
       });
     } catch (e) {
       showToast(e.message);
+    }
+  }
+
+  async function openLocalSkillInGedit(slug, relPath = "") {
+    if (!relay.connected) {
+      showToast("로컬 에이전트가 연결되어 있어야 gedit으로 열 수 있습니다.");
+      return;
+    }
+    try {
+      await relay.openLocalSkillInGedit(slug, relPath);
+      const targetLabel = relPath ? `${slug}/${relPath}` : `${slug}`;
+      showToast(`gedit으로 로컬 스킬 '${targetLabel}'을(를) 열었습니다.`);
+    } catch (e) {
+      showToast(`gedit 실행 실패: ${e.message}`, true);
     }
   }
 
@@ -4655,49 +4736,92 @@
     }
   }
 
-  // ---- Top 5, Tags & Skill Hub ----
+  // ---- Top 5 Skills, Top 5 Contributors & Skill Hub ----
   function renderTop5() {
     const ul = $("top5List");
     if (!ul) return;
     if (!state.top5Skills.length) {
-      ul.innerHTML = `<li class="empty-hint">등록된 공용 스킬이 아직 없습니다.</li>`;
+      ul.innerHTML = `<li class="empty-hint">등록된 스킬이 아직 없습니다.</li>`;
       return;
     }
     ul.innerHTML = "";
-    state.top5Skills.forEach((sk, idx) => {
+    state.top5Skills.slice(0, 5).forEach((sk, idx) => {
       const li = document.createElement("li");
-      li.className = "compact-item";
+      li.className = "hub-top5-row";
       const rank = String(idx + 1).padStart(2, "0");
       const hubVer = normalizeVersionClient(sk.version || "1.0");
       const existingLocal = findLocalSkillMatch(sk);
       const localVer = existingLocal ? getLocalSkillVersion(existingLocal) : "";
       const hasUpdate = Boolean(existingLocal && compareVersions(hubVer, localVer) > 0);
-      const btnCls = hasUpdate ? "btn btn-xs btn-update-skill get-btn" : existingLocal ? "btn btn-xs btn-installed-skill get-btn" : "btn btn-xs get-btn";
+      const btnCls = hasUpdate
+        ? "btn btn-xs btn-update-skill hub-top5-get get-btn"
+        : existingLocal
+          ? "btn btn-xs btn-installed-skill hub-top5-get get-btn"
+          : "btn btn-xs hub-top5-get get-btn";
       const btnText = hasUpdate ? "업데이트" : existingLocal ? "설치됨" : "받기";
+      const tip = `${sk.title} (@${sk.author} · v${hubVer})`;
       li.innerHTML = `
-        <div class="compact-item-top">
-          <div class="compact-title-wrap">
-            <span class="rank-num">${rank}</span>
-            <span class="compact-title" title="${escapeHtml(sk.title)}">${escapeHtml(sk.title)}</span>
-          </div>
-          <button class="${btnCls}">${btnText}</button>
-        </div>
-        <div class="compact-sub">
-          <span class="compact-sub-text">@${escapeHtml(sk.author)} · v${escapeHtml(hubVer)}</span>
-          <span class="like-meta">${ICONS.heartSm} ${sk.like_count}</span>
-        </div>
+        <span class="hub-top5-rank">${rank}</span>
+        <span class="hub-top5-main" title="${escapeHtml(tip)}">${escapeHtml(sk.title)}</span>
+        <span class="hub-top5-meta" title="좋아요 ${sk.like_count}">${ICONS.heartSm} ${sk.like_count}</span>
+        <button type="button" class="${btnCls}">${btnText}</button>
       `;
-      li.querySelector(".compact-title").onclick = () => openPreviewModal(sk);
+      li.querySelector(".hub-top5-main").onclick = () => openPreviewModal(sk);
       li.querySelector(".get-btn").onclick = () => installHubSkillToLocal(sk);
       ul.appendChild(li);
     });
   }
 
+  function renderTopContributors() {
+    const ul = $("top5ContributorsList");
+    if (!ul) return;
+    const list = Array.isArray(state.top5Contributors) ? state.top5Contributors : [];
+    if (!list.length) {
+      ul.innerHTML = `<li class="empty-hint">아직 기여자 집계가 없습니다.</li>`;
+      return;
+    }
+    ul.innerHTML = "";
+    list.slice(0, 5).forEach((c, idx) => {
+      const li = document.createElement("li");
+      li.className = "hub-top5-row";
+      const rank = String(idx + 1).padStart(2, "0");
+      const author = String(c.author || "").trim();
+      const skillCnt = Number(c.skill_count || 0);
+      const authoredCnt = Number(c.authored_count || 0);
+      const coCnt = Number(c.co_authored_count || 0);
+      const likes = Number(c.total_likes || 0);
+      const uses = Number(c.total_uses || 0);
+      const detailParts = [`총 ${skillCnt}개 스킬`];
+      if (coCnt > 0) detailParts.push(`작성 ${authoredCnt} · 공동 ${coCnt}`);
+      detailParts.push(`좋아요 ${likes}`);
+      if (uses > 0) detailParts.push(`사용 ${uses}회`);
+      const tip = `@${author} — ${detailParts.join(" · ")} (클릭하여 검색)`;
+      li.innerHTML = `
+        <span class="hub-top5-rank">${rank}</span>
+        <span class="hub-top5-main" title="${escapeHtml(tip)}">@${escapeHtml(author)}</span>
+        <span class="hub-top5-meta" title="${escapeHtml(tip)}">${skillCnt}개 · ${ICONS.heartSm} ${likes}</span>
+      `;
+      li.querySelector(".hub-top5-main").onclick = () => {
+        const inp = $("hubSearchInput");
+        if (inp) {
+          inp.value = author;
+          loadHubSkills();
+        }
+      };
+      ul.appendChild(li);
+    });
+  }
+
   async function loadTop5() {
-    const res = await fetch("/api/skills/top5", { headers: apiHeaders() });
-    const data = await res.json();
-    state.top5Skills = data.items || [];
-    renderTop5();
+    try {
+      const res = await fetch("/api/skills/top5", { headers: apiHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      state.top5Skills = data.items || [];
+      state.top5Contributors = data.contributors || [];
+      renderTop5();
+      renderTopContributors();
+    } catch (_) {}
   }
 
   async function loadHubCategories() {
@@ -4864,9 +4988,9 @@
       const localVer = existingLocal ? getLocalSkillVersion(existingLocal) : "";
       const hasUpdate = Boolean(existingLocal && compareVersions(hubVer, localVer) > 0);
       const installBtnHtml = hasUpdate
-        ? `<button class="btn btn-xs btn-update-skill install-btn" title="로컬 v${escapeHtml(localVer)} → Hub v${escapeHtml(hubVer)} 업데이트">업데이트 (v${escapeHtml(localVer)} → v${escapeHtml(hubVer)})</button>`
+        ? `<button class="btn btn-xs btn-update-skill install-btn" title="로컬 v${escapeHtml(localVer)} → Hub v${escapeHtml(hubVer)} 업데이트">업데이트</button>`
         : existingLocal
-          ? `<button class="btn btn-xs btn-installed-skill install-btn" title="최신 버전(v${escapeHtml(localVer)})이 설치되어 있습니다">설치됨 (v${escapeHtml(localVer)})</button>`
+          ? `<button class="btn btn-xs btn-installed-skill install-btn" title="최신 버전(v${escapeHtml(localVer)})이 설치되어 있습니다">설치됨</button>`
           : `<button class="btn btn-xs btn-primary install-btn">내 PC에 받기</button>`;
       card.innerHTML = `
         <div class="skill-card-head">
@@ -5087,6 +5211,7 @@
             .map((f) => ({ path: f.path, content_b64: f.content_b64 }));
           setLocalSkillCategory(targetSlug, full.category || sk.category || "Default");
           setLocalSkillVersion(targetSlug, finalVer);
+          setLocalSkillBaseVersion(targetSlug, finalVer);
           await relay.saveLocalSkill(targetSlug, full.content_md, filesPayload);
           recordHubSkillUse(sk.id);
           renderDefaultSkills();
@@ -5104,6 +5229,7 @@
         }
         setLocalSkillCategory(targetSlug, sk.category || "Default");
         setLocalSkillVersion(targetSlug, hubVer);
+        setLocalSkillBaseVersion(targetSlug, hubVer);
         await relay.saveLocalSkill(targetSlug, sk.content_md);
         recordHubSkillUse(sk.id);
         renderDefaultSkills();
@@ -9074,6 +9200,8 @@
   function openSkillEditor(data = {}, titleText = "스킬 편집 & 저장") {
     const isHubEdit = Boolean(data.isHubEdit && data.id);
     state.editingHubSkillId = isHubEdit ? data.id : null;
+    state.editingHubSkillOrigVersion = normalizeVersionClient(data.version || "1.0");
+    state.editingHubSkillVersionTouched = false;
     $("skillModalTitle").textContent = titleText;
     $("skTitle").value = data.title || "";
     $("skSlug").value = data.slug || "";
@@ -9081,9 +9209,11 @@
     $("skSlug").classList.toggle("readonly-input", isHubEdit);
     $("skDesc").value = data.description || "";
     $("skCategory").value = data.category || state.hubCategoryFilter || "Default";
-    $("skVersion").value = isHubEdit
-      ? bumpVersionClient(data.version || "1.0")
-      : normalizeVersionClient(data.version || "1.0");
+    const skVerInput = $("skVersion");
+    skVerInput.value = normalizeVersionClient(data.version || "1.0");
+    skVerInput.oninput = () => {
+      state.editingHubSkillVersionTouched = true;
+    };
     $("skTags").value = (data.tags || []).join(", ");
     const coInput = $("skCoAuthors");
     const canManageCo = !isHubEdit || Boolean(data.can_delete);
@@ -9241,6 +9371,7 @@
       const description = fm.description || localMeta.description || `${title} 작업 가이드`;
       const category = fm.category || getLocalSkillCategory({ slug }) || detectActiveTechForExtraction() || "Default";
       const version = normalizeVersionClient(fm.version || getLocalSkillVersion({ slug }));
+      const baseVersion = getLocalSkillBaseVersion(slug, version);
       const tags = Array.isArray(fm.tags) ? fm.tags : [];
       const coAuthorsFromFm = Array.isArray(fm.co_authors) ? fm.co_authors : [];
       const files = Array.isArray(res.files) ? res.files : [];
@@ -9251,6 +9382,7 @@
         description,
         category,
         version,
+        base_version: baseVersion,
         tags,
         co_authors: coAuthorsFromFm,
         content_md: contentMd,
@@ -9273,10 +9405,11 @@
         coInput.title = canManageCo ? "" : "원작성자 또는 관리자만 공동 저자 목록을 변경할 수 있습니다.";
       }
       const authorLabel = relay.userId || state.userConfig.knox_id || "미확인";
+      const baseVerLabel = baseVersion !== version ? ` · 기준 v${escapeHtml(baseVersion)}` : "";
       metaBox.innerHTML = `
         <div class="hub-upload-meta-row">
           <span class="cat-badge">${escapeHtml(category)}</span>
-          <span class="ver-badge">로컬 v${escapeHtml(version)}</span>
+          <span class="ver-badge">로컬 v${escapeHtml(version)}${baseVerLabel}</span>
           <span class="hub-upload-meta-txt">등록자: <strong>${escapeHtml(authorLabel)}</strong>${files.length ? ` · 부속 파일 ${files.length}개 포함` : ""}</span>
         </div>
         <div class="hub-upload-meta-desc">${escapeHtml(description)}</div>
@@ -9286,14 +9419,21 @@
       if (matched && updateBanner) {
         const curHubVer = normalizeVersionClient(matched.version || "1.0");
         const nextHubVer = bumpVersionClient(curHubVer);
+        const isOutdatedBase = compareVersions(curHubVer, baseVersion) > 0;
+        const lastActor = matched.updated_by || matched.author || "";
         const roleNotice = matched.can_delete
           ? "이미 Skill Hub에 등록된 내 스킬입니다"
           : `공동 저자로 업데이트할 수 있는 스킬입니다 (원작성자 @${escapeHtml(matched.author)})`;
-        updateBanner.innerHTML =
-          `🔄 ${roleNotice} (<code>/${escapeHtml(matched.slug)}</code> · ` +
-          `현재 <strong>v${escapeHtml(curHubVer)}</strong> → 업데이트 시 <strong>v${escapeHtml(nextHubVer)}</strong> 자동 반영 · 부속 파일 포함)`;
+        updateBanner.innerHTML = isOutdatedBase
+          ? `⚠️ <strong>버전 차이 감지</strong>: 내 로컬 기준 버전(<strong>v${escapeHtml(baseVersion)}</strong>)보다 Skill Hub 버전(<strong>v${escapeHtml(curHubVer)}</strong>${lastActor ? ` · 최근 @${escapeHtml(lastActor)}` : ""})이 더 최신입니다. 업데이트 클릭 시 <strong>LLM 자동 병합(Combine)</strong> 창이 열립니다.`
+          : `🔄 ${roleNotice} (<code>/${escapeHtml(matched.slug)}</code> · ` +
+            `현재 <strong>v${escapeHtml(curHubVer)}</strong> → 업데이트 시 <strong>v${escapeHtml(nextHubVer)}</strong> 자동 반영 · 부속 파일 포함)`;
         updateBanner.classList.remove("hidden");
-        if (submitBtn) submitBtn.textContent = `Skill Hub 업데이트 (v${nextHubVer})`;
+        if (submitBtn) {
+          submitBtn.textContent = isOutdatedBase
+            ? `병합 / 업데이트 (Hub v${curHubVer})`
+            : `Skill Hub 업데이트 (v${nextHubVer})`;
+        }
         clearSimilarBox("hubUploadSimilarBox");
       } else {
         scheduleHubUploadSimilarCheck();
@@ -9415,10 +9555,15 @@
       }
 
       if (isUpdate) {
+        const localBaseVer = normalizeVersionClient(
+          selectedUploadLocalSkill.base_version ||
+            getLocalSkillBaseVersion(slug, selectedUploadLocalSkill.version || "1.0")
+        );
         const updateBody = {
           title,
           description: selectedUploadLocalSkill.description || `${title} 작업 가이드`,
           category: selectedUploadLocalSkill.category || matchedHubSkillForUpload.category || "Default",
+          base_version: localBaseVer,
           tags,
           content_md: selectedUploadLocalSkill.content_md,
           files: filesPayload,
@@ -9433,11 +9578,21 @@
         });
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
+          if (res.status === 409 && err?.error_code === "SKILL_VERSION_CONFLICT") {
+            openSkillConflictModal({
+              skillId: matchedHubSkillForUpload.id,
+              slug,
+              localPayload: updateBody,
+              conflictData: err,
+              sourceModal: "uploadHubSkillModal",
+              syncLocalSlug: slug,
+            });
+            return;
+          }
           throw new Error(err.detail || "Skill Hub 업데이트 실패");
         }
         const updated = await res.json();
-        setLocalSkillVersion(slug, updated.version || bumpVersionClient(matchedHubSkillForUpload.version || "1.0"));
-        setLocalSkillCategory(slug, updated.category || selectedUploadLocalSkill.category || "Default");
+        await syncUpdatedHubSkillToLocal(slug, updated, filesPayload);
         closeModal("uploadHubSkillModal");
         showToast(`Skill Hub '${updated.title}'을 v${updated.version}로 업데이트했습니다!`);
         await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
@@ -9467,7 +9622,9 @@
         throw new Error(err.detail || "Skill Hub 업로드 실패");
       }
       const created = await res.json();
-      setLocalSkillVersion(slug, created.version || "1.0");
+      const createdVer = normalizeVersionClient(created.version || selectedUploadLocalSkill.version || "1.0");
+      setLocalSkillVersion(slug, createdVer);
+      setLocalSkillBaseVersion(slug, createdVer);
       closeModal("uploadHubSkillModal");
       showToast(`Skill Hub [${created.category || "Default"}]에 '${created.title}' (v${created.version || "1.0"}) 업로드 완료!`);
       await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
@@ -9478,6 +9635,281 @@
       uploadingLocalToHub = false;
       submitBtn.disabled = false;
       submitBtn.textContent = prevText;
+    }
+  }
+
+  // ---- Skill Version Conflict & LLM Combine ----
+  async function syncUpdatedHubSkillToLocal(localSlug, updatedSkill, mergedFiles = null) {
+    if (!localSlug || !updatedSkill) return;
+    const finalVer = normalizeVersionClient(updatedSkill.version || "1.0");
+    setLocalSkillVersion(localSlug, finalVer);
+    setLocalSkillBaseVersion(localSlug, finalVer);
+    setLocalSkillCategory(localSlug, updatedSkill.category || "Default");
+    if (!relay.connected || !updatedSkill.content_md) return;
+    try {
+      let b64Files = [];
+      if (Array.isArray(mergedFiles) && mergedFiles.length && mergedFiles.every((f) => typeof f.content_b64 === "string")) {
+        b64Files = mergedFiles.map((f) => ({ path: f.path, content_b64: f.content_b64 }));
+      } else if ((updatedSkill.file_count || 0) > 0 && updatedSkill.id) {
+        const fRes = await fetch(`/api/skills/${updatedSkill.id}?include_files=1`, { headers: apiHeaders() });
+        if (fRes.ok) {
+          const full = await fRes.json();
+          b64Files = (full.files || [])
+            .filter((f) => typeof f.content_b64 === "string")
+            .map((f) => ({ path: f.path, content_b64: f.content_b64 }));
+        }
+      }
+      await relay.saveLocalSkill(localSlug, updatedSkill.content_md, b64Files);
+    } catch (_) {}
+  }
+
+  function setSkillConflictError(msg = "") {
+    const el = $("skillConflictError");
+    if (!el) return;
+    if (!msg) {
+      el.textContent = "";
+      el.classList.add("hidden");
+    } else {
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    }
+  }
+
+  function setSkillConflictBusy(busy, statusText = "") {
+    const forceBtn = $("skillConflictForceBtn");
+    const prevBtn = $("skillConflictPreviewMergeBtn");
+    const pubBtn = $("skillConflictAutoMergePublishBtn");
+    if (forceBtn) forceBtn.disabled = busy;
+    if (prevBtn) prevBtn.disabled = busy;
+    if (pubBtn) {
+      pubBtn.disabled = busy;
+      if (statusText) {
+        pubBtn.textContent = statusText;
+      } else if (state.activeSkillConflict?.mergedDraft) {
+        pubBtn.textContent = `통합본 업로드 (v${state.activeSkillConflict.mergedDraft.next_version})`;
+      } else {
+        pubBtn.textContent = "LLM 병합 후 바로 올리기";
+      }
+    }
+  }
+
+  function openSkillConflictModal({
+    skillId,
+    slug = "",
+    localPayload,
+    conflictData,
+    sourceModal = "",
+    syncLocalSlug = "",
+  }) {
+    const hubSkill = conflictData?.hub_skill || {};
+    const hubVer = normalizeVersionClient(conflictData?.hub_version || hubSkill.version || "1.0");
+    const baseVer = normalizeVersionClient(conflictData?.base_version || localPayload?.base_version || "1.0");
+    const updatedBy = conflictData?.updated_by || hubSkill.updated_by || hubSkill.author || "";
+
+    state.activeSkillConflict = {
+      skillId,
+      slug: slug || hubSkill.slug || "",
+      localPayload,
+      conflictData,
+      sourceModal,
+      syncLocalSlug,
+      mergedDraft: null,
+      busy: false,
+    };
+
+    setSkillConflictError("");
+    const alertEl = $("skillConflictAlert");
+    if (alertEl) {
+      alertEl.textContent =
+        conflictData?.detail ||
+        `작업 기준 버전(v${baseVer}) 이후 Skill Hub 스킬이 v${hubVer}로 먼저 업데이트되었습니다.`;
+    }
+    const hubHead = $("skillConflictHubHead");
+    if (hubHead) {
+      hubHead.textContent = `Skill Hub 최신 버전 (v${hubVer}${updatedBy ? ` · @${updatedBy}` : ""})`;
+    }
+    const hubBody = $("skillConflictHubBody");
+    if (hubBody) hubBody.textContent = hubSkill.content_md || "";
+
+    const locHead = $("skillConflictLocalHead");
+    if (locHead) locHead.textContent = `내 로컬 / 수정 버전 (기준 v${baseVer})`;
+    const locBody = $("skillConflictLocalBody");
+    if (locBody) locBody.textContent = localPayload?.content_md || "";
+
+    $("skillConflictMergedBox")?.classList.add("hidden");
+    $("skillConflictPreviewMergeBtn")?.classList.remove("hidden");
+    setSkillConflictBusy(false);
+    openModal("skillConflictModal");
+  }
+
+  async function requestLlmMergedSkill(ctx) {
+    const lp = ctx.localPayload || {};
+    const res = await fetch(`/api/skills/${ctx.skillId}/merge`, {
+      method: "POST",
+      headers: apiHeaders(),
+      body: JSON.stringify({
+        title: lp.title,
+        description: lp.description,
+        category: lp.category,
+        tags: lp.tags || [],
+        content_md: lp.content_md,
+        files: Array.isArray(lp.files) ? lp.files : undefined,
+        base_version: lp.base_version,
+        model: $("modelSelect") ? $("modelSelect").value : "",
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || "LLM 스킬 병합에 실패했습니다.");
+    }
+    const merged = await res.json();
+    ctx.mergedDraft = merged;
+    if ($("skillConflictMergeSummary")) {
+      $("skillConflictMergeSummary").textContent = `✨ LLM 병합 요약: ${merged.merge_summary || "두 버전의 변경사항을 통합했습니다."}`;
+    }
+    if ($("skillConflictMergedTitle")) $("skillConflictMergedTitle").value = merged.title || lp.title || "";
+    if ($("skillConflictMergedDesc")) $("skillConflictMergedDesc").value = merged.description || lp.description || "";
+    if ($("skillConflictMergedContent")) $("skillConflictMergedContent").value = merged.content_md || "";
+    return merged;
+  }
+
+  async function runSkillConflictMergePreview() {
+    const ctx = state.activeSkillConflict;
+    if (!ctx || ctx.busy) return;
+    ctx.busy = true;
+    setSkillConflictError("");
+    const prevBtn = $("skillConflictPreviewMergeBtn");
+    if (prevBtn) prevBtn.textContent = "LLM 병합 중...";
+    setSkillConflictBusy(true, "LLM 병합 중...");
+    try {
+      await requestLlmMergedSkill(ctx);
+      $("skillConflictMergedBox")?.classList.remove("hidden");
+      prevBtn?.classList.add("hidden");
+    } catch (e) {
+      setSkillConflictError(e.message || "LLM 병합 중 오류가 발생했습니다.");
+    } finally {
+      ctx.busy = false;
+      if (prevBtn) prevBtn.textContent = "LLM 병합 미리보기";
+      setSkillConflictBusy(false);
+    }
+  }
+
+  async function publishMergedSkillFromConflict() {
+    const ctx = state.activeSkillConflict;
+    if (!ctx || ctx.busy) return;
+    ctx.busy = true;
+    setSkillConflictError("");
+    try {
+      let draft = ctx.mergedDraft;
+      if (!draft) {
+        setSkillConflictBusy(true, "LLM 병합 중...");
+        draft = await requestLlmMergedSkill(ctx);
+        $("skillConflictMergedBox")?.classList.remove("hidden");
+        $("skillConflictPreviewMergeBtn")?.classList.add("hidden");
+      }
+      setSkillConflictBusy(true, `통합본 업로드 중 (v${draft.next_version})...`);
+      const lp = ctx.localPayload || {};
+      const finalTitle = ($("skillConflictMergedTitle")?.value || "").trim() || draft.title || lp.title;
+      const finalDesc = ($("skillConflictMergedDesc")?.value || "").trim() || draft.description || lp.description;
+      const finalMd = ($("skillConflictMergedContent")?.value || "").trim() || draft.content_md;
+      const mergedFiles = Array.isArray(draft.files)
+        ? draft.files.map((f) => ({ path: f.path, content_b64: f.content_b64 }))
+        : undefined;
+
+      const putBody = {
+        title: finalTitle,
+        description: finalDesc,
+        category: draft.category || lp.category || "Default",
+        base_version: draft.hub_version,
+        tags: draft.tags || lp.tags || [],
+        content_md: finalMd,
+        files: mergedFiles,
+      };
+      if (Array.isArray(lp.co_authors)) {
+        putBody.co_authors = lp.co_authors;
+      }
+
+      const res = await fetch(`/api/skills/${ctx.skillId}`, {
+        method: "PUT",
+        headers: apiHeaders(),
+        body: JSON.stringify(putBody),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        if (res.status === 409 && err?.error_code === "SKILL_VERSION_CONFLICT") {
+          // Another co-author pushed yet another version while merging -> refresh conflict modal seamlessly!
+          ctx.busy = false;
+          openSkillConflictModal({
+            skillId: ctx.skillId,
+            slug: ctx.slug,
+            localPayload: { ...putBody, base_version: draft.hub_version },
+            conflictData: err,
+            sourceModal: ctx.sourceModal,
+            syncLocalSlug: ctx.syncLocalSlug,
+          });
+          setSkillConflictError("병합 도중 또 다른 새 버전이 업로드되어 최신 버전 기준으로 다시 표시했습니다.");
+          return;
+        }
+        throw new Error(err.detail || "통합 버전 업로드에 실패했습니다.");
+      }
+
+      const updated = await res.json();
+      if (ctx.syncLocalSlug) {
+        await syncUpdatedHubSkillToLocal(ctx.syncLocalSlug, updated, mergedFiles);
+      }
+      state.editingHubSkillId = null;
+      state.activeSkillConflict = null;
+      closeModal("skillConflictModal");
+      if (ctx.sourceModal) closeModal(ctx.sourceModal);
+      showToast(`LLM 통합 완료! '${updated.title}'을 v${updated.version}로 업로드했습니다.`);
+      await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
+      renderDefaultSkills();
+      renderLocalSkills(relay.localSkills || []);
+    } catch (e) {
+      setSkillConflictError(e.message || "통합 버전 업로드 중 오류가 발생했습니다.");
+      ctx.busy = false;
+      setSkillConflictBusy(false);
+      return;
+    }
+    ctx.busy = false;
+    setSkillConflictBusy(false);
+  }
+
+  async function forceOverwriteSkillFromConflict() {
+    const ctx = state.activeSkillConflict;
+    if (!ctx || ctx.busy) return;
+    if (!confirm("Skill Hub에 먼저 올라온 변경 사항을 무시하고 내 버전으로 덮어쓸까요?")) return;
+    ctx.busy = true;
+    setSkillConflictError("");
+    setSkillConflictBusy(true, "덮어쓰는 중...");
+    try {
+      const putBody = { ...(ctx.localPayload || {}), force_overwrite: true };
+      const res = await fetch(`/api/skills/${ctx.skillId}`, {
+        method: "PUT",
+        headers: apiHeaders(),
+        body: JSON.stringify(putBody),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "덮어쓰기 실패");
+      }
+      const updated = await res.json();
+      if (ctx.syncLocalSlug) {
+        await syncUpdatedHubSkillToLocal(ctx.syncLocalSlug, updated, putBody.files);
+      }
+      state.editingHubSkillId = null;
+      state.activeSkillConflict = null;
+      closeModal("skillConflictModal");
+      if (ctx.sourceModal) closeModal(ctx.sourceModal);
+      showToast(`'${updated.title}'을 내 버전(v${updated.version})으로 덮어썼습니다.`);
+      await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
+      renderDefaultSkills();
+      renderLocalSkills(relay.localSkills || []);
+    } catch (e) {
+      setSkillConflictError(e.message || "덮어쓰기 중 오류가 발생했습니다.");
+    } finally {
+      ctx.busy = false;
+      setSkillConflictBusy(false);
     }
   }
 
@@ -9677,11 +10109,17 @@
     // Hub Edit Mode (PUT /api/skills/{id})
     if (state.editingHubSkillId) {
       const editId = state.editingHubSkillId;
+      const prevVer = state.editingHubSkillOrigVersion || "1.0";
+      const explicitVer =
+        state.editingHubSkillVersionTouched && version && normalizeVersionClient(version) !== prevVer
+          ? version
+          : undefined;
       const updateBody = {
         title,
         description,
         category,
-        version: version || undefined,
+        version: explicitVer,
+        base_version: prevVer,
         tags,
         content_md,
       };
@@ -9695,13 +10133,31 @@
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
+        if (res.status === 409 && err?.error_code === "SKILL_VERSION_CONFLICT") {
+          const curSlug = $("skSlug")?.value?.trim() || err?.hub_skill?.slug || "";
+          const localMatch = findLocalSkillMatch({ slug: curSlug, title });
+          openSkillConflictModal({
+            skillId: editId,
+            slug: curSlug,
+            localPayload: updateBody,
+            conflictData: err,
+            sourceModal: "skillModal",
+            syncLocalSlug: localMatch?.slug || "",
+          });
+          return;
+        }
         showToast(err.detail || "스킬 수정 실패", true);
         return;
       }
       const updated = await res.json();
+      const newVer = updated.version || prevVer;
       state.editingHubSkillId = null;
       closeModal("skillModal");
-      showToast(`'${updated.title || title}' 스킬을 v${updated.version || version || "1.1"}로 수정했습니다.`);
+      showToast(
+        newVer === prevVer
+          ? `'${updated.title || title}' 스킬 정보를 저장했습니다 (v${newVer} 유지).`
+          : `'${updated.title || title}' 스킬을 v${newVer}로 수정했습니다.`
+      );
       await Promise.all([loadHubSkills(), loadTop5(), loadHubCategories(), loadHubTags()]);
       return;
     }
@@ -9759,6 +10215,7 @@
           }
           setLocalSkillCategory(created.slug, created.category || category || "Default");
           setLocalSkillVersion(created.slug, createdVer);
+          setLocalSkillBaseVersion(created.slug, createdVer);
           await relay.saveLocalSkill(created.slug, created.content_md, localFilesPayload);
           renderDefaultSkills();
         } catch (e) {
@@ -9794,6 +10251,7 @@
         try {
           setLocalSkillCategory(safeSlug, category || "Default");
           setLocalSkillVersion(safeSlug, localVer);
+          setLocalSkillBaseVersion(safeSlug, localVer);
           await relay.saveLocalSkill(safeSlug, fullLocalMd, filesPayload);
           renderDefaultSkills();
           renderHubCards();
@@ -9873,13 +10331,16 @@
     btn.classList.remove("btn-primary", "btn-update-skill", "btn-installed-skill");
     if (hasUpdate) {
       btn.classList.add("btn-update-skill");
-      btn.textContent = `업데이트 (v${localVer} → v${hubVer})`;
+      btn.textContent = "업데이트";
+      btn.title = `로컬 v${localVer} → Hub v${hubVer} 업데이트`;
     } else if (existingLocal) {
       btn.classList.add("btn-installed-skill");
-      btn.textContent = `설치됨 (v${localVer})`;
+      btn.textContent = "설치됨";
+      btn.title = `최신 버전(v${localVer})이 설치되어 있습니다`;
     } else {
       btn.classList.add("btn-primary");
       btn.textContent = "내 PC에 받기";
+      btn.title = "";
     }
   }
 
@@ -9982,10 +10443,15 @@
       delBtn.classList.toggle("hidden", !showDel);
       delBtn.onclick = showDel ? () => deleteHubSkill(sk) : null;
     }
-    $("previewOpenGeditBtn").classList.add("hidden");
+    $("previewOpenGeditBtn").classList.toggle("hidden", !sk.isLocal);
     updatePreviewInstallButton(sk);
     $("previewUseInChatBtn").classList.toggle("hidden", !sk.isLocal && !sk.isDefault);
-    $("previewDownloadMdBtn").textContent = !sk.isLocal && !sk.isDefault && hasFiles ? ".zip 패키지 다운로드" : ".md 파일 다운로드";
+    const dlBtn = $("previewDownloadMdBtn");
+    if (dlBtn) {
+      dlBtn.classList.toggle("hidden", Boolean(sk.isLocal));
+      dlBtn.textContent = !sk.isLocal && !sk.isDefault && hasFiles ? ".zip 패키지 다운로드" : ".md 파일 다운로드";
+    }
+    sk.currentPreviewFilePath = "";
     if (!sk.isLocal && !sk.isDefault && sk.id) {
       loadPreviewRelatedSkills(sk.id);
     } else {
@@ -10014,6 +10480,7 @@
         mainBtn.textContent = "SKILL.md";
         mainBtn.onclick = () => {
           setActiveChip(mainBtn);
+          sk.currentPreviewFilePath = "";
           $("previewContent").textContent = sk.content_md || "";
         };
         bar.appendChild(mainBtn);
@@ -10026,6 +10493,7 @@
           btn.textContent = `${f.path}${sz}`;
           btn.onclick = async () => {
             setActiveChip(btn);
+            sk.currentPreviewFilePath = f.path;
             $("previewContent").textContent = "불러오는 중...";
             try {
               if (sk.isDefault) {
@@ -10083,8 +10551,10 @@
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${name}`));
     if (name === "hub") {
       loadHubSkills();
+      loadTop5();
       loadHubCategories();
       loadHubTags();
+      resetHubShowcaseFlipTimer();
     }
   }
 
@@ -10178,6 +10648,12 @@
       showToast(`종료된 Job ${removedCount}건을 목록에서 제거했습니다.`);
     };
   }
+  const conflictPreviewBtn = $("skillConflictPreviewMergeBtn");
+  if (conflictPreviewBtn) conflictPreviewBtn.onclick = runSkillConflictMergePreview;
+  const conflictPublishBtn = $("skillConflictAutoMergePublishBtn");
+  if (conflictPublishBtn) conflictPublishBtn.onclick = publishMergedSkillFromConflict;
+  const conflictForceBtn = $("skillConflictForceBtn");
+  if (conflictForceBtn) conflictForceBtn.onclick = forceOverwriteSkillFromConflict;
   $("addHspiceJobForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const jid = $("addHspiceJobInput").value.trim();
@@ -10323,12 +10799,16 @@
   $("openSkillPopupBtn").onclick = () => {
     openModal("skillPopupModal");
     loadDefaultSkills();
-    loadTop5();
     if (relay.connected) {
-      relay.refreshLocalSkills().then(() => hydrateLocalSkillCategories()).catch(() => {});
+      relay.refreshLocalSkills().then(() => hydrateLocalSkillCategories({ force: true })).catch(() => {});
     }
   };
-  $("refreshDefaultSkillsBtn").onclick = () => loadDefaultSkills("1");
+  $("refreshDefaultSkillsBtn").onclick = () => {
+    loadDefaultSkills("1");
+    if (relay.connected) {
+      relay.refreshLocalSkills().then(() => hydrateLocalSkillCategories({ force: true })).catch(() => {});
+    }
+  };
   $("toggleAllSkillCatsBtn").onclick = toggleAllSkillCategories;
   $("defaultSkillSearchInput").addEventListener("input", (e) => {
     state.defaultSkillSearch = e.target.value;
@@ -10619,8 +11099,68 @@
     }
   });
 
-  $("refreshLocalSkillsBtn").onclick = () => relay.connected && relay.refreshLocalSkills();
-  $("refreshTop5Btn").onclick = loadTop5;
+  if ($("refreshLocalSkillsBtn")) {
+    $("refreshLocalSkillsBtn").onclick = () => relay.connected && relay.refreshLocalSkills();
+  }
+  if ($("refreshTop5Btn")) {
+    $("refreshTop5Btn").onclick = loadTop5;
+  }
+
+  // Skill Hub Top 5 Skills <-> Top 5 Contributors 1-minute auto/manual flip
+  const HUB_SHOWCASE_FLIP_MS = 60000;
+  let hubShowcaseMode = "skills";
+  let hubShowcaseTimer = null;
+
+  function setHubShowcaseView(mode, { animate = true, resetTimer = false } = {}) {
+    const nextMode = mode === "contributors" ? "contributors" : "skills";
+    hubShowcaseMode = nextMode;
+    document.querySelectorAll(".hub-showcase-tab").forEach((tab) => {
+      const isOn = tab.dataset.showcase === nextMode;
+      tab.classList.toggle("active", isOn);
+      tab.setAttribute("aria-selected", isOn ? "true" : "false");
+    });
+    const skillsPanel = $("top5List");
+    const contribPanel = $("top5ContributorsList");
+    if (skillsPanel) skillsPanel.classList.toggle("hidden", nextMode !== "skills");
+    if (contribPanel) contribPanel.classList.toggle("hidden", nextMode !== "contributors");
+    const bodyEl = $("hubShowcaseBody");
+    if (bodyEl && animate) {
+      bodyEl.classList.remove("is-flipping");
+      void bodyEl.offsetWidth;
+      bodyEl.classList.add("is-flipping");
+    }
+    if (resetTimer) {
+      resetHubShowcaseFlipTimer();
+    }
+  }
+
+  function resetHubShowcaseFlipTimer() {
+    if (hubShowcaseTimer) clearInterval(hubShowcaseTimer);
+    hubShowcaseTimer = setInterval(() => {
+      if (document.hidden) return;
+      const hubTab = $("tab-hub");
+      if (!hubTab || !hubTab.classList.contains("active")) return;
+      const card = $("hubShowcaseCard");
+      if (card && card.matches(":hover")) return;
+      setHubShowcaseView(hubShowcaseMode === "skills" ? "contributors" : "skills", { animate: true });
+    }, HUB_SHOWCASE_FLIP_MS);
+  }
+
+  document.querySelectorAll(".hub-showcase-tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      setHubShowcaseView(tab.dataset.showcase, { animate: true, resetTimer: true });
+    });
+  });
+  const hubShowcaseFlipBtn = $("hubShowcaseFlipBtn");
+  if (hubShowcaseFlipBtn) {
+    hubShowcaseFlipBtn.addEventListener("click", () => {
+      setHubShowcaseView(hubShowcaseMode === "skills" ? "contributors" : "skills", {
+        animate: true,
+        resetTimer: true,
+      });
+    });
+  }
+  resetHubShowcaseFlipTimer();
 
   // Hub search & segmented sort
   const HUB_USAGE_TIPS = {
@@ -10743,8 +11283,11 @@
 
   $("previewOpenGeditBtn").onclick = () => {
     const sk = state.previewSkill;
-    if (sk && sk.isWorkspaceFile && sk.relPath) {
+    if (!sk) return;
+    if (sk.isWorkspaceFile && sk.relPath) {
       openWorkspaceFileInGedit(sk.relPath);
+    } else if (sk.isLocal && sk.slug) {
+      openLocalSkillInGedit(sk.slug, sk.currentPreviewFilePath || "");
     }
   };
   $("previewDownloadMdBtn").onclick = () => {
@@ -10946,6 +11489,7 @@
     loadTrackedSchedulerJobs();
     loadLocalSkillCategories();
     loadLocalSkillVersions();
+    loadLocalSkillBaseVersions();
     const activeWs = getActiveWorkspace();
     const activeSess = getActiveSession();
     if (activeWs && activeSess) {

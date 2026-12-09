@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from server.config import Settings
@@ -207,9 +207,22 @@ class SkillUpdateRequest(BaseModel):
     content_md: str = Field(..., min_length=1)
     category: Optional[str] = "Default"
     version: Optional[str] = None
+    base_version: Optional[str] = Field(default=None, max_length=24)
+    force_overwrite: bool = False
     tags: List[str] = Field(default_factory=list)
     co_authors: Optional[List[str]] = None
     files: Optional[List[SkillFileInput]] = None
+
+
+class SkillMergeRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    description: str = Field(default="", max_length=1000)
+    content_md: str = Field(..., min_length=1)
+    category: Optional[str] = None
+    tags: List[str] = Field(default_factory=list)
+    files: Optional[List[SkillFileInput]] = None
+    base_version: Optional[str] = Field(default=None, max_length=24)
+    model: Optional[str] = None
 
 
 class LikeRequest(BaseModel):
@@ -465,7 +478,8 @@ def get_top5_skills(
     settings = _get_settings(request)
     items = db.get_top5(user_id=x_agent_user, knox_id=x_knox_id)
     _annotate_permissions(items, settings, x_agent_user, x_knox_id)
-    return {"items": items}
+    contributors = db.get_top_contributors(limit=5)
+    return {"items": items, "contributors": contributors}
 
 
 @router.get("/tags")
@@ -726,8 +740,29 @@ def update_skill(
     tags = [str(t).strip()[:32] for t in raw_tags if str(t).strip()][: settings.skill_max_tags]
     category = normalize_category(payload.category or meta.get("category") or existing.get("category") or "Default")
     existing_ver = normalize_version(existing.get("version") or "1.0")
+    if not payload.force_overwrite and payload.base_version and payload.base_version.strip():
+        base_ver = normalize_version(payload.base_version)
+        if base_ver != existing_ver:
+            updated_by = (existing.get("updated_by") or existing.get("author") or "").strip()
+            actor_txt = f"@{updated_by}님이 " if updated_by else ""
+            hub_snapshot = dict(existing)
+            hub_snapshot["can_delete"] = is_owner_or_admin
+            hub_snapshot["can_edit"] = True
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error_code": "SKILL_VERSION_CONFLICT",
+                    "detail": (
+                        f"버전 충돌 감지: 작업 기준 버전(v{base_ver}) 이후 "
+                        f"{actor_txt}Skill Hub 스킬을 v{existing_ver}로 먼저 업데이트했습니다."
+                    ),
+                    "base_version": base_ver,
+                    "hub_version": existing_ver,
+                    "updated_by": updated_by,
+                    "hub_skill": hub_snapshot,
+                },
+            )
     req_ver = normalize_version(payload.version) if payload.version and payload.version.strip() else ""
-    next_version = req_ver if (req_ver and req_ver != existing_ver) else bump_version(existing_ver)
 
     if payload.co_authors is not None and is_owner_or_admin:
         next_co_authors = normalize_co_authors(
@@ -740,11 +775,47 @@ def update_skill(
         next_co_authors = list(existing.get("co_authors") or [])
         co_authors_to_save = None
 
+    clean_title = payload.title.strip()
+    clean_desc = payload.description.strip()
     masked_body = mask_sensitive_paths(body if meta else payload.content_md)
+    existing_meta, existing_body_raw = parse_frontmatter(existing.get("content_md") or "")
+    existing_body = mask_sensitive_paths(
+        existing_body_raw if existing_meta else (existing.get("content_md") or "")
+    )
+    existing_files_raw = db.get_skill_files_raw(skill_id)
+    if payload.files is not None:
+        validated_files = _prepare_validated_files(payload.files, settings)
+        scan_files = validated_files
+        files_changed = (
+            [(f["path"], bytes(f["content"])) for f in validated_files]
+            != [(f["path"], bytes(f["content"])) for f in existing_files_raw]
+        )
+    else:
+        validated_files = None
+        scan_files = existing_files_raw
+        files_changed = False
+
+    existing_cat = normalize_category(existing.get("category") or "Default")
+    existing_tags = [str(t).strip().lower() for t in (existing.get("tags") or []) if str(t).strip()]
+    substantive_changed = (
+        clean_title != (existing.get("title") or "").strip()
+        or clean_desc != (existing.get("description") or "").strip()
+        or category.lower() != existing_cat.lower()
+        or [t.lower() for t in tags] != existing_tags
+        or masked_body.strip() != existing_body.strip()
+        or files_changed
+    )
+    if req_ver and req_ver != existing_ver:
+        next_version = req_ver
+    elif substantive_changed:
+        next_version = bump_version(existing_ver)
+    else:
+        next_version = existing_ver
+
     full_md = build_skill_md(
         slug=existing["slug"],
-        title=payload.title.strip(),
-        description=payload.description.strip(),
+        title=clean_title,
+        description=clean_desc,
         category=category,
         tags=tags,
         author=existing["author"],
@@ -752,13 +823,6 @@ def update_skill(
         body=masked_body,
         version=next_version,
     )
-
-    if payload.files is not None:
-        validated_files = _prepare_validated_files(payload.files, settings)
-        scan_files = validated_files
-    else:
-        validated_files = None
-        scan_files = db.get_skill_files_raw(skill_id)
 
     block_reasons, security_warnings = scan_skill_content(full_md, scan_files)
     if block_reasons:
@@ -789,6 +853,262 @@ def update_skill(
     updated["can_delete"] = _can_delete_skill(updated, settings, os_user)
     updated["can_edit"] = _can_edit_skill(updated, settings, os_user)
     return updated
+
+
+@router.post("/{skill_id}/merge")
+async def merge_conflicting_skill_versions(
+    request: Request,
+    skill_id: int,
+    payload: SkillMergeRequest,
+    x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Use LLM to intelligently combine the latest Hub version and a conflicting local/edited version."""
+    os_user = _clean_optional_identity(x_agent_user)
+    if not os_user:
+        raise HTTPException(
+            status_code=401,
+            detail="스킬 병합은 로컬 에이전트 연결(OS whoami 확인) 후 작성자, 공동 저자 또는 관리자만 가능합니다.",
+        )
+    db = _get_db(request)
+    settings = _get_settings(request)
+    llm = _get_llm(request)
+    existing = db.get_skill(skill_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
+    if not _can_edit_skill(existing, settings, os_user):
+        raise HTTPException(
+            status_code=403,
+            detail="작성자 본인, 등록된 공동 저자 또는 Skill Hub 관리자(whoami)만 이 스킬을 병합·수정할 수 있습니다.",
+        )
+    if len(payload.content_md.encode("utf-8")) > settings.skill_content_max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"SKILL.md 본문 크기가 제한({_format_mb(settings.skill_content_max_bytes)})을 초과했습니다.",
+        )
+
+    hub_ver = normalize_version(existing.get("version") or "1.0")
+    base_ver = normalize_version(payload.base_version) if payload.base_version and payload.base_version.strip() else hub_ver
+    next_ver = bump_version(hub_ver)
+    updated_by = (existing.get("updated_by") or existing.get("author") or "").strip()
+
+    hub_meta, hub_body_raw = parse_frontmatter(existing.get("content_md") or "")
+    hub_body = mask_sensitive_paths(hub_body_raw if hub_meta else (existing.get("content_md") or ""))
+    loc_meta, loc_body_raw = parse_frontmatter(payload.content_md)
+    loc_body = mask_sensitive_paths(loc_body_raw if loc_meta else payload.content_md)
+
+    hub_title = (existing.get("title") or "").strip()
+    loc_title = (payload.title or loc_meta.get("title") or hub_title).strip()
+    hub_desc = (existing.get("description") or "").strip()
+    loc_desc = (payload.description or loc_meta.get("description") or hub_desc).strip()
+    merged_category = normalize_category(payload.category or loc_meta.get("category") or existing.get("category") or "Default")
+
+    seen_tags = set()
+    merged_tags: List[str] = []
+    for raw_t in list(existing.get("tags") or []) + list(payload.tags or loc_meta.get("tags") or []):
+        ts = str(raw_t).strip()[:32]
+        if ts and ts.lower() not in seen_tags:
+            seen_tags.add(ts.lower())
+            merged_tags.append(ts)
+    merged_tags = merged_tags[: settings.skill_max_tags]
+
+    extra_headers = _llm_extra_headers(llm, x_knox_id)
+    merge_sys_prompt = (
+        "당신은 공동 저자들이 동시에 수정한 두 버전의 엔지니어링 SKILL.md 문서를 하나로 통합(Merge)하는 전문 편집기입니다.\n"
+        "규칙:\n"
+        "1. [Skill Hub 최신 버전]과 [내 로컬/수정 버전] 양쪽에 추가·보완된 핵심 절차, 명령어, 파라미터/옵션, 주의사항, 예외 처리를 누락 없이 모두 보존해 자연스럽게 통합하세요.\n"
+        "2. 동일한 항목이 서로 다르게 수정된 경우 문맥상 더 정확하고 구체적인 내용을 반영하되, 조건별로 둘 다 유효하면 조건을 구분해 모두 병기하세요.\n"
+        "3. 문서 구조(제목, 단계, 코드 블록)는 깔끔하고 일관되게 정리하고 중복 문장은 제거하세요.\n"
+        "4. 응답 형식은 반드시 아래 순서를 정확히 지키세요 (코드 펜스로 전체를 감싸지 마세요):\n"
+        "MERGE_SUMMARY: (두 버전의 어떤 변경사항들이 어떻게 통합되었는지 1~2문장 한국어 요약)\n"
+        "TITLE: (통합된 스킬 제목)\n"
+        "DESCRIPTION: (통합된 1줄 설명)\n"
+        "---BODY---\n"
+        "(YAML frontmatter를 제외한 순수 마크다운 본문 전체)"
+    )
+    merge_user_prompt = (
+        f"## 1. Skill Hub 최신 버전 (v{hub_ver}, 최근 수정자: @{updated_by or existing.get('author', 'unknown')})\n"
+        f"- 제목: {hub_title}\n"
+        f"- 설명: {hub_desc}\n"
+        f"- 본문:\n{hub_body}\n\n"
+        f"## 2. 내 로컬/수정 버전 (작업 기준 v{base_ver}, 수정자: @{os_user})\n"
+        f"- 제목: {loc_title}\n"
+        f"- 설명: {loc_desc}\n"
+        f"- 본문:\n{loc_body}\n"
+    )
+
+    try:
+        llm_msg = await llm.chat_completion(
+            messages=[
+                {"role": "system", "content": merge_sys_prompt},
+                {"role": "user", "content": merge_user_prompt},
+            ],
+            temperature=0.15,
+            model_id=payload.model or None,
+            extra_headers=extra_headers,
+        )
+    except LLMClientError as exc:
+        raise HTTPException(status_code=502, detail=f"LLM 병합 호출 실패: {exc}") from exc
+
+    raw_out = (llm_msg.get("content") or "").strip()
+    raw_out = re.sub(r"^```(?:markdown|md)?\s*\n", "", raw_out)
+    raw_out = re.sub(r"\n```\s*$", "", raw_out)
+
+    merge_summary = f"Hub 최신 버전(v{hub_ver})과 내 수정본(기준 v{base_ver})의 변경 사항을 통합했습니다."
+    merged_title = loc_title or hub_title
+    merged_desc = loc_desc or hub_desc
+    merged_body_raw = raw_out
+
+    if "---BODY---" in raw_out:
+        header_part, body_part = raw_out.split("---BODY---", 1)
+        merged_body_raw = body_part.strip()
+        for line in header_part.splitlines():
+            s = line.strip()
+            if s.upper().startswith("MERGE_SUMMARY:"):
+                val = s.split(":", 1)[1].strip()
+                if val:
+                    merge_summary = val
+            elif s.upper().startswith("TITLE:"):
+                val = s.split(":", 1)[1].strip()
+                if val:
+                    merged_title = val[:200]
+            elif s.upper().startswith("DESCRIPTION:"):
+                val = s.split(":", 1)[1].strip()
+                if val:
+                    merged_desc = val[:1000]
+    else:
+        lines_out = raw_out.splitlines()
+        while lines_out and lines_out[0].strip().upper().startswith(("MERGE_SUMMARY:", "TITLE:", "DESCRIPTION:")):
+            s = lines_out.pop(0).strip()
+            if s.upper().startswith("MERGE_SUMMARY:"):
+                merge_summary = s.split(":", 1)[1].strip() or merge_summary
+            elif s.upper().startswith("TITLE:"):
+                merged_title = (s.split(":", 1)[1].strip() or merged_title)[:200]
+            elif s.upper().startswith("DESCRIPTION:"):
+                merged_desc = (s.split(":", 1)[1].strip() or merged_desc)[:1000]
+        merged_body_raw = "\n".join(lines_out).strip()
+
+    # Strip accidental YAML frontmatter if LLM still emitted one inside body
+    parsed_fm, stripped_body = parse_frontmatter(merged_body_raw)
+    if parsed_fm:
+        merged_body_raw = stripped_body
+        if parsed_fm.get("title") and merged_title == (loc_title or hub_title):
+            merged_title = str(parsed_fm["title"]).strip()[:200]
+        if parsed_fm.get("description") and merged_desc == (loc_desc or hub_desc):
+            merged_desc = str(parsed_fm["description"]).strip()[:1000]
+
+    merged_body = mask_sensitive_paths(merged_body_raw or loc_body or hub_body)
+
+    # Companion files merge when local files were provided
+    merged_files_out: Optional[List[Dict[str, Any]]] = None
+    file_notes: List[str] = []
+    if payload.files is not None:
+        loc_validated = _prepare_validated_files(payload.files, settings)
+        hub_files_raw = db.get_skill_files_raw(skill_id)
+        hub_by_path = {f["path"]: f for f in hub_files_raw}
+        loc_by_path = {f["path"]: f for f in loc_validated}
+        all_paths = list(dict.fromkeys(list(hub_by_path.keys()) + list(loc_by_path.keys())))
+        combined_raw: List[Dict[str, Any]] = []
+        text_merges_used = 0
+
+        for rel_path in all_paths:
+            hf = hub_by_path.get(rel_path)
+            lf = loc_by_path.get(rel_path)
+            if hf and not lf:
+                combined_raw.append(hf)
+                file_notes.append(f"부속 파일 '{rel_path}'(Hub 유지)")
+            elif lf and not hf:
+                combined_raw.append(lf)
+                file_notes.append(f"부속 파일 '{rel_path}'(로컬 추가)")
+            elif hf and lf:
+                h_bytes = bytes(hf["content"])
+                l_bytes = bytes(lf["content"])
+                if h_bytes == l_bytes:
+                    combined_raw.append(lf)
+                elif (
+                    hf.get("is_text", True)
+                    and lf.get("is_text", True)
+                    and len(h_bytes) <= 12000
+                    and len(l_bytes) <= 12000
+                    and text_merges_used < 3
+                ):
+                    text_merges_used += 1
+                    try:
+                        f_msg = await llm.chat_completion(
+                            messages=[
+                                {
+                                    "role": "system",
+                                    "content": (
+                                        f"두 버전의 부속 파일({rel_path}) 변경 사항을 누락 없이 통합한 최종 파일 원문만 출력하세요. "
+                                        "설명이나 마크다운 코드 펜스(```) 없이 순수 파일 내용만 출력하세요."
+                                    ),
+                                },
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"[Hub v{hub_ver} — {rel_path}]\n{h_bytes.decode('utf-8', errors='replace')}\n\n"
+                                        f"[Local — {rel_path}]\n{l_bytes.decode('utf-8', errors='replace')}"
+                                    ),
+                                },
+                            ],
+                            temperature=0.1,
+                            model_id=payload.model or None,
+                            extra_headers=extra_headers,
+                        )
+                        merged_f_txt = (f_msg.get("content") or "").strip()
+                        merged_f_txt = re.sub(r"^```[A-Za-z0-9_+-]*\s*\n", "", merged_f_txt)
+                        merged_f_txt = re.sub(r"\n```\s*$", "", merged_f_txt)
+                        m_bytes = (merged_f_txt + "\n").encode("utf-8") if merged_f_txt else l_bytes
+                        combined_raw.append({"path": rel_path, "content": m_bytes, "is_text": True})
+                        file_notes.append(f"부속 파일 '{rel_path}'(LLM 병합)")
+                    except LLMClientError:
+                        combined_raw.append(lf)
+                        file_notes.append(f"부속 파일 '{rel_path}'(로컬 기준 반영)")
+                else:
+                    combined_raw.append(lf)
+                    file_notes.append(f"부속 파일 '{rel_path}'(로컬 기준 반영)")
+
+        merged_files_out = [
+            {
+                "path": f["path"],
+                "size": len(bytes(f["content"])),
+                "is_text": bool(f.get("is_text", True)),
+                "content_b64": base64.b64encode(bytes(f["content"])).decode("ascii"),
+            }
+            for f in combined_raw
+        ]
+
+    if file_notes:
+        merge_summary = f"{merge_summary} ({', '.join(file_notes[:4])})"
+
+    co_authors = list(existing.get("co_authors") or [])
+    full_md = build_skill_md(
+        slug=existing["slug"],
+        title=merged_title,
+        description=merged_desc,
+        category=merged_category,
+        tags=merged_tags,
+        author=existing["author"],
+        co_authors=co_authors,
+        body=merged_body,
+        version=next_ver,
+    )
+    return {
+        "skill_id": skill_id,
+        "slug": existing["slug"],
+        "base_version": base_ver,
+        "hub_version": hub_ver,
+        "next_version": next_ver,
+        "updated_by": updated_by,
+        "title": merged_title,
+        "description": merged_desc,
+        "category": merged_category,
+        "tags": merged_tags,
+        "co_authors": co_authors,
+        "content_md": full_md,
+        "merge_summary": merge_summary,
+        "files": merged_files_out,
+    }
 
 
 @router.delete("/{skill_id}")

@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS skills (
     author            TEXT NOT NULL,
     author_os_user    TEXT NOT NULL DEFAULT '',
     author_knox_id    TEXT NOT NULL DEFAULT '',
+    updated_by        TEXT NOT NULL DEFAULT '',
     co_authors        TEXT NOT NULL DEFAULT '[]',
     security_warnings TEXT NOT NULL DEFAULT '[]',
     like_count        INTEGER NOT NULL DEFAULT 0,
@@ -428,6 +429,7 @@ class SkillDB:
                 ("version", "TEXT NOT NULL DEFAULT '1.0'"),
                 ("author_os_user", "TEXT NOT NULL DEFAULT ''"),
                 ("author_knox_id", "TEXT NOT NULL DEFAULT ''"),
+                ("updated_by", "TEXT NOT NULL DEFAULT ''"),
                 ("co_authors", "TEXT NOT NULL DEFAULT '[]'"),
                 ("security_warnings", "TEXT NOT NULL DEFAULT '[]'"),
                 ("use_count", "INTEGER NOT NULL DEFAULT 0"),
@@ -507,6 +509,7 @@ class SkillDB:
             "author": row["author"],
             "author_os_user": row["author_os_user"] if "author_os_user" in keys else "",
             "author_knox_id": row["author_knox_id"] if "author_knox_id" in keys else "",
+            "updated_by": (row["updated_by"] if "updated_by" in keys and row["updated_by"] else row["author"]),
             "co_authors": co_authors,
             "security_warnings": warnings,
             "like_count": row["like_count"],
@@ -634,13 +637,14 @@ class SkillDB:
                     candidate = f"{prefixed}-{suffix}"
                     suffix += 1
 
+            initial_updated_by = (author_os_user or author or "").strip()
             cur = conn.execute(
                 """
                 INSERT INTO skills (
                     slug, title, description, content_md, category, version, tags,
-                    author, author_os_user, author_knox_id, co_authors, security_warnings
+                    author, author_os_user, author_knox_id, updated_by, co_authors, security_warnings
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     candidate,
@@ -653,6 +657,7 @@ class SkillDB:
                     author.strip(),
                     (author_os_user or "").strip(),
                     (author_knox_id or "").strip(),
+                    initial_updated_by,
                     co_authors_json,
                     warn_json,
                 ),
@@ -737,7 +742,7 @@ class SkillDB:
                 )
 
             existing_ver = normalize_version(existing["version"]) if "version" in existing.keys() else "1.0"
-            if version and normalize_version(version) != existing_ver:
+            if version is not None and str(version).strip():
                 next_ver = normalize_version(version)
             else:
                 next_ver = bump_version(existing_ver)
@@ -752,6 +757,7 @@ class SkillDB:
             else:
                 co_authors_json = existing["co_authors"] if "co_authors" in existing.keys() else "[]"
 
+            editor_id = (user_id or knox_id or existing["author"] or "").strip()
             conn.execute(
                 """
                 UPDATE skills
@@ -761,6 +767,7 @@ class SkillDB:
                     category = ?,
                     version = ?,
                     tags = ?,
+                    updated_by = ?,
                     co_authors = ?,
                     security_warnings = ?,
                     updated_at = CURRENT_TIMESTAMP
@@ -773,6 +780,7 @@ class SkillDB:
                     clean_category,
                     next_ver,
                     tags_json,
+                    editor_id,
                     co_authors_json,
                     warn_json,
                     skill_id,
@@ -1008,6 +1016,62 @@ class SkillDB:
         knox_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         return self.list_skills(sort="popular", limit=5, user_id=user_id, knox_id=knox_id)
+
+    def get_top_contributors(self, limit: int = 5) -> List[Dict[str, Any]]:
+        """Return top Skill Hub contributors ranked by (skill_count, total_likes, total_uses)."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT author, author_os_user, co_authors, like_count, COALESCE(use_count, 0) AS use_count FROM skills"
+            ).fetchall()
+
+        stats: Dict[str, Dict[str, Any]] = {}
+
+        def _credit(raw_name: str, *, is_co: bool, likes: int, uses: int) -> None:
+            clean = (raw_name or "").strip().lstrip("@")
+            if not clean:
+                return
+            key = clean.lower()
+            entry = stats.get(key)
+            if entry is None:
+                entry = {
+                    "author": clean,
+                    "skill_count": 0,
+                    "authored_count": 0,
+                    "co_authored_count": 0,
+                    "total_likes": 0,
+                    "total_uses": 0,
+                }
+                stats[key] = entry
+            entry["skill_count"] += 1
+            if is_co:
+                entry["co_authored_count"] += 1
+            else:
+                entry["authored_count"] += 1
+            entry["total_likes"] += likes
+            entry["total_uses"] += uses
+
+        for r in rows:
+            primary = (r["author"] or r["author_os_user"] or "").strip()
+            os_author = (r["author_os_user"] or "").strip().lower()
+            likes = int(r["like_count"] or 0)
+            uses = int(r["use_count"] or 0)
+            credited = set()
+            if primary:
+                _credit(primary, is_co=False, likes=likes, uses=uses)
+                credited.add(primary.lower())
+            if os_author:
+                credited.add(os_author)
+            for co in self._parse_tags(r["co_authors"]):
+                co_clean = co.strip().lstrip("@")
+                if co_clean and co_clean.lower() not in credited:
+                    credited.add(co_clean.lower())
+                    _credit(co_clean, is_co=True, likes=likes, uses=uses)
+
+        ranked = sorted(
+            stats.values(),
+            key=lambda x: (-x["skill_count"], -x["total_likes"], -x["total_uses"], x["author"].lower()),
+        )
+        return ranked[: max(1, int(limit))]
 
     def record_skill_use(self, skill_id: int) -> Optional[int]:
         """Increment use_count and touch last_used_at when a Hub skill is actually loaded or installed."""

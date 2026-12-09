@@ -1088,6 +1088,8 @@ class HarnessRelay {
         queue: entry.queue || prev.queue || "",
         exec_host: (entry.exec_host && entry.exec_host !== "-" ? entry.exec_host : prev.exec_host) || "",
         name: entry.name || prev.name || "",
+        submit_time: entry.submit_time || prev.submit_time || "",
+        submit_time_raw: entry.submit_time_raw || prev.submit_time_raw || "",
       });
     };
 
@@ -1129,15 +1131,41 @@ class HarnessRelay {
       const execHost = colMap && colMap.execHost >= 0 && tokens[colMap.execHost] ? tokens[colMap.execHost] : "";
 
       let name = "";
+      let submitTime = "";
+      let submitTimeRaw = "";
+      const extractHHMM = (tok) => {
+        const m = String(tok || "").match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+        if (!m) return "";
+        return `${m[1].padStart(2, "0")}:${m[2]}`;
+      };
       if (colMap && colMap.name >= 0 && colMap.name < tokens.length) {
         let endIdx = tokens.length;
-        // Strip trailing LSF SUBMIT_TIME (e.g., "Dec 7 13:50" or "2026-12-07 13:50:00")
+        // Strip & capture trailing LSF SUBMIT_TIME (e.g., "Dec 7 13:50", "2026-12-07 13:50:00", "12/07 13:50")
         if (endIdx >= colMap.name + 3 && MONTH_RE.test(tokens[endIdx - 3]) && /^\d{1,2}$/.test(tokens[endIdx - 2]) && /^\d{1,2}:\d{2}/.test(tokens[endIdx - 1])) {
+          submitTime = extractHHMM(tokens[endIdx - 1]);
+          submitTimeRaw = tokens.slice(endIdx - 3, endIdx).join(" ");
           endIdx -= 3;
-        } else if (endIdx >= colMap.name + 2 && /^\d{4}-\d{2}-\d{2}$/.test(tokens[endIdx - 2]) && /^\d{1,2}:\d{2}/.test(tokens[endIdx - 1])) {
+        } else if (endIdx >= colMap.name + 2 && /^(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2})$/.test(tokens[endIdx - 2]) && /^\d{1,2}:\d{2}/.test(tokens[endIdx - 1])) {
+          submitTime = extractHHMM(tokens[endIdx - 1]);
+          submitTimeRaw = tokens.slice(endIdx - 2, endIdx).join(" ");
           endIdx -= 2;
+        } else if (endIdx >= colMap.name + 1 && /^\d{1,2}:\d{2}(?::\d{2})?$/.test(tokens[endIdx - 1])) {
+          submitTime = extractHHMM(tokens[endIdx - 1]);
+          submitTimeRaw = tokens[endIdx - 1];
+          endIdx -= 1;
         }
         name = tokens.slice(colMap.name, endIdx).join(" ").trim();
+      }
+      if (!submitTime) {
+        // Fallback: find trailing HH:MM anywhere near end of line (e.g., jjobs custom column order)
+        for (let ti = tokens.length - 1; ti >= Math.max(0, tokens.length - 4); ti--) {
+          const hhmm = extractHHMM(tokens[ti]);
+          if (hhmm) {
+            submitTime = hhmm;
+            submitTimeRaw = tokens[ti];
+            break;
+          }
+        }
       }
 
       upsertJob({
@@ -1148,6 +1176,8 @@ class HarnessRelay {
         queue: queue === "-" ? "" : queue,
         exec_host: execHost === "-" ? "" : execHost,
         name,
+        submit_time: submitTime,
+        submit_time_raw: submitTimeRaw,
         raw_line: line,
         source: "scheduler",
       });

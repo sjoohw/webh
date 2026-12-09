@@ -2805,6 +2805,7 @@
       run_directory: meta.run_directory || prev.run_directory || "",
       name: meta.name || prev.name || "",
       command: meta.command || prev.command || "",
+      submit_time: meta.submit_time || prev.submit_time || "",
       manual: Boolean(meta.manual || prev.manual),
       added_at: prev.added_at || Date.now(),
     };
@@ -2831,13 +2832,19 @@
     return /^(DONE|COMP|COMPLETED|SUCC|SUCCEEDED|OK|PASS|FINISH|FINISHED)$/i.test(String(raw || "").trim());
   }
 
-  function pruneCompletedJobs(jobsList) {
+  function isJobTerminalStatus(raw) {
+    return /^(DONE|COMP|COMPLETED|SUCC|SUCCEEDED|OK|PASS|FINISH|FINISHED|EXIT|FAIL|FAILED|ERR|ERROR|KILL|KILLED|ABORT|ABORTED|CANC|CANCELLED|NOT_FOUND)$/i.test(
+      String(raw || "").trim()
+    );
+  }
+
+  function pruneJobsByPredicate(jobsList, predicate) {
     const list = Array.isArray(jobsList) ? jobsList : [];
     const kept = [];
-    let prunedAny = false;
+    let removedCount = 0;
     for (const job of list) {
-      if (isJobCompletedStatus(job?.status)) {
-        prunedAny = true;
+      if (predicate(job)) {
+        removedCount += 1;
         const jid = String(job.job_id || "").trim();
         if (jid) {
           if (state.watchedNotifyJobIds.delete(jid)) saveWatchedJobAlerts();
@@ -2860,8 +2867,49 @@
       }
       kept.push(job);
     }
-    if (prunedAny) saveTrackedSchedulerJobs();
-    return kept;
+    if (removedCount > 0) saveTrackedSchedulerJobs();
+    return { kept, removedCount };
+  }
+
+  function pruneCompletedJobs(jobsList) {
+    return pruneJobsByPredicate(jobsList, (job) => isJobCompletedStatus(job?.status)).kept;
+  }
+
+  function formatJobSubmitHHMM(job) {
+    const direct = String(job?.submit_time || "").trim();
+    if (/^\d{1,2}:\d{2}$/.test(direct)) {
+      const [h, m] = direct.split(":");
+      return `${h.padStart(2, "0")}:${m}`;
+    }
+    const candidates = [
+      job?.submitted_at,
+      job?.submit_ts,
+      job?.created_at,
+      job?.started_at,
+      job?.added_at,
+      state.trackedSchedulerJobs?.[String(job?.job_id || "")]?.submit_time,
+      state.trackedSchedulerJobs?.[String(job?.job_id || "")]?.added_at,
+    ];
+    for (const raw of candidates) {
+      if (raw === null || raw === undefined || raw === "") continue;
+      if (typeof raw === "string") {
+        const s = raw.trim();
+        const hm = s.match(/(?:^|\s|T)(\d{1,2}):(\d{2})(?::\d{2})?(?:$|[^\d])/);
+        if (hm) return `${hm[1].padStart(2, "0")}:${hm[2]}`;
+        const parsed = Date.parse(s);
+        if (!Number.isNaN(parsed)) {
+          const d = new Date(parsed);
+          return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+        }
+      } else if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+        const ms = raw < 1e12 ? raw * 1000 : raw;
+        const d = new Date(ms);
+        if (!Number.isNaN(d.getTime())) {
+          return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+        }
+      }
+    }
+    return "";
   }
 
   function stripPathForFilename(raw) {
@@ -3071,6 +3119,7 @@
       const isArmed = state.watchedNotifyJobIds.has(jidStr);
       const isTerminal = /^(DONE|COMP|SUCC|FINISH|EXIT|FAIL|ERR|KILL|ABORT|CANC)/i.test(String(mainStatus));
       const { processName, inputFile } = extractJobProcessAndInput(job);
+      const submitHHMM = formatJobSubmitHHMM(job);
 
       const tooltipLines = [
         `Job ID: ${jidStr}`,
@@ -3078,6 +3127,7 @@
         `Process: ${processName}`,
         `Input: ${inputFile}`,
       ];
+      if (submitHHMM) tooltipLines.push(`Submit: ${job.submit_time_raw || submitHHMM}`);
       if (job.name && job.name !== inputFile) tooltipLines.push(`이름/명령: ${job.name}`);
       if (job.queue || job.exec_host) {
         tooltipLines.push(`실행: ${[job.queue, job.exec_host ? `@${job.exec_host}` : ""].filter(Boolean).join(" ")}`);
@@ -3091,6 +3141,7 @@
         <span class="hspice-job-id" title="${escapeHtml(fullTooltip)}">${escapeHtml(jidStr)}</span>
         <span class="hspice-job-proc" title="${escapeHtml(processName)}">${escapeHtml(processName)}</span>
         <span class="hspice-job-input${runDir ? " is-clickable" : ""}" title="${escapeHtml(fullTooltip)}">${escapeHtml(inputFile)}</span>
+        ${submitHHMM ? `<span class="hspice-job-time" title="Submit: ${escapeHtml(job.submit_time_raw || submitHHMM)}">${escapeHtml(submitHHMM)}</span>` : ""}
         <span class="hspice-job-head-actions">
           <button type="button" class="btn-icon hspice-job-bell${isArmed ? " is-armed" : ""}" title="${isArmed ? "완료/오류 알림 켜짐 (클릭해 끄기)" : isTerminal ? "이미 종료된 Job입니다" : "완료/오류 시 개별 알림 켜기"}" aria-pressed="${isArmed ? "true" : "false"}">${isArmed ? "🔔" : "🔕"}</button>
           <button type="button" class="btn-icon hspice-job-rm" title="추적 목록에서 삭제">×</button>
@@ -3206,6 +3257,8 @@
             scheduler_status: schedMatch.status || mj.scheduler_status || "",
             queue: schedMatch.queue || mj.queue || "",
             exec_host: schedMatch.exec_host || mj.exec_host || "",
+            submit_time: schedMatch.submit_time || mj.submit_time || "",
+            submit_time_raw: schedMatch.submit_time_raw || mj.submit_time_raw || "",
             source: "mcp",
           });
         } else {
@@ -3224,6 +3277,8 @@
           ...sj,
           name: sj.name || meta.name || "",
           command: meta.command || "",
+          submit_time: sj.submit_time || meta.submit_time || "",
+          submit_time_raw: sj.submit_time_raw || "",
           run_directory: sj.run_directory || meta.run_directory || "",
           source: "scheduler",
         };
@@ -3237,7 +3292,7 @@
         }
         // Auto-remember matching active jobs so they remain visible when they finish (DONE/EXIT)
         if (isActiveStatus(sj.status) && !state.trackedSchedulerJobs[jid]) {
-          trackSchedulerJobLocal(jid, { name: sj.name || "" });
+          trackSchedulerJobLocal(jid, { name: sj.name || "", submit_time: sj.submit_time || "" });
         }
         merged.push(candidate);
       }
@@ -9913,6 +9968,22 @@
         state.hspiceJobs = pruneCompletedJobs(state.hspiceJobs);
         renderHspiceJobsList();
       }
+    };
+  }
+  const pruneFinishedBtn = $("pruneFinishedJobsBtn");
+  if (pruneFinishedBtn) {
+    pruneFinishedBtn.onclick = () => {
+      const { kept, removedCount } = pruneJobsByPredicate(
+        state.hspiceJobs,
+        (job) => isJobTerminalStatus(job?.status)
+      );
+      if (removedCount === 0) {
+        showToast("제거할 종료된 Job이 없습니다.");
+        return;
+      }
+      state.hspiceJobs = kept;
+      renderHspiceJobsList();
+      showToast(`종료된 Job ${removedCount}건을 목록에서 제거했습니다.`);
     };
   }
   $("addHspiceJobForm").addEventListener("submit", async (e) => {

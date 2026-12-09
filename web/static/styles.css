@@ -1087,6 +1087,16 @@ html, body {
   align-items: center;
   gap: 6px;
 }
+.hspice-prune-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  color: var(--ink-muted);
+}
+.hspice-prune-btn:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
 .hspice-jobs-compact-list {
   gap: 3px;
   padding: 6px 8px;
@@ -1095,12 +1105,12 @@ html, body {
   background: var(--canvas);
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 3px 6px;
+  padding: 3px 5px;
   min-height: 26px;
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   transition: border-color 0.12s, background 0.12s;
 }
 .hspice-job-card:hover {
@@ -1125,7 +1135,7 @@ html, body {
   font-weight: 700;
   color: var(--ink);
   flex-shrink: 0;
-  max-width: 70px;
+  max-width: 62px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1140,7 +1150,7 @@ html, body {
   border: 1px solid var(--border);
   color: var(--ink-secondary);
   flex-shrink: 0;
-  max-width: 64px;
+  max-width: 54px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1154,6 +1164,13 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.hspice-job-time {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
 }
 .hspice-job-input.is-clickable {
   cursor: pointer;

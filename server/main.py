@@ -6,7 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 import time
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -198,7 +198,16 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         except (TypeError, ValueError):
             client_active_runs = 0
         presence[client_id] = (user_key, time.monotonic(), client_active_runs)
-        return {"ok": True}
+        resp: Dict[str, Any] = {"ok": True}
+        llm_inst = getattr(app.state, "llm", None)
+        if hasattr(llm_inst, "rpm_snapshot"):
+            try:
+                snap = llm_inst.rpm_snapshot((request.headers.get("X-Knox-Id") or "").strip())
+                resp["rpm"] = snap["rpm"]
+                resp["rpm_limit"] = snap["limit"]
+            except Exception:
+                pass
+        return resp
 
     def _is_admin_user(request: Request) -> bool:
         os_user = (request.headers.get("X-Agent-User") or "").strip().lower()

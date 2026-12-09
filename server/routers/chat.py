@@ -1260,6 +1260,8 @@ async def chat_stream(
                             yield _sse("status", {"stage": "thinking", "label": ev.get("label", "사내 LLM 추론 중...")})
                         elif ev.get("type") == "usage":
                             yield _sse("usage", ev.get("usage") or {})
+                        elif ev.get("type") == "rpm":
+                            yield _sse("rpm", {"rpm": ev.get("rpm", 0), "limit": ev.get("limit", 0)})
                         elif ev.get("type") == "message":
                             assistant_msg = ev.get("message") or {}
                 else:
@@ -1457,6 +1459,8 @@ async def _execute_background_chat_hop(
                         await emit("status", {"stage": "thinking", "label": ev.get("label", "사내 LLM 추론 중...")})
                     elif ev.get("type") == "usage":
                         await emit("usage", ev.get("usage") or {})
+                    elif ev.get("type") == "rpm":
+                        await emit("rpm", {"rpm": ev.get("rpm", 0), "limit": ev.get("limit", 0)})
                     elif ev.get("type") == "message":
                         assistant_msg = ev.get("message") or {}
             else:

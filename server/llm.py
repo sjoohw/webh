@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import re
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Deque, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -110,6 +111,8 @@ class AdaptiveRpmPacer:
         self.min_factor = float(min_factor)
         self.recover_step = float(recover_step)
         self._states: Dict[str, Dict[str, float]] = {}
+        # Send times per key (for the per-user RPM shown in the web UI)
+        self._sent: Dict[str, Deque[float]] = {}
 
     def _state(self, key: str) -> Dict[str, float]:
         st = self._states.get(key)
@@ -129,6 +132,24 @@ class AdaptiveRpmPacer:
         ]
         for k in stale:
             self._states.pop(k, None)
+            self._sent.pop(k, None)
+
+    def _record(self, key: str, send_at: float) -> None:
+        dq = self._sent.get(key)
+        if dq is None:
+            dq = self._sent[key] = deque(maxlen=2000)
+        dq.append(send_at)
+
+    def recent_count(self, key: str) -> int:
+        """Requests sent for ``key`` within the last window (scheduled-but-not-yet-sent excluded)."""
+        dq = self._sent.get(key)
+        if not dq:
+            return 0
+        now = time.monotonic()
+        cutoff = now - self.window_sec
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        return sum(1 for t in dq if t <= now)
 
     def effective_rpm(self, key: str, max_rpm: int) -> float:
         st = self._state(key)
@@ -139,7 +160,9 @@ class AdaptiveRpmPacer:
         st = self._state(key)
         if max_rpm <= 0:
             # Pacing disabled: still honor any 429 backoff hold.
-            return max(0.0, st["hold_until"] - time.monotonic())
+            wait = max(0.0, st["hold_until"] - time.monotonic())
+            self._record(key, time.monotonic() + wait)
+            return wait
         rate = self.effective_rpm(key, max_rpm)
         interval = self.window_sec / rate
         # Up to 10% of the quota may go out back-to-back; burst + paced rate stays <= max_rpm.
@@ -149,6 +172,7 @@ class AdaptiveRpmPacer:
         new_tat = max(st["tat"], earliest) + interval
         start = max(earliest, new_tat - burst * interval)
         st["tat"] = new_tat
+        self._record(key, start)
         return max(0.0, start - now)
 
     def on_rate_limited(self, key: str, wait_sec: float) -> None:
@@ -198,6 +222,11 @@ class LLMClient:
                 if k.lower() == hdr.lower() and v:
                     return f"knox:{v}"
         return "hdr:" + "|".join(f"{k}={v}" for k, v in sorted(extra_headers.items()))
+
+    def rpm_snapshot(self, knox_id: Optional[str] = None, *, key: Optional[str] = None) -> Dict[str, int]:
+        """Current per-user requests in the last minute and the configured RPM limit."""
+        k = key if key is not None else self._rate_key(self.build_user_headers(knox_id) or None)
+        return {"rpm": self._pacer.recent_count(k), "limit": self._rpm_limit()}
 
     async def _paced_wait_events(self, wait_sec: float) -> AsyncIterator[Dict[str, Any]]:
         """Sleep ``wait_sec``; only long waits surface a neutral keepalive status."""
@@ -555,6 +584,7 @@ class LLMClient:
             pace_wait = self._pacer.reserve(key, rpm_limit)
             async for ev in self._paced_wait_events(pace_wait):
                 yield ev
+            yield {"type": "rpm", **self.rpm_snapshot(key=key)}
             try:
                 async for ev in self._chat_completion_stream_once(
                     url=url, payload=payload, extra_headers=extra_headers

@@ -3875,6 +3875,33 @@
     }
   }
 
+  // Connected badge shows only "RPM n/limit" (whoami/port omitted); "연결됨" until the first RPM value arrives.
+  // Hidden while disconnected / agent updating so those states look the same as before.
+  function renderHarnessRpm() {
+    const el = $("harnessRpmText");
+    if (!el) return;
+    const r = state.myRpm;
+    const show = relay.connected && !state.agentUpdating && r && Number.isFinite(r.rpm);
+    el.classList.toggle("hidden", !show);
+    const txt = $("harnessStatusText");
+    if (txt) txt.classList.toggle("hidden", Boolean(show));
+    if (show) el.textContent = `RPM ${r.rpm}${r.limit > 0 ? `/${r.limit}` : ""}`;
+  }
+
+  function setMyRpm(rpm, limit) {
+    const n = Number(rpm);
+    if (!Number.isFinite(n)) return;
+    state.myRpm = { rpm: Math.max(0, Math.round(n)), limit: Math.max(0, Number(limit) || 0) };
+    renderHarnessRpm();
+  }
+
+  function openRpmInfoModal() {
+    const r = state.myRpm || { rpm: 0, limit: 0 };
+    const limit = r.limit || 0;
+    $("rpmInfoCurrent").textContent = limit > 0 ? `${r.rpm} / ${limit}회` : `${r.rpm}회`;
+    openModal("rpmInfoModal");
+  }
+
   function updateHarnessUI(info) {
     const badge = $("harnessBadge");
     const txt = $("harnessStatusText");
@@ -3882,6 +3909,7 @@
     const justConnected = !state.wasHarnessConnected && Boolean(info.connected);
     state.wasHarnessConnected = Boolean(info.connected);
 
+    renderHarnessRpm();
     if (state.agentUpdating) {
       badge.classList.add("status-connecting");
       const target = state.agentUpdateTarget || state.config.agent_version || "";
@@ -3893,8 +3921,7 @@
 
     if (info.connected) {
       badge.classList.add("status-online");
-      const portLabel = info.port ? ` · :${info.port}` : "";
-      txt.textContent = `${info.userId || "local"}${portLabel}`;
+      txt.textContent = "연결됨";
       try { localStorage.setItem(STORAGE_INSTALLED, "1"); } catch (_) {}
 
       // Auto-register connected workspace if none registered yet
@@ -7976,6 +8003,7 @@
                 );
                 refreshLiveContextMeter(true);
               },
+              rpm: (p) => setMyRpm(p?.rpm, p?.limit),
               usage: (p) => {
                 const reported = Math.max(
                   Number(p?.prompt_tokens || 0),
@@ -10912,7 +10940,13 @@
     }
   });
 
-  $("harnessBadge").onclick = () => openModal("installModal");
+  $("harnessBadge").onclick = (e) => {
+    if (e.target.closest("#harnessRpmText")) {
+      openRpmInfoModal();
+      return;
+    }
+    openModal("installModal");
+  };
   $("extractSkillBtn").onclick = extractChatToSkill;
   $("unlockExSkillTechBtn").onclick = () => {
     if (!confirm("원활한 관리를 위해 꼭 필요한 경우가 아니면 수정을 지양해주세요.")) return;
@@ -11470,6 +11504,11 @@
       body: payload,
     })
       .then(async (res) => {
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data && data.rpm !== undefined) setMyRpm(data.rpm, data.rpm_limit);
+          return;
+        }
         if (res.status === 404 && relay.connected && relay.userId) {
           renderBlacklisted404Screen();
           return;

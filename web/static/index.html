@@ -41,6 +41,7 @@
         <button id="harnessBadge" class="status-pill status-offline" title="로컬 에이전트(파일/명령 실행 브릿지) 연결 상태 — 중앙 서버 LLM 대화와는 별개">
           <span class="status-indicator" aria-hidden="true"></span>
           <span id="harnessStatusText">로컬 에이전트 미연결</span>
+          <span id="harnessRpmText" class="harness-rpm hidden" title="내 LLM 요청 수 (최근 1분) — 클릭하면 설명"></span>
         </button>
 
         <button id="openSettingsBtn" class="btn btn-sm" title="초기 설정 및 KNOX ID 관리">
@@ -883,6 +884,28 @@
       <div class="modal-footer">
         <button class="btn btn-ghost" data-close="skillModal">취소</button>
         <button id="saveSkillBtn" class="btn btn-primary">저장하기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Per-user RPM explanation -->
+  <div id="rpmInfoModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="rpmInfoModalTitle">
+    <div class="modal-card rpm-info-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="rpmInfoModalTitle">RPM이란?</h2>
+          <p class="modal-sub">최근 1분 동안 내가 사내 LLM에 보낸 요청 수</p>
+        </div>
+        <button class="btn-icon modal-close" data-close="rpmInfoModal" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body rpm-info-body">
+        <p class="rpm-info-now">지금 내 사용량: <b id="rpmInfoCurrent">-</b></p>
+        <ul>
+          <li>사내 LLM은 KNOX ID별 분당 요청 한도가 있어, 서버가 요청 간격을 자동으로 조절합니다. 몰리면 조금 느려질 뿐 멈추지 않습니다.</li>
+          <li>이 웹 서비스를 통한 요청만 셉니다. 다른 곳에서 같은 KNOX ID로 API를 쓰면 반영되지 않습니다.</li>
+        </ul>
       </div>
     </div>
   </div>

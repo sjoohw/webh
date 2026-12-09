@@ -2539,6 +2539,67 @@ class TestWebHarnessPlatform(unittest.TestCase):
             self.assertEqual(k1, "knox:user1")
         self.assertEqual(client._rate_key(None), "")
 
+    def test_per_user_rpm_counter_presence_and_stream_event(self):
+        import asyncio
+        import httpx
+        from server.config import Settings
+        from server.llm import AdaptiveRpmPacer, LLMClient
+
+        # Counter tracks sends per key within the window; other users unaffected
+        pacer = AdaptiveRpmPacer(window_sec=60.0)
+        for _ in range(4):
+            pacer.reserve("knox:a", 100)
+        pacer.reserve("knox:b", 100)
+        self.assertEqual(pacer.recent_count("knox:a"), 4)
+        self.assertEqual(pacer.recent_count("knox:b"), 1)
+        self.assertEqual(pacer.recent_count("knox:none"), 0)
+        # Slots scheduled in the future (paced) are not counted until they are due
+        for _ in range(20):
+            pacer.reserve("knox:c", 100)
+        self.assertLess(pacer.recent_count("knox:c"), 20)
+
+        # Presence reports this user's RPM and the configured limit
+        cfg = Settings()
+        cfg.llm_rate_limit_rpm = 100
+        real_llm = LLMClient(cfg)
+        prev_llm = self.app.state.llm
+        self.app.state.llm = real_llm
+        try:
+            key = real_llm._rate_key(real_llm.build_user_headers("rpm_user") or None)
+            for _ in range(3):
+                real_llm._pacer.reserve(key, 100)
+            r = self.client.post(
+                "/api/presence",
+                json={"client_id": "tab-rpm", "active_runs": 0},
+                headers={"X-Knox-Id": "rpm_user", "X-Agent-User": "os_rpm"},
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()["rpm"], 3)
+            self.assertEqual(r.json()["rpm_limit"], 100)
+        finally:
+            self.app.state.llm = prev_llm
+
+        # Streaming emits an rpm event before each upstream call
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            sse_ok = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_ok.encode("utf-8"))
+
+        async def _run():
+            client = LLMClient(cfg)
+            client._client = httpx.AsyncClient(transport=httpx.MockTransport(ok_handler))
+            try:
+                evs = []
+                for _ in range(2):
+                    async for ev in client.chat_completion_stream(messages=[{"role": "user", "content": "hi"}]):
+                        evs.append(ev)
+                return evs
+            finally:
+                await client.aclose()
+
+        rpm_events = [e for e in asyncio.run(_run()) if e.get("type") == "rpm"]
+        self.assertEqual([e["rpm"] for e in rpm_events], [1, 2])
+        self.assertTrue(all(e["limit"] == 100 for e in rpm_events))
+
     def test_health_active_runs_reflects_client_presence_sessions(self):
         hdrs = {"X-Knox-Id": "user_active", "X-Agent-User": "os_active"}
         r1 = self.client.post("/api/presence", json={"client_id": "tab-1", "active_runs": 2}, headers=hdrs)

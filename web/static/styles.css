@@ -6668,3 +6668,17 @@ html, body {
   .sidebar { display: none; }
   .form-grid { grid-template-columns: 1fr; }
 }
+
+/* Per-user RPM next to whoami/port in the agent badge */
+.harness-rpm {
+  padding: 0 2px;
+  border-radius: 4px;
+  cursor: help;
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+}
+.harness-rpm:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
+.rpm-info-card { max-width: 460px; }
+.rpm-info-now { margin: 0 0 8px; font-size: 14px; }
+.rpm-info-body li { font-size: 13px; line-height: 1.6; }
+.rpm-info-body ul { margin: 0; padding-left: 18px; }

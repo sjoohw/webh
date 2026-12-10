@@ -7946,6 +7946,10 @@
     let retriedOverflowCompact = false;
     let activeExplicit = explicitForThisTurn;
     let pendingResumeRunId = resumeRunId;
+    // Server restart / dropped connection: wait for the server and redo the interrupted LLM step
+    let serverRecoverCount = 0;
+    const MAX_SERVER_RECOVER = 3;
+    let lastHopImages = [];
     // view_image results: sent to the LLM once (next hop) and never stored in session history
     let pendingViewImages = [];
 
@@ -8049,6 +8053,35 @@
         setRunStatus("사내 LLM 추론 중...");
       };
 
+      const waitForServerBack = async (signal) => {
+        setRunStatus("서버 재시작 감지 → 서버가 돌아오면 자동으로 이어서 진행합니다...");
+        const deadline = Date.now() + 180000;
+        while (Date.now() < deadline) {
+          throwIfCancelled();
+          try {
+            const r = await fetch("/api/health", { cache: "no-store", signal });
+            if (r.ok) return true;
+          } catch (e) {
+            if (e && e.name === "AbortError") throw e;
+          }
+          await new Promise((res) => setTimeout(res, 2000));
+        }
+        return false;
+      };
+      // Returns true when the step should be retried (caller does hop -= 1; continue)
+      const recoverFromServerDrop = async (resumeSameRun) => {
+        if (serverRecoverCount >= MAX_SERVER_RECOVER) return false;
+        serverRecoverCount += 1;
+        const back = await waitForServerBack(sRun.abortController.signal);
+        if (!back) return false;
+        pendingResumeRunId = resumeSameRun || null;
+        if (!resumeSameRun && lastHopImages.length) pendingViewImages = [...lastHopImages, ...pendingViewImages];
+        sRun.liveReasoning = "";
+        sRun.streamedText = "";
+        setRunStatus("서버 재연결 완료 → 중단된 단계를 다시 진행하는 중...");
+        return true;
+      };
+
       for (let hop = startHop; hop < maxHops; hop++) {
         throwIfCancelled();
         sRun.hop = hop;
@@ -8059,28 +8092,39 @@
         if (!currentRunId) {
           const imagesForHop = pendingViewImages;
           pendingViewImages = [];
-          const createResp = await fetch("/api/chat/runs", {
-            method: "POST",
-            headers: apiHeaders(),
-            signal: sRun.abortController.signal,
-            body: JSON.stringify({
-              messages: sessionMessages,
-              workspace_path: runWorkspacePath,
-              user_id: relay.userId,
-              knox_id: state.userConfig.knox_id || "",
-              model: $("modelSelect") ? $("modelSelect").value : "",
-              local_skills: relay.localSkills,
-              enabled_default_skills: getEnabledDefaultSkillSlugs(),
-              mcp_tools: relay.mcpTools,
-              explicit_skill: activeExplicit,
-              harness_connected: relay.connected,
-              plan_mode: state.planMode,
-              autonomous_mode: isNightRunActiveForSession(sessionId),
-              response_style: state.responseStyle,
-              user_agents_md: state.personalAgentsMd || "",
-              images: imagesForHop,
-            }),
-          });
+          lastHopImages = imagesForHop;
+          let createResp;
+          try {
+            createResp = await fetch("/api/chat/runs", {
+              method: "POST",
+              headers: apiHeaders(),
+              signal: sRun.abortController.signal,
+              body: JSON.stringify({
+                messages: sessionMessages,
+                workspace_path: runWorkspacePath,
+                user_id: relay.userId,
+                knox_id: state.userConfig.knox_id || "",
+                model: $("modelSelect") ? $("modelSelect").value : "",
+                local_skills: relay.localSkills,
+                enabled_default_skills: getEnabledDefaultSkillSlugs(),
+                mcp_tools: relay.mcpTools,
+                explicit_skill: activeExplicit,
+                harness_connected: relay.connected,
+                plan_mode: state.planMode,
+                autonomous_mode: isNightRunActiveForSession(sessionId),
+                response_style: state.responseStyle,
+                user_agents_md: state.personalAgentsMd || "",
+                images: imagesForHop,
+              }),
+            });
+          } catch (netErr) {
+            if (sRun.cancelled || (netErr && netErr.name === "AbortError")) throw netErr;
+            if (await recoverFromServerDrop(null)) {
+              hop -= 1;
+              continue;
+            }
+            throw netErr;
+          }
           activeExplicit = null;
 
           if (!createResp.ok) {
@@ -8120,14 +8164,36 @@
         sRun.runId = currentRunId;
         saveActiveRunsSnapshot();
 
-        const resp = await fetch(`/api/chat/runs/${encodeURIComponent(currentRunId)}/events?after=0`, {
-          method: "GET",
-          headers: apiHeaders(),
-          signal: sRun.abortController.signal,
-        });
+        let resp;
+        try {
+          resp = await fetch(`/api/chat/runs/${encodeURIComponent(currentRunId)}/events?after=0`, {
+            method: "GET",
+            headers: apiHeaders(),
+            signal: sRun.abortController.signal,
+          });
+        } catch (netErr) {
+          if (sRun.cancelled || (netErr && netErr.name === "AbortError")) throw netErr;
+          if (await recoverFromServerDrop(currentRunId)) {
+            hop -= 1;
+            continue;
+          }
+          throw netErr;
+        }
 
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({}));
+          // Run unknown to this server (restarted, or reload after a restart): redo this step
+          if (resp.status === 404 && serverRecoverCount < MAX_SERVER_RECOVER) {
+            serverRecoverCount += 1;
+            pendingResumeRunId = null;
+            sRun.runId = null;
+            if (lastHopImages.length) pendingViewImages = [...lastHopImages, ...pendingViewImages];
+            sRun.liveReasoning = "";
+            sRun.streamedText = "";
+            setRunStatus("서버가 재시작되어 중단된 단계를 다시 진행하는 중...");
+            hop -= 1;
+            continue;
+          }
           if (resp.status === 404 && resumeRunId && hop === startHop) {
             finalAssistantText = savedPartialText
               ? `${savedPartialText}\n\n---\n*(서버 재시작 또는 세션 만료로 이전 스트림이 종료되었습니다. 아래 버튼으로 이어서 진행할 수 있습니다.)*`
@@ -8241,10 +8307,19 @@
             }
             throw streamErr;
           }
+          // Connection dropped mid-answer (server restart or network blip): reconnect, else redo the step
+          if (!(streamErr && streamErr.name === "AbortError") && (await recoverFromServerDrop(currentRunId))) {
+            hop -= 1;
+            continue;
+          }
           throw streamErr;
         }
 
         throwIfCancelled();
+        if (!turnResult && !streamError && (await recoverFromServerDrop(currentRunId))) {
+          hop -= 1;
+          continue;
+        }
         if (streamError) {
           // Defensive Auto-Compact on context length overflow
           if (

@@ -89,6 +89,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 await asyncio.sleep(300)
 
         maint_task = asyncio.create_task(_maintenance_loop())
+        # Seamless restart: tell the watchdog this process is ready to take over
+        from server.run import signal_ready
+
+        signal_ready()
         try:
             yield
         finally:

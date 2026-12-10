@@ -163,7 +163,13 @@ bash scripts/run_server.sh
 # csh/tcsh 환경 (HOST 변수 간섭 자동 방지 + .env 자동 로드)
 ./run_server.csh
 # 백그라운드 실행 / 중지: ./run_server.csh bg  |  ./run_server.csh stop
+# 무중단 재시작 (백그라운드 실행 중일 때): ./run_server.csh restart
 ```
+
+**무중단 재시작 (`restart`, Linux)**: 새 서버 프로세스를 같은 포트로 먼저 띄운 뒤 기존 프로세스를 내립니다.
+새 접속자는 끊김 없이 새 서버로 가고, 이미 답변을 받던 연결은 기존 프로세스에서 끝까지 마칩니다
+(최대 `GRACEFUL_SHUTDOWN_SEC`초, 기본 600). 그래도 끊긴 답변은 브라우저가 서버 복귀를 기다렸다가
+중단된 단계부터 자동으로 다시 진행합니다. 새 서버가 시작에 실패하면 기존 서버가 그대로 유지됩니다.
 
 ### 5. 사용자 PC 1회 설치 (`sudo` 불필요)
 

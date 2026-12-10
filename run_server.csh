@@ -5,6 +5,8 @@
 #   ./run_server.csh bg       # background run with auto-restart watchdog (logs to server.log, PID in server.pid)
 #   ./run_server.csh direct   # foreground run without watchdog (for debugging)
 #   ./run_server.csh stop     # stop background server/watchdog
+#   ./run_server.csh restart  # seamless restart of the background server (new visitors are never refused;
+#                             # answers already streaming finish on the old process, up to GRACEFUL_SHUTDOWN_SEC)
 # Optional override:
 #   setenv PYTHON_BIN /path/to/python3 ; ./run_server.csh
 
@@ -41,6 +43,25 @@ if ( "$MODE" == "stop" ) then
         echo "[SPICEmate] server.pid not found."
     endif
     exit 0
+endif
+
+if ( "$MODE" == "restart" ) then
+    if ( -f "$ROOT_DIR/server.pid" ) then
+        set PID = `cat "$ROOT_DIR/server.pid"`
+        if ( "$PID" != "" ) then
+            kill -0 "$PID" >& /dev/null
+            if ( $status == 0 ) then
+                kill -HUP "$PID"
+                echo "[SPICEmate] Restart requested (watchdog PID $PID)."
+                echo "[SPICEmate] A new server takes over within ~10s; answers already running finish on the old one."
+                echo "[SPICEmate] Progress: tail -f $ROOT_DIR/server.log"
+                exit 0
+            endif
+        endif
+    endif
+    echo "[SPICEmate] No background server running; starting one."
+    rm -f "$ROOT_DIR/server.pid"
+    set MODE = "bg"
 endif
 
 # Avoid csh/tcsh built-in HOST env var overriding HOST=0.0.0.0 from .env

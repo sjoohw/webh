@@ -434,7 +434,6 @@ html, body {
   font-size: 11px;
   font-weight: 400;
   color: var(--ink-muted);
-  opacity: 0.65;
   margin-left: 4px;
 }
 .admin-access-trigger {
@@ -7817,3 +7816,77 @@ html, body {
 .admin-live { font-size: 11.5px; font-weight: 700; white-space: nowrap; }
 .admin-live.is-running { color: var(--accent); }
 .admin-live.is-online { color: var(--ink-secondary); font-weight: 600; }
+
+/* ---- Readability pass (contrast audit across all themes) ----
+   Muted text (times, hints, meta) was ~3:1 in most themes; nudged just enough to reach ~4.6:1
+   on the theme's surfaces. Placeholders keep their own faint colors. */
+:root:not([data-theme]), [data-theme="light"] { --ink-muted: #6d6a62; }
+[data-theme="dark"] { --ink-muted: #8e8c85; }
+[data-theme="grid"] { --ink-muted: #59678b; }
+[data-theme="waveform"] { --ink-muted: #6488ab; }
+[data-theme="excel"] { --ink-muted: #606d64; }
+[data-theme="hwp"] { --ink-muted: #606d82; }
+[data-theme="kakao"] { --ink-muted: #686e75; }
+[data-theme="nateon"] { --ink-muted: #656565; }
+[data-theme="buddy"] { --ink-muted: #446f99; }
+[data-theme="cyworld"] { --ink-muted: #5e6f7d; }
+[data-theme="win98"] { --ink-muted: #505050; }
+[data-theme="winxp"] { --ink-muted: #676767; }
+
+/* Notification rows: hover turns the row dark in DOS/Win98, so the text must turn light too */
+[data-theme="dos"] .hub-notif-item:hover,
+[data-theme="dos"] .hub-notif-item:hover *,
+[data-theme="win98"] .hub-notif-item:hover,
+[data-theme="win98"] .hub-notif-item:hover * { color: #ffffff; }
+/* DOS gray menu: bright red/yellow are unreadable on #aaaaaa */
+[data-theme="dos"] .hub-notif-item.is-admin-alert:not(.is-resolved) .hub-notif-skill { color: #800000; }
+[data-theme="dos"] .modal-card .required-mark { color: #000000; }
+[data-theme="dos"] .admin-alert-state { color: #000000; }
+
+/* Topbar button styles must not leak into the notification popover ("모두 읽음" was white on white) */
+[data-theme="excel"] .topbar .hub-notif-popover .btn,
+[data-theme="hwp"] .topbar .hub-notif-popover .btn,
+[data-theme="nateon"] .topbar .hub-notif-popover .btn {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+}
+[data-theme="excel"] .topbar .hub-notif-popover .btn:hover,
+[data-theme="hwp"] .topbar .hub-notif-popover .btn:hover,
+[data-theme="nateon"] .topbar .hub-notif-popover .btn:hover { background: var(--surface-hover); }
+
+/* Active category pill: themes whose accent is white/bright need dark text */
+[data-theme="dos"] .cat-pill.active,
+[data-theme="hitel"] .cat-pill.active,
+[data-theme="waveform"] .cat-pill.active { color: #000000; }
+[data-theme="dos"] .cat-pill.active .tag-pill-count,
+[data-theme="hitel"] .cat-pill.active .tag-pill-count,
+[data-theme="waveform"] .cat-pill.active .tag-pill-count { color: rgba(0, 0, 0, 0.75); }
+
+/* Orange "signal" text on light beige/white backgrounds */
+[data-theme="winxp"] .banner-tag,
+[data-theme="winxp"] .required-mark,
+[data-theme="buddy"] .banner-tag,
+[data-theme="buddy"] .required-mark { color: #9a3412; }
+
+/* White badge text on light hover backgrounds */
+[data-theme="hwp"] .topbar .btn-count-pill { background: rgba(0, 0, 0, 0.22); }
+[data-theme="cyworld"] .tab-btn:not(.active) .tab-count,
+[data-theme="cyworld"] .tab-btn:not(.active) .tab-session-tag { background: rgba(0, 0, 0, 0.18); }
+[data-theme="win98"] .btn-skill-extract:hover:not(:disabled) { color: #000080; }
+[data-theme="excel"] .topbar .btn-count-pill { background: rgba(0, 0, 0, 0.22); }
+[data-theme-tone="dark"] .cat-pill.active,
+[data-theme="dark"] .cat-pill.active { color: #0b1414; }
+[data-theme-tone="dark"] .cat-pill.active .tag-pill-count,
+[data-theme="dark"] .cat-pill.active .tag-pill-count { color: rgba(0, 0, 0, 0.7); }
+[data-theme-tone="dark"] .admin-alert-state,
+[data-theme="dark"] .admin-alert-state { color: #1a0000; }
+/* Hitel: yellow/white on teal is too faint */
+[data-theme="hitel"] #extractSkillBtn,
+[data-theme="hitel"] .ver-badge,
+[data-theme="hitel"] .notice-body,
+[data-theme="hitel"] .notice-body strong { color: #000000; }
+/* Win98 silver: dark variants of red/green/orange */
+[data-theme="win98"] .required-mark,
+[data-theme="win98"] .hub-notif-item.is-admin-alert:not(.is-resolved) .hub-notif-skill { color: #800000; }
+[data-theme="win98"] .milestone-item[data-status="completed"] .milestone-ico { color: #006400; }

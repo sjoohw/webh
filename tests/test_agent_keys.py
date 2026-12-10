@@ -27,9 +27,10 @@ class TestAgentKeys(unittest.TestCase):
         )
         self.app = create_app(cfg)
         self.keys = self.app.state.agent_keys
-        self.keys.verify_dir = None  # trust-on-first-use mode unless a test turns the owner check on
-        self.verify_dir = base / "agent-verify"
-        self.verify_dir.mkdir(exist_ok=True)  # on POSIX the server already created it
+        self.keys.owner_check = False  # trust-on-first-use mode unless a test turns the owner check on
+        # stands in for the agent's own ~/.agent-harness/verify folder
+        self.own_dir = base / "home" / ".agent-harness" / "verify"
+        self.own_dir.mkdir(parents=True)
         self.client = TestClient(self.app)
 
     def tearDown(self):
@@ -85,52 +86,55 @@ class TestAgentKeys(unittest.TestCase):
         self.assertTrue(boss["has_agent_key"])
 
     # ---- owner check (no admin needed) ----
-    def prove(self, user, file_owner, *, content=None):
-        """Agent side of the owner check; file_owner = account the OS reports as the file's owner."""
+    def prove(self, user, file_owner, *, content=None, claim=None):
+        """Agent side of the owner check. file_owner = account the OS reports as owning the file;
+        claim = account named in the verify request (defaults to user)."""
         ch = self.client.post("/api/agent-key/challenge", headers={"X-Agent-User": user}).json()
-        Path(ch["path"]).write_text((content or ch["nonce"]) + "\n", encoding="utf-8")
+        path = self.own_dir / ch["nonce"]
+        path.write_text(content or ch["nonce"], encoding="utf-8")
         with mock.patch("server.agent_keys.file_owner_name", return_value=file_owner):
-            return self.client.post("/api/agent-key/verify", headers={"X-Agent-User": user}, json={"nonce": ch["nonce"]})
+            r = self.client.post(
+                "/api/agent-key/verify",
+                headers={"X-Agent-User": claim or user},
+                json={"nonce": ch["nonce"], "path": str(path.resolve())},
+            )
+        path.unlink(missing_ok=True)  # the agent cleans up its own folder
+        return r
 
     def test_owner_check_issues_key_without_admin(self):
-        self.keys.verify_dir = self.verify_dir
+        self.keys.owner_check = True
         old_key = self.prove("kim", "kim").json()["key"]
-        # new machine / lost key file: plain request is told to verify, then gets its own key
+        # lost key file: a plain request is told to verify, then gets a key again by itself
         self.assertEqual(self.issue("kim").json()["status"], "verify")
         r = self.prove("kim", "kim")
         self.assertEqual(r.status_code, 200)
         new_key = r.json()["key"]
-        # both machines keep working
         for k in (old_key, new_key):
             self.assertEqual(self.client.get("/api/skills", headers={"X-Agent-User": "kim", "X-Agent-Key": k}).status_code, 200)
         self.assertEqual(self.issue("kim", new_key).json()["status"], "ok")
-        self.assertEqual(list(self.verify_dir.iterdir()), [])  # proof files are cleaned up
 
     def test_owner_check_rejects_impostor(self):
-        self.keys.verify_dir = self.verify_dir
+        self.keys.owner_check = True
         self.prove("kim", "kim")
-        r = self.prove("kim", "lee")  # file created by lee, claiming to be kim
+        self.assertEqual(self.prove("kim", "lee").status_code, 403)  # file created by lee, claiming kim
+        self.assertEqual(self.prove("kim", "kim", content="wrong").status_code, 403)
+        self.assertEqual(self.prove("kim", "lee", claim="lee").status_code, 403)  # someone else's one-time name
+        # the file name must be the one-time name
+        ch = self.client.post("/api/agent-key/challenge", headers={"X-Agent-User": "kim"}).json()
+        r = self.client.post("/api/agent-key/verify", headers={"X-Agent-User": "kim"}, json={"nonce": ch["nonce"], "path": "/etc/passwd"})
         self.assertEqual(r.status_code, 403)
-        r = self.prove("kim", "kim", content="wrong")
-        self.assertEqual(r.status_code, 403)
-        # no first-use shortcut while owner checks are available
+        # no first-use shortcut while owner checks are available; keyless accounts still work
         self.assertEqual(self.issue("park").json()["status"], "verify")
         self.assertEqual(self.client.get("/api/skills", headers={"X-Agent-User": "park"}).status_code, 200)
-        # a nonce cannot be reused or used by someone else
-        ch = self.client.post("/api/agent-key/challenge", headers={"X-Agent-User": "kim"}).json()
-        Path(ch["path"]).write_text(ch["nonce"], encoding="utf-8")
-        with mock.patch("server.agent_keys.file_owner_name", return_value="lee"):
-            r = self.client.post("/api/agent-key/verify", headers={"X-Agent-User": "lee"}, json={"nonce": ch["nonce"]})
-        self.assertEqual(r.status_code, 403)
-
 
     @unittest.skipUnless(os.name == "posix", "file owners need POSIX")
     def test_owner_check_with_real_file_owner(self):
-        self.keys.verify_dir = self.verify_dir
+        self.keys.owner_check = True
         me = getpass.getuser()
         ch = self.client.post("/api/agent-key/challenge", headers={"X-Agent-User": me}).json()
-        Path(ch["path"]).write_text(ch["nonce"], encoding="utf-8")
-        r = self.client.post("/api/agent-key/verify", headers={"X-Agent-User": me}, json={"nonce": ch["nonce"]})
+        path = self.own_dir / ch["nonce"]
+        path.write_text(ch["nonce"], encoding="utf-8")
+        r = self.client.post("/api/agent-key/verify", headers={"X-Agent-User": me}, json={"nonce": ch["nonce"], "path": str(path)})
         self.assertEqual(r.status_code, 200, r.text)
 
 

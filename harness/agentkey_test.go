@@ -55,22 +55,26 @@ func TestEnsureAgentKeyKeepsFileOnConflict(t *testing.T) {
 	}
 }
 
-// Account that has keys elsewhere: the server asks for the owner check, the agent creates the file.
+// The server asks for the owner check; the agent creates the proof file in its OWN folder and says where.
 func TestEnsureAgentKeyProvesAccountWithFile(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	shared := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	const nonce = "0123456789abcdef0123456789abcdef"
+	var proofPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/agent-key/issue":
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "verify"})
 		case "/api/agent-key/challenge":
-			_ = json.NewEncoder(w).Encode(map[string]any{"nonce": nonce, "path": filepath.Join(shared, nonce)})
+			_ = json.NewEncoder(w).Encode(map[string]any{"nonce": nonce, "path": ""})
 		case "/api/agent-key/verify":
 			var body map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			data, err := os.ReadFile(filepath.Join(shared, nonce))
-			if err != nil || body["nonce"] != nonce || strings.TrimSpace(string(data)) != nonce {
+			proofPath = body["path"]
+			data, err := os.ReadFile(proofPath)
+			fi, serr := os.Stat(proofPath)
+			if err != nil || serr != nil || body["nonce"] != nonce || filepath.Base(proofPath) != nonce ||
+				strings.TrimSpace(string(data)) != nonce || fi.Mode().Perm() != 0o644 {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
@@ -82,7 +86,10 @@ func TestEnsureAgentKeyProvesAccountWithFile(t *testing.T) {
 	if got := loadAgentKey(); got != "proved_key_0123456789abcdefghijkl" {
 		t.Fatalf("key after owner check: %q", got)
 	}
-	if _, err := os.Stat(filepath.Join(shared, nonce)); !os.IsNotExist(err) {
+	if filepath.Dir(proofPath) != filepath.Join(home, ".agent-harness", "verify") {
+		t.Fatalf("proof file must be in the agent's own folder, got %q", proofPath)
+	}
+	if _, err := os.Stat(proofPath); !os.IsNotExist(err) {
 		t.Fatalf("proof file must be removed afterwards")
 	}
 }

@@ -42,8 +42,6 @@ class TestWatchdog(unittest.TestCase):
         )
         self.app = create_app(cfg)
         self.wd = self.app.state.watchdog
-        self.real_agent_keys = self.wd.agent_keys
-        self.wd.agent_keys = None  # temp dirs are private, which the verify-folder check would report
         self.llm = FakeLLM()
         self.wd.llm = self.llm
         self.client = TestClient(self.app)
@@ -58,15 +56,6 @@ class TestWatchdog(unittest.TestCase):
 
     def tick(self, force=False):
         return asyncio.run(self.wd.tick(force=force))
-
-    @unittest.skipUnless(os.name == "posix", "the verify-folder check only runs on POSIX servers")
-    def test_alerts_when_agent_verify_folder_unreachable(self):
-        self.wd.agent_keys = self.real_agent_keys
-        self.real_agent_keys.verify_dir = None
-        self.tick()
-        r = self.client.get("/api/skills/notifications", headers=self.admin).json()
-        titles = [a["title"] for a in r.get("admin_alerts", [])]
-        self.assertIn("에이전트 키 확인 폴더를 쓸 수 없습니다", titles)
 
     def test_silent_when_healthy_and_alerts_only_admins(self):
         self.tick()

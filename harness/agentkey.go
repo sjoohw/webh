@@ -3,8 +3,8 @@ package main
 // Agent key: proof that requests naming this OS account really come from its own agent.
 // The key lives in ~/.agent-harness/agent_key (chmod 600), so other accounts cannot read it.
 //
-// Getting a key needs no admin: the server gives a random file name in a shared folder, this agent
-// creates that file, and the server checks the file's owner (only the OS sets it) against whoami.
+// Getting a key needs no admin: the server gives a one-time name, this agent creates that file in its
+// own ~/.agent-harness/verify/, and the server checks the file's owner (only the OS sets it) = whoami.
 
 import (
 	"bytes"
@@ -94,27 +94,55 @@ func agentKeyPost(ctx context.Context, base, path, key string, body any) (int, k
 	return resp.StatusCode, out, extErrorDetail(resp.StatusCode, data)
 }
 
-// proveAccount runs the owner check: create the server-named file, let the server inspect it.
+// writeProofFile creates path exclusively with the nonce as content, readable by the server account.
+func writeProofFile(path, nonce string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, werr := f.WriteString(nonce + "\n")
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("확인 파일 쓰기 실패")
+	}
+	return os.Chmod(path, 0o644) // whatever our umask is
+}
+
+// ownProofDir is ~/.agent-harness/verify: only this account can write there, the server may read it.
+func ownProofDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	d := filepath.Join(home, ".agent-harness", "verify")
+	if err := os.MkdirAll(d, 0o711); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(filepath.Join(home, ".agent-harness"), 0o711) // traversable, not listable
+	return d, os.Chmod(d, 0o711)
+}
+
+// proveAccount runs the owner check: create a file with the server's one-time name in our own folder
+// (only this account can write there), then let the server check who owns it.
 func proveAccount(ctx context.Context, base string) (string, error) {
 	code, ch, msg := agentKeyPost(ctx, base, "/api/agent-key/challenge", "", nil)
 	if code != http.StatusOK {
 		return "", fmt.Errorf("확인 요청 실패: %s", msg)
 	}
-	if ch.Path == "" || ch.Nonce == "" || filepath.Base(ch.Path) != ch.Nonce {
+	if ch.Nonce == "" || strings.ContainsAny(ch.Nonce, `/\.`) {
 		return "", fmt.Errorf("서버 응답이 올바르지 않습니다")
 	}
-	f, err := os.OpenFile(ch.Path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	dir, err := ownProofDir()
 	if err != nil {
-		return "", fmt.Errorf("공유 폴더에 확인 파일을 만들지 못했습니다 (%s): %v", filepath.Dir(ch.Path), err)
+		return "", fmt.Errorf("확인 폴더를 만들지 못했습니다: %v", err)
 	}
-	_, werr := f.WriteString(ch.Nonce + "\n")
-	cerr := f.Close()
-	defer os.Remove(ch.Path) // the server deletes it too; this covers failures
-	if werr != nil || cerr != nil {
-		return "", fmt.Errorf("확인 파일 쓰기 실패")
+	path := filepath.Join(dir, ch.Nonce)
+	if err := writeProofFile(path, ch.Nonce); err != nil {
+		return "", fmt.Errorf("확인 파일을 만들지 못했습니다 (%s): %v", path, err)
 	}
-	_ = os.Chmod(ch.Path, 0o644) // the server account must be able to read it, whatever our umask is
-	code, out, msg := agentKeyPost(ctx, base, "/api/agent-key/verify", "", map[string]string{"nonce": ch.Nonce})
+	defer os.Remove(path)
+	code, out, msg := agentKeyPost(ctx, base, "/api/agent-key/verify", "", map[string]string{"nonce": ch.Nonce, "path": path})
 	if code != http.StatusOK || out.Key == "" {
 		return "", fmt.Errorf("계정 확인 실패: %s", msg)
 	}

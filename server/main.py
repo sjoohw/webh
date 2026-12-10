@@ -125,11 +125,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.watchdog = Watchdog(cfg, app.state.db, app.state.llm, BASE_DIR)
     app.state.rate_limiter = SlidingWindowLimiter()
     app.state.chat_runs = ChatRunManager()
-    app.state.agent_keys = AgentKeyStore(
-        app.state.db,
-        verify_dir=Path(cfg.agent_verify_dir) if cfg.agent_verify_dir else Path(cfg.db_path).resolve().parent / "agent-verify",
-    )
-    app.state.watchdog.agent_keys = app.state.agent_keys
+    app.state.agent_keys = AgentKeyStore(app.state.db)
 
     @app.middleware("http")
     async def add_csp_headers(request: Request, call_next):
@@ -358,7 +354,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.post("/api/agent-key/challenge")
     def agent_key_challenge(request: Request):
-        """Step 1 of the owner check: a random file name the agent must create in the shared folder."""
+        """Step 1 of the owner check: a one-time name the agent must use for a file it creates (own folder)."""
         os_user = (request.headers.get("X-Agent-User") or "").strip()
         if not os_user:
             raise HTTPException(status_code=401, detail="X-Agent-User(OS 계정) 헤더가 필요합니다.")
@@ -374,9 +370,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         """Step 2: the file exists and its owner is this OS account -> a new key for this machine."""
         os_user = (request.headers.get("X-Agent-User") or "").strip()
         body = await request.json()
-        nonce = str((body or {}).get("nonce") or "") if isinstance(body, dict) else ""
+        body = body if isinstance(body, dict) else {}
+        nonce = str(body.get("nonce") or "")
+        file_path = str(body.get("path") or "")[:1024]
         try:
-            key = await asyncio.to_thread(app.state.agent_keys.complete_challenge, os_user, nonce)
+            key = await asyncio.to_thread(app.state.agent_keys.complete_challenge, os_user, nonce, file_path)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
         return {"status": "issued", "key": key}

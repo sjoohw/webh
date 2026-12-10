@@ -86,7 +86,7 @@ webh/
 | **채팅 보조** | `POST /api/chat/context`, `POST /api/chat/compact`, `POST /api/chat/btw` | 토큰 점유율 분석, 대화 요약 압축, 샛길 질문 |
 | **스킬** | `GET/POST /api/skills`, `GET/PUT/DELETE /api/skills/{id}`, `POST /api/skills/{id}/like` | Skill Hub CRUD, Co-Authors, 좋아요 |
 | **스킬 도구** | `GET /api/skills/defaults`, `POST /api/skills/extract`, `POST /api/skills/parse-md`, `POST /api/skills/parse-zip`, `GET /api/skills/{id}/download` | 서버 스킬 조회, 대화 Skill화, `.md`/`.zip` 파싱 및 다운로드 |
-| **에이전트 키** | `POST /api/agent-key/issue`, `POST /api/agent-key/challenge`, `POST /api/agent-key/verify`, `POST /api/admin/agent-keys/reset` | OS 계정별 키(PC별 최대 10개). 에이전트가 공유 확인 폴더(`AGENT_VERIFY_DIR`, 기본 DB 옆 `agent-verify/`, 1733)에 서버가 준 이름의 파일을 만들면 서버가 **파일 소유자 = whoami**를 확인하고 발급. 확인 폴더를 못 쓰는 서버는 최초 사용자 신뢰(TOFU). 키가 있는 계정은 모든 `/api/*` 요청에 `X-Agent-Key` 필수 (`server/agent_keys.py`, `harness/agentkey.go`) |
+| **에이전트 키** | `POST /api/agent-key/issue`, `POST /api/agent-key/challenge`, `POST /api/agent-key/verify`, `POST /api/admin/agent-keys/reset` | OS 계정별 키(최대 10개). 키가 없으면 에이전트가 자기 홈 `~/.agent-harness/verify/`(711)에 서버가 준 일회용 이름의 파일을 만들고 경로를 알려 주면, 서버가 **파일 소유자 = whoami**와 내용을 확인하고 발급(관리자 불필요). 서버가 POSIX가 아니면 최초 사용자 신뢰(TOFU). 서버 계정이 사용자 홈을 지나갈 수 있어야(o+x) 함. 키가 있는 계정은 모든 `/api/*` 요청에 `X-Agent-Key` 필수 (`server/agent_keys.py`, `harness/agentkey.go`) |
 | **외부 에이전트** | `GET /api/ext/bundle`, `POST /api/ext/find_skills`, `POST /api/ext/tool`, `GET /help/agents` (= `/api/help`) | opencode/Hermes용 지침·스킬 목록·자동 선택·서버 도구, 사용법 페이지. OS 계정(`X-Agent-User`)이 웹에서 KNOX ID를 1회 등록했어야 함 |
 
 - **SSE 이벤트 종류** (`/api/chat/runs/{run_id}/events`): `status`, `reasoning`, `delta`, `step_end`, `usage`, `server_tool_result`, `tool_calls`, `done`, `error`.

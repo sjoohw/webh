@@ -5,12 +5,13 @@ gets random keys from the server and keeps them in ~/.agent-harness/agent_key (r
 account). Once an account has a key, every request naming it must carry one of its keys (X-Agent-Key).
 
 How an agent proves it is really <whoami> (no admin needed):
-  the server hands out a random file name inside a shared folder (sticky, world-writable like /tmp);
-  the agent creates that file; the server checks the file's OWNER, which only the OS can set.
+  the server hands out a random one-time name; the agent creates a file with that name and content in
+  its OWN folder (~/.agent-harness/verify/, or a shared sticky folder when one is configured) and tells
+  the server where it is; the server checks the file's OWNER, which only the OS can set, and its content.
+  Nobody can create a file owned by another account, so a typed name cannot pass.
 Several keys per account are kept (one per home directory / machine), newest first.
 
-If the server cannot check file owners (e.g. not POSIX, or the folder is not usable), it falls back to
-trust-on-first-use: the first agent asking gets the key.
+If the server cannot check file owners (not POSIX), it falls back to trust-on-first-use.
 """
 
 from __future__ import annotations
@@ -65,41 +66,19 @@ def file_owner_name(path: Path) -> str:
 
 
 class AgentKeyStore:
-    def __init__(self, db, verify_dir: Optional[Path] = None) -> None:
+    def __init__(self, db) -> None:
         self.db = db
         self._cache: Dict[str, Set[str]] = {}
         self._challenges: Dict[str, Tuple[str, float]] = {}
         self._lock = threading.Lock()
-        self.verify_dir: Optional[Path] = None
+        self.owner_check = os.name == "posix"  # file owners can be checked
         with self.db.connect() as conn:
             conn.executescript(SCHEMA_SQL)
             self._reload(conn)
-        if verify_dir is not None:
-            self._prepare_verify_dir(Path(verify_dir))
-
-    # ------------------------------------------------------------------ setup
-    def _prepare_verify_dir(self, d: Path) -> None:
-        if os.name != "posix":
-            return
-        try:
-            d.mkdir(parents=True, exist_ok=True)
-            os.chmod(d, 0o1733)  # like /tmp, but nobody can list it
-        except OSError as exc:
-            log.warning("agent key: verify dir %s unusable: %s", d, exc)
-            return
-        # every parent must be traversable by other accounts, or agents cannot reach the folder
-        for parent in [d, *d.resolve().parents]:
-            try:
-                if not os.stat(parent).st_mode & stat.S_IXOTH:
-                    log.warning("agent key: %s is not reachable by other accounts (o+x missing)", parent)
-                    return
-            except OSError:
-                return
-        self.verify_dir = d
 
     @property
     def can_verify(self) -> bool:
-        return self.verify_dir is not None
+        return self.owner_check
 
     def _reload(self, conn) -> None:
         cache: Dict[str, Set[str]] = {}
@@ -174,17 +153,22 @@ class AgentKeyStore:
             if sum(1 for c in self._challenges.values() if c[0] == u) >= 5:
                 raise PermissionError("확인 요청이 너무 많습니다. 잠시 후 다시 시도하세요.")
             self._challenges[nonce] = (u, now)
-        return {"nonce": nonce, "path": str(self.verify_dir / nonce)}
+        return {"nonce": nonce}
 
-    def complete_challenge(self, os_user: Optional[str], nonce: str) -> str:
-        """Check the file the agent created; on success add and return a new key for the account."""
+    def complete_challenge(self, os_user: Optional[str], nonce: str, file_path: str) -> str:
+        """Check the file the agent created in its own folder; on success add and return a new key.
+
+        Any location works because the proof is the OS-set owner + the fresh one-time content;
+        the file name must be the nonce. The agent deletes the file itself."""
         u = _norm(os_user)
         nonce = str(nonce or "").strip()
         with self._lock:
             ch = self._challenges.pop(nonce, None)
         if not ch or ch[0] != u or time.time() - ch[1] > CHALLENGE_TTL_SEC or not _NONCE_RE.match(nonce):
             raise PermissionError("확인 요청이 없거나 만료되었습니다. 다시 시도하세요.")
-        path = self.verify_dir / nonce
+        path = Path(str(file_path or ""))
+        if not path.is_absolute() or path.name != nonce:
+            raise PermissionError("확인 파일 경로가 올바르지 않습니다.")
         try:
             st = os.lstat(path)
             if not stat.S_ISREG(st.st_mode):
@@ -193,14 +177,13 @@ class AgentKeyStore:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read(256).strip()
         except FileNotFoundError:
-            raise PermissionError("확인 파일을 찾지 못했습니다. 이 PC에서 서버의 공유 폴더가 보이는지 확인하세요.")
+            raise PermissionError("서버가 확인 파일을 찾지 못했습니다. 서버에서 이 계정 폴더가 보이는지 확인하세요.")
+        except PermissionError as exc:
+            if exc.errno is None:  # our own check above
+                raise
+            raise PermissionError("서버가 확인 파일을 읽을 권한이 없습니다 (계정 폴더가 다른 계정에 닫혀 있음).")
         except OSError as exc:
             raise PermissionError(f"확인 파일을 읽지 못했습니다: {exc}")
-        finally:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
         if _norm(owner) != u or content != nonce:
             raise PermissionError("확인 파일의 소유자가 요청한 OS 계정과 다릅니다.")
         key = secrets.token_urlsafe(32)

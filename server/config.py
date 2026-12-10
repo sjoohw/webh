@@ -202,7 +202,6 @@ class Settings:
     )
     # Shared folder where local agents prove their OS account by creating a file (owner = whoami).
     # Must be reachable at the same path from users' machines (e.g. under /user/). Default: next to the DB.
-    agent_verify_dir: str = field(default_factory=lambda: os.getenv("AGENT_VERIFY_DIR", "").strip())
     # SQLite journal mode: AUTO (uses DELETE on NFS, WAL on local disk), WAL, or DELETE
     sqlite_journal_mode: str = field(
         default_factory=lambda: os.getenv("SQLITE_JOURNAL_MODE", "AUTO").strip().upper() or "AUTO"

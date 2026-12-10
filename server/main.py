@@ -306,7 +306,28 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 detail="관리자 비밀번호가 올바르지 않습니다.",
             )
 
+    def _with_live_status(report: Dict) -> Dict:
+        """Annotate access pairs with who is online / running an answer right now (in-memory, cheap)."""
+        _prune_presence()
+        online: Dict[str, int] = {}
+        for user_key, _, cnt in presence.values():
+            online[user_key] = max(online.get(user_key, 0), int(cnt or 0))
+        running = app.state.chat_runs.active_owner_keys()
+        n_online = n_running = 0
+        for p in report.get("pairs", []):
+            keys = {str(p.get("knox_id") or "").strip().lower(), str(p.get("whoami") or "").strip().lower()} - {""}
+            is_running = any(online.get(k, 0) > 0 or k in running for k in keys)
+            is_online = is_running or any(k in online for k in keys)
+            p["live"] = "running" if is_running else ("online" if is_online else "")
+            n_online += is_online
+            n_running += is_running
+        # Live users first, then the usual order
+        report["pairs"] = sorted(report.get("pairs", []), key=lambda p: {"running": 0, "online": 1}.get(p["live"], 2))
+        report["live"] = {"online": n_online, "running": n_running}
+        return report
+
     def _render_access_pairs_response(report: Dict, fmt: str):
+        report = _with_live_status(report)
         if str(fmt or "").strip().lower() in ("text", "txt", "tsv"):
             lines = [f"# Access Identity Pairs (total={report['count']})"]
             an = report["anomalies"]
@@ -377,7 +398,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 "ok": True,
                 "action": "add",
                 "entry": entry,
-                "report": app.state.db.list_access_identity_pairs(),
+                "report": _with_live_status(app.state.db.list_access_identity_pairs()),
             }
         if action in ("remove", "delete", "unban"):
             removed = app.state.db.remove_blacklist_user(target)
@@ -385,7 +406,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 "ok": True,
                 "action": "remove",
                 "removed": removed,
-                "report": app.state.db.list_access_identity_pairs(),
+                "report": _with_live_status(app.state.db.list_access_identity_pairs()),
             }
         raise HTTPException(status_code=400, detail="유효하지 않은 action입니다 (add 또는 remove).")
 
@@ -410,7 +431,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {
             "ok": True,
             "deleted": deleted,
-            "report": app.state.db.list_access_identity_pairs(),
+            "report": _with_live_status(app.state.db.list_access_identity_pairs()),
         }
 
     @app.get("/api/health")

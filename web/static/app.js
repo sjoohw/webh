@@ -746,9 +746,14 @@
       );
     });
     if (countEl) countEl.textContent = String(pairs.length);
+    const liveEl = $("adminAccessLive");
+    if (liveEl) {
+      const lv = report.live || {};
+      liveEl.innerHTML = `지금 접속 <b>${Number(lv.online || 0)}</b>명 · LLM 실행 중 <b>${Number(lv.running || 0)}</b>명`;
+    }
 
     if (!pairs.length) {
-      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--ink-muted);padding:16px;">접속 기록이 없습니다.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--ink-muted);padding:16px;">접속 기록이 없습니다.</td></tr>`;
       return;
     }
     tbody.innerHTML = "";
@@ -765,6 +770,7 @@
       tr.innerHTML = `
         <td class="mono-cell">${escapeHtml(p.knox_id || "-")}</td>
         <td class="mono-cell">${escapeHtml(p.whoami || "-")}${blBadge}</td>
+        <td>${p.live === "running" ? '<span class="admin-live is-running">⚡ LLM 실행 중</span>' : p.live === "online" ? '<span class="admin-live is-online">● 접속 중</span>' : ""}</td>
         <td class="mono-cell">${escapeHtml(p.first_seen_at || "-")}</td>
         <td class="mono-cell">${escapeHtml(p.last_seen_at || "-")}</td>
         <td class="mono-cell">${Number(p.hit_count || 0)}</td>

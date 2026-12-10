@@ -2475,6 +2475,20 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual(pair_set, {("alice.kim", "alice"), ("bob.lee", "alice")})
         self.assertEqual(len(body["anomalies"]["multi_knox_per_whoami"]), 1)
         self.assertEqual(body["anomalies"]["multi_knox_per_whoami"][0]["whoami"], "alice")
+        # Live status: both pairs are online right now, nobody is running an answer yet
+        self.assertEqual({p["live"] for p in body["pairs"]}, {"online"})
+        self.assertEqual(body["live"], {"online": 2, "running": 0})
+        self.client.post(
+            "/api/presence",
+            headers={"X-Knox-Id": "alice.kim", "X-Agent-User": "alice"},
+            json={"client_id": "tab1", "active_runs": 1},
+        )
+        live_body = self.client.post(
+            "/api/admin/access-pairs", headers={"X-Agent-User": "sec.admin"}, json={"password": "test-admin-pin"}
+        ).json()
+        self.assertEqual(live_body["pairs"][0]["knox_id"].lower(), "alice.kim")  # running users first
+        self.assertEqual(live_body["pairs"][0]["live"], "running")
+        self.assertEqual(live_body["live"], {"online": 2, "running": 1})
 
         # 5) Text/TSV format for quick CLI inspection via X-Admin-Password header
         r_txt = self.client.get(

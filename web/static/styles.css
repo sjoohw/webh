@@ -7493,20 +7493,6 @@ html, body {
   font-size: 12.5px;
   text-align: left;
 }
-[data-theme="win98"] .chat-welcome::after {
-  content: "✕";
-  position: absolute;
-  top: 6px;
-  right: 7px;
-  width: 16px;
-  height: 14px;
-  font-size: 9px;
-  line-height: 14px;
-  text-align: center;
-  color: #000000;
-  background: #c0c0c0;
-  box-shadow: var(--w98-raised);
-}
 [data-theme="win98"] .chat-welcome > * { margin-left: 18px; margin-right: 18px; }
 [data-theme="win98"] .starter-card {
   background: #c0c0c0;
@@ -7912,4 +7898,61 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Welcome window ✕ (Win98 / WinXP only): closes, then the window reopens */
+.welcome-close-btn { display: none; }
+[data-theme="win98"] .welcome-close-btn,
+[data-theme="winxp"] .welcome-close-btn {
+  display: block;
+  position: absolute;
+  margin: 0;
+  padding: 0;
+  font-family: inherit;
+  text-align: center;
+  cursor: pointer;
+  z-index: 1;
+}
+[data-theme="winxp"] .chat-welcome { position: relative; }
+[data-theme="win98"] .welcome-close-btn {
+  top: 6px;
+  right: 7px;
+  width: 16px;
+  height: 14px;
+  font-size: 9px;
+  line-height: 14px;
+  color: #000000;
+  background: #c0c0c0;
+  border: none;
+  border-radius: 0;
+  box-shadow: var(--w98-raised);
+}
+[data-theme="win98"] .welcome-close-btn:active { box-shadow: var(--w98-pressed); }
+[data-theme="winxp"] .welcome-close-btn {
+  top: 4px;
+  right: 5px;
+  width: 21px;
+  height: 21px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 19px;
+  color: #ffffff;
+  background: linear-gradient(180deg, #e9876c 0%, #d65532 45%, #c4401e 100%);
+  border: 1px solid #ffffff;
+  border-radius: 3px;
+}
+[data-theme="winxp"] .welcome-close-btn:hover { background: linear-gradient(180deg, #f2a28c 0%, #e2673f 45%, #d2512a 100%); }
+[data-theme="winxp"] .welcome-close-btn:active { background: linear-gradient(180deg, #c4401e 0%, #b8381a 100%); }
+.chat-welcome.is-closing { animation: welcome-win-close 0.22s ease-in forwards; }
+.chat-welcome.is-closed { visibility: hidden; }
+.chat-welcome.is-reopening { animation: welcome-win-open 0.45s ease-out; }
+@keyframes welcome-win-close {
+  to { transform: scale(0.15) translateY(120%); opacity: 0; }
+}
+@keyframes welcome-win-open {
+  0% { transform: scale(0.15) translateY(120%); opacity: 0; }
+  100% { transform: none; opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-welcome.is-closing, .chat-welcome.is-reopening { animation: none; }
 }

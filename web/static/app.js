@@ -6298,6 +6298,26 @@
     showToast("선택한 시점으로 되감았습니다. 수정 후 다시 전송하세요.");
   }
 
+  // Win98/WinXP welcome window: ✕ "closes" it, then it pops back like a relaunched program
+  function bindWelcomeCloseGimmick() {
+    const btn = $("welcomeCloseBtn");
+    const w = $("chatWelcome");
+    if (!btn || !w) return;
+    btn.addEventListener("click", () => {
+      if (w.classList.contains("is-closing") || w.classList.contains("is-closed")) return;
+      w.classList.add("is-closing");
+      setTimeout(() => {
+        w.classList.remove("is-closing");
+        w.classList.add("is-closed");
+        setTimeout(() => {
+          w.classList.remove("is-closed");
+          w.classList.add("is-reopening");
+          setTimeout(() => w.classList.remove("is-reopening"), 450);
+        }, 1100);
+      }, 220);
+    });
+  }
+
   // ---- Chat & 3-tier SSE Streaming Relay Loop ----
   function hideWelcome() {
     const w = $("chatWelcome");
@@ -11418,6 +11438,7 @@
   document.querySelectorAll("[data-close]").forEach((b) => (b.onclick = () => closeModal(b.dataset.close)));
   bindHubNotifications();
   bindWatchdogSettings();
+  bindWelcomeCloseGimmick();
   document.querySelectorAll(".modal").forEach((m) => {
     m.addEventListener("click", (e) => {
       if (e.target === m) closeModal(m.id);

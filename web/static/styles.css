@@ -3866,9 +3866,10 @@ html, body {
   color: var(--accent);
 }
 
+/* The whole Skill Hub page scrolls (not just the card area) */
+#tab-hub { overflow-y: auto; }
+#tab-hub .hub-container { flex: none; min-height: auto; }
 .hub-grid {
-  flex: 1;
-  overflow-y: auto;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
   gap: 14px;

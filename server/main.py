@@ -208,9 +208,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             except Exception:
                 pass
         # Skill Hub comment notifications ride on the existing heartbeat (no extra polling)
-        if knox or agent_user:
+        if agent_user:
             try:
-                resp["hub_unread"] = app.state.db.count_unread_notifications(agent_user, knox)
+                resp["hub_unread"] = app.state.db.count_unread_notifications(agent_user)
             except Exception:
                 pass
         return resp

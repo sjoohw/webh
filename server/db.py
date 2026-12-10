@@ -462,6 +462,11 @@ class SkillDB:
         with self.connect() as conn:
             self._configure_journal_mode(conn)
             conn.executescript(CORE_SCHEMA_SQL)
+            # Keep the notification table small: drop notifications read more than 90 days ago
+            conn.execute(
+                "DELETE FROM skill_notifications WHERE recipient_os = '' "
+                "OR (read_at IS NOT NULL AND read_at < datetime('now', '-90 days'))"
+            )
             # Auto-migrate older SQLite DBs cleanly
             skill_cols = {r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()}
             for col_name, col_def in (
@@ -568,16 +573,13 @@ class SkillDB:
         user_id: Optional[str] = None,
         knox_id: Optional[str] = None,
     ) -> set:
+        # "Liked by me" follows the OS account only (KNOX ID is ignored by design)
         os_u = (user_id or "").strip().lower()
-        knox_u = (knox_id or "").strip().lower()
         conds: List[str] = []
         params: List[Any] = []
         if os_u:
             conds.append("lower(os_user) = ? OR lower(user_id) = ?")
             params.extend([os_u, os_u])
-        if knox_u:
-            conds.append("lower(knox_id) = ? OR lower(user_id) = ?")
-            params.extend([knox_u, knox_u])
         if not conds:
             return set()
         rows = conn.execute(
@@ -597,6 +599,15 @@ class SkillDB:
             return items
         ids = [it["id"] for it in items]
         placeholders = ",".join("?" for _ in ids)
+        counts = {
+            r["skill_id"]: int(r["n"])
+            for r in conn.execute(
+                f"SELECT skill_id, COUNT(*) AS n FROM skill_comments WHERE deleted = 0 AND skill_id IN ({placeholders}) GROUP BY skill_id",
+                ids,
+            ).fetchall()
+        }
+        for it in items:
+            it["comment_count"] = counts.get(it["id"], 0)
         cols = "skill_id, rel_path, size_bytes, is_text, content" if include_contents else "skill_id, rel_path, size_bytes, is_text"
         rows = conn.execute(
             f"SELECT {cols} FROM skill_files WHERE skill_id IN ({placeholders}) ORDER BY rel_path ASC",
@@ -1380,31 +1391,26 @@ class SkillDB:
 
     # ------------------------------------------------------------------ comments & notifications
     @staticmethod
-    def _same_identity(os_a: str, knox_a: str, os_b: str, knox_b: str) -> bool:
-        os_a, knox_a, os_b, knox_b = (v.strip().lower() for v in (os_a or "", knox_a or "", os_b or "", knox_b or ""))
-        return bool((os_a and os_a == os_b) or (knox_a and knox_a == knox_b))
+    def _same_identity(os_a: str, os_b: str) -> bool:
+        """Comment/notification identity is the OS account (whoami) only; KNOX ID is never used
+        for ownership because users can type any value into it."""
+        a, b = (os_a or "").strip().lower(), (os_b or "").strip().lower()
+        return bool(a and a == b)
 
     @staticmethod
-    def _recipient_where(os_user: str, knox_id: str) -> Tuple[str, List[Any]]:
-        conds: List[str] = []
-        params: List[Any] = []
-        if (os_user or "").strip():
-            conds.append("(recipient_os != '' AND recipient_os = ?)")
-            params.append(os_user.strip())
-        if (knox_id or "").strip():
-            conds.append("(recipient_knox != '' AND recipient_knox = ?)")
-            params.append(knox_id.strip())
-        if not conds:
+    def _recipient_where(os_user: str) -> Tuple[str, List[Any]]:
+        uid = (os_user or "").strip().lower()
+        if not uid:
             return "0", []
-        return "(" + " OR ".join(conds) + ")", params
+        return "(recipient_os = ?)", [uid]  # recipient_os is COLLATE NOCASE (index-friendly)
 
     def list_comments(self, skill_id: int) -> List[Dict[str, Any]]:
-        """Return top-level comments with their replies (2 levels). Deleted top-level comments without
-        live replies are hidden; deleted ones with replies show as placeholders."""
+        """Return top-level comments with their replies (2 levels). Deleted comments stay in place
+        as placeholders (content cleared, deleted=True) so the thread keeps its history."""
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, parent_id, author, os_user, knox_id, content, deleted, created_at
+                SELECT id, parent_id, author, os_user, content, deleted, created_at
                 FROM skill_comments WHERE skill_id = ? ORDER BY id ASC
                 """,
                 (skill_id,),
@@ -1417,7 +1423,6 @@ class SkillDB:
                 "parent_id": r["parent_id"],
                 "author": r["author"],
                 "os_user": r["os_user"],
-                "knox_id": r["knox_id"],
                 "content": "" if r["deleted"] else r["content"],
                 "deleted": bool(r["deleted"]),
                 "created_at": r["created_at"],
@@ -1426,9 +1431,9 @@ class SkillDB:
                 item["replies"] = []
                 by_id[r["id"]] = item
                 tops.append(item)
-            elif r["parent_id"] in by_id and not r["deleted"]:
+            elif r["parent_id"] in by_id:
                 by_id[r["parent_id"]]["replies"].append(item)
-        return [t for t in tops if not t["deleted"] or t["replies"]]
+        return tops
 
     def get_comment(self, comment_id: int) -> Optional[Dict[str, Any]]:
         with self.connect() as conn:
@@ -1441,17 +1446,16 @@ class SkillDB:
         content: str,
         *,
         author: str,
-        os_user: str = "",
-        knox_id: str = "",
+        os_user: str,
         parent_id: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         """Insert a comment (depth max 2: replying to a reply attaches to its top-level comment)
-        and fan out notifications. Returns {comment, notified} or None if skill/parent is missing."""
+        and fan out notifications. Returns {comment, notified} or None if skill/parent is missing.
+        Identity (ownership + notification recipients) is the OS account only."""
         os_u = (os_user or "").strip()
-        knox_u = (knox_id or "").strip()
         with self.connect(immediate=True) as conn:
             skill = conn.execute(
-                "SELECT id, author_os_user, author_knox_id, co_authors FROM skills WHERE id = ?", (skill_id,)
+                "SELECT id, author, author_os_user, co_authors FROM skills WHERE id = ?", (skill_id,)
             ).fetchone()
             if not skill:
                 return None
@@ -1467,39 +1471,37 @@ class SkillDB:
             cur = conn.execute(
                 """
                 INSERT INTO skill_comments (skill_id, parent_id, author, os_user, knox_id, content)
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, '', ?)
                 """,
-                (skill_id, top_id, author, os_u, knox_u, content),
+                (skill_id, top_id, author, os_u, content),
             )
             comment_id = int(cur.lastrowid)
 
             # Recipients: skill owner always; for a reply also the thread starter + every other replier.
-            recipients: List[Tuple[str, str, str]] = []  # (os, knox, kind)
+            recipients: List[Tuple[str, str]] = []  # (os account lowercased, kind)
 
-            def add_recipient(r_os: str, r_knox: str, kind: str) -> None:
-                r_os, r_knox = (r_os or "").strip(), (r_knox or "").strip()
-                if not r_os and not r_knox:
+            def add_recipient(r_os: str, kind: str) -> None:
+                r_os = (r_os or "").strip().lower()
+                if not r_os or self._same_identity(r_os, os_u):
                     return
-                if self._same_identity(r_os, r_knox, os_u, knox_u):
+                if any(e_os == r_os for e_os, _ in recipients):
                     return
-                for e_os, e_knox, _ in recipients:
-                    if self._same_identity(r_os, r_knox, e_os, e_knox):
-                        return
-                recipients.append((r_os, r_knox, kind))
+                recipients.append((r_os, kind))
 
             if top_id is not None:
                 thread = conn.execute(
                     """
-                    SELECT os_user, knox_id FROM skill_comments
+                    SELECT os_user FROM skill_comments
                     WHERE (id = ? OR parent_id = ?) AND id != ? AND deleted = 0
                     ORDER BY id ASC
                     """,
                     (top_id, top_id, comment_id),
                 ).fetchall()
                 for t in thread:
-                    add_recipient(t["os_user"], t["knox_id"], "reply")
-            add_recipient(skill["author_os_user"], skill["author_knox_id"], "skill_comment")
-            # Co-authors count as owners too (stored as plain IDs: match either OS whoami or KNOX ID)
+                    add_recipient(t["os_user"], "reply")
+            # Skill owner (legacy rows without author_os_user fall back to the author name, as skill delete does)
+            add_recipient(skill["author_os_user"] or skill["author"], "skill_comment")
+            # Co-authors count as owners too (stored as OS whoami IDs)
             try:
                 co_list = json.loads(skill["co_authors"] or "[]")
             except (TypeError, ValueError):
@@ -1507,15 +1509,15 @@ class SkillDB:
             for co in co_list if isinstance(co_list, list) else []:
                 co_id = str(co or "").strip()
                 if co_id:
-                    add_recipient(co_id, co_id, "skill_comment")
+                    add_recipient(co_id, "skill_comment")
 
-            for r_os, r_knox, kind in recipients:
+            for r_os, kind in recipients:
                 conn.execute(
                     """
                     INSERT INTO skill_notifications (recipient_os, recipient_knox, skill_id, comment_id, kind, actor)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    VALUES (?, '', ?, ?, ?, ?)
                     """,
-                    (r_os, r_knox, skill_id, comment_id, kind, author),
+                    (r_os, skill_id, comment_id, kind, author),
                 )
             row = conn.execute("SELECT * FROM skill_comments WHERE id = ?", (comment_id,)).fetchone()
         return {"comment": dict(row), "notified": len(recipients)}
@@ -1529,8 +1531,8 @@ class SkillDB:
             conn.execute("DELETE FROM skill_notifications WHERE comment_id = ?", (comment_id,))
             return cur.rowcount > 0
 
-    def count_unread_notifications(self, os_user: str = "", knox_id: str = "") -> int:
-        where, params = self._recipient_where(os_user, knox_id)
+    def count_unread_notifications(self, os_user: str = "") -> int:
+        where, params = self._recipient_where(os_user)
         if where == "0":
             return 0
         with self.connect() as conn:
@@ -1539,8 +1541,8 @@ class SkillDB:
             ).fetchone()
         return int(r["cnt"])
 
-    def list_notifications(self, os_user: str = "", knox_id: str = "", *, limit: int = 30) -> List[Dict[str, Any]]:
-        where, params = self._recipient_where(os_user, knox_id)
+    def list_notifications(self, os_user: str = "", *, limit: int = 30) -> List[Dict[str, Any]]:
+        where, params = self._recipient_where(os_user)
         if where == "0":
             return []
         with self.connect() as conn:
@@ -1565,9 +1567,9 @@ class SkillDB:
         return out
 
     def mark_notifications_read(
-        self, os_user: str = "", knox_id: str = "", *, ids: Optional[List[int]] = None
+        self, os_user: str = "", *, ids: Optional[List[int]] = None
     ) -> int:
-        where, params = self._recipient_where(os_user, knox_id)
+        where, params = self._recipient_where(os_user)
         if where == "0":
             return 0
         sql = f"UPDATE skill_notifications SET read_at = CURRENT_TIMESTAMP WHERE read_at IS NULL AND {where}"

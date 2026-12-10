@@ -7787,3 +7787,12 @@ html, body {
 }
 [data-theme="winxp"] .hub-notif-head { color: #000000; background: linear-gradient(90deg, #ece9d8, #ffffff); }
 .approval-cmd.approval-comment { white-space: pre-wrap; word-break: break-word; font-family: var(--sans); font-size: 13px; }
+
+/* Skill Hub: whole card opens preview; like + comment counters; comments in own modal */
+.skill-card.is-clickable { cursor: pointer; }
+.skill-card.is-clickable .tag-row, .skill-card.is-clickable .skill-card-foot { cursor: default; }
+.skill-card-counts { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.comment-count-btn svg { fill: none; }
+.hub-comments-card { width: min(640px, calc(100vw - 32px)); }
+#hubCommentsModal .modal-body { max-height: min(70vh, 640px); overflow-y: auto; }
+#hubCommentsModal .hub-comments { margin-top: 0; border-top: 0; padding-top: 0; }

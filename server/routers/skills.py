@@ -440,31 +440,24 @@ def _prepare_validated_files(
     return prepared
 
 
-def _resolve_user(
-    header_user: Optional[str],
-    body_user: Optional[str] = None,
-    knox_id: Optional[str] = None,
-) -> str:
+def _require_os_user(header_user: Optional[str], body_user: Optional[str] = None, *, action: str = "이 기능") -> str:
+    """Hub identity (upload author, likes, comments) is the OS account (whoami via the local agent) only.
+    KNOX ID is a user-typed value used solely as the LLM API header, so it never identifies a user here."""
     h = (header_user or "").strip()
     b = (body_user or "").strip()
-    k = (knox_id or "").strip()
     if h and b and h != b:
         raise HTTPException(
             status_code=400,
             detail="접속 계정명과 요청 사용자 정보가 일치하지 않습니다.",
         )
-    user = h or b or k
-    if not user:
+    if not h:
         raise HTTPException(
             status_code=400,
-            detail="사용자 식별 정보(OS 계정명 또는 KNOX ID)가 확인되지 않았습니다. 설정에서 KNOX ID를 입력하거나 로컬 에이전트를 연결해 주세요.",
+            detail=f"{action}은(는) 로컬 에이전트 연결(OS 계정 확인) 후 이용할 수 있습니다.",
         )
-    if not _USER_ID_RE.match(user):
-        raise HTTPException(
-            status_code=400,
-            detail="유효하지 않은 계정명/KNOX ID 형식입니다.",
-        )
-    return user
+    if not _USER_ID_RE.match(h):
+        raise HTTPException(status_code=400, detail="유효하지 않은 계정명 형식입니다.")
+    return h
 
 
 def _llm_extra_headers(llm: Any, knox_id: Optional[str]) -> Optional[Dict[str, str]]:
@@ -607,9 +600,8 @@ def create_skill(
     x_agent_user: Optional[str] = Header(default=None),
     x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    author = _resolve_user(x_agent_user, payload.author, x_knox_id)
-    os_user = _clean_optional_identity(x_agent_user)
-    knox_user = _clean_optional_identity(x_knox_id)
+    os_user = _require_os_user(x_agent_user, payload.author, action="스킬 업로드")
+    author = os_user
     db = _get_db(request)
     settings = _get_settings(request)
     limiter = _get_limiter(request)
@@ -634,7 +626,7 @@ def create_skill(
             )
 
     # 2) Sliding-window upload rate limiting (per actor + per IP)
-    actor_key = f"upload:actor:{(os_user or knox_user or author).lower()}"
+    actor_key = f"upload:actor:{os_user.lower()}"
     ok_actor, retry_actor = limiter.check_and_record(
         actor_key,
         limit=settings.skill_upload_rate_limit,
@@ -704,7 +696,7 @@ def create_skill(
             tags=tags,
             author=author,
             author_os_user=os_user,
-            author_knox_id=knox_user,
+            author_knox_id="",
             co_authors=co_authors,
             security_warnings=security_warnings,
             files=validated_files,
@@ -716,29 +708,28 @@ def create_skill(
     return created
 
 
-def _comment_identity(x_agent_user: Optional[str], x_knox_id: Optional[str]) -> Tuple[str, str]:
+def _comment_identity(x_agent_user: Optional[str]) -> str:
+    """Comments use the OS account (whoami from the local agent) only. KNOX ID is a user-typed value
+    used solely as the LLM API header, so it never decides who wrote/owns a comment."""
     os_user = _clean_optional_identity(x_agent_user)
-    knox_id = _clean_optional_identity(x_knox_id)
-    if not os_user and not knox_id:
+    if not os_user:
         raise HTTPException(
             status_code=400,
-            detail="사용자 식별 정보(OS 계정명 또는 KNOX ID)가 확인되지 않았습니다. 설정에서 KNOX ID를 입력하거나 로컬 에이전트를 연결해 주세요.",
+            detail="댓글은 로컬 에이전트 연결(OS 계정 확인) 후 이용할 수 있습니다.",
         )
-    return os_user, knox_id
+    return os_user
 
 
 @router.get("/notifications")
 def list_comment_notifications(
     request: Request,
     x_agent_user: Optional[str] = Header(default=None),
-    x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     os_user = _clean_optional_identity(x_agent_user)
-    knox_id = _clean_optional_identity(x_knox_id)
     db = _get_db(request)
     return {
-        "unread": db.count_unread_notifications(os_user, knox_id),
-        "items": db.list_notifications(os_user, knox_id),
+        "unread": db.count_unread_notifications(os_user),
+        "items": db.list_notifications(os_user),
     }
 
 
@@ -747,13 +738,11 @@ def read_comment_notifications(
     request: Request,
     payload: Optional[NotificationReadRequest] = None,
     x_agent_user: Optional[str] = Header(default=None),
-    x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     os_user = _clean_optional_identity(x_agent_user)
-    knox_id = _clean_optional_identity(x_knox_id)
     db = _get_db(request)
-    marked = db.mark_notifications_read(os_user, knox_id, ids=(payload.ids if payload else None))
-    return {"marked": marked, "unread": db.count_unread_notifications(os_user, knox_id)}
+    marked = db.mark_notifications_read(os_user, ids=(payload.ids if payload else None))
+    return {"marked": marked, "unread": db.count_unread_notifications(os_user)}
 
 
 @router.get("/{skill_id}")
@@ -1312,15 +1301,12 @@ def toggle_like(
     x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     body_user = payload.user_id if payload else None
-    primary_user = _resolve_user(x_agent_user, body_user, x_knox_id)
-    os_user = _clean_optional_identity(x_agent_user) or (
-        _clean_optional_identity(body_user) if not x_knox_id else ""
-    )
-    knox_user = _clean_optional_identity(x_knox_id)
+    os_user = _require_os_user(x_agent_user, body_user, action="좋아요")
+    primary_user = os_user
 
     settings = _get_settings(request)
     limiter = _get_limiter(request)
-    like_key = f"like:{(os_user or knox_user or primary_user).lower()}"
+    like_key = f"like:{os_user.lower()}"
     ok_like, retry_like = limiter.check_and_record(
         like_key,
         limit=settings.skill_like_rate_limit,
@@ -1338,7 +1324,7 @@ def toggle_like(
         skill_id,
         user_id=primary_user,
         os_user=os_user,
-        knox_id=knox_user,
+        knox_id="",
     )
     if result is None:
         raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
@@ -1346,13 +1332,12 @@ def toggle_like(
     if status == "conflict":
         raise HTTPException(
             status_code=409,
-            detail="이미 동일 계정(OS whoami 또는 KNOX ID)으로 좋아요를 눌렀습니다.",
+            detail="이미 동일 OS 계정으로 좋아요를 눌렀습니다.",
         )
     return {
         "skill_id": skill_id,
         "user_id": primary_user,
         "os_user": os_user,
-        "knox_id": knox_user,
         "liked": liked,
         "like_count": like_count,
     }
@@ -1363,18 +1348,16 @@ def list_skill_comments(
     request: Request,
     skill_id: int,
     x_agent_user: Optional[str] = Header(default=None),
-    x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     db = _get_db(request)
     if not db.get_skill(skill_id):
         raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
     os_user = _clean_optional_identity(x_agent_user)
-    knox_id = _clean_optional_identity(x_knox_id)
     is_admin = _is_admin(_get_settings(request), os_user)
     comments = db.list_comments(skill_id)
     total = 0
     for c in [*comments, *[r for c in comments for r in c["replies"]]]:
-        mine = SkillDB._same_identity(c.pop("os_user"), c.pop("knox_id"), os_user, knox_id)
+        mine = SkillDB._same_identity(c.pop("os_user"), os_user)
         c["can_delete"] = (mine or is_admin) and not c["deleted"]
         c["mine"] = mine
         total += 0 if c["deleted"] else 1
@@ -1387,15 +1370,14 @@ def create_skill_comment(
     skill_id: int,
     payload: CommentRequest,
     x_agent_user: Optional[str] = Header(default=None),
-    x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    os_user, knox_id = _comment_identity(x_agent_user, x_knox_id)
+    os_user = _comment_identity(x_agent_user)
     content = payload.content.strip()
     if not content:
         raise HTTPException(status_code=400, detail="댓글 내용을 입력해 주세요.")
     limiter = _get_limiter(request)
     ok, retry = limiter.check_and_record(
-        f"comment:{(os_user or knox_id).lower()}", limit=COMMENT_RATE_LIMIT_PER_MIN, window_sec=60
+        f"comment:{os_user.lower()}", limit=COMMENT_RATE_LIMIT_PER_MIN, window_sec=60
     )
     if not ok:
         raise HTTPException(
@@ -1407,9 +1389,8 @@ def create_skill_comment(
     result = db.add_comment(
         skill_id,
         content,
-        author=knox_id or os_user,
+        author=os_user,
         os_user=os_user,
-        knox_id=knox_id,
         parent_id=payload.parent_id,
     )
     if result is None:
@@ -1431,14 +1412,13 @@ def delete_skill_comment(
     skill_id: int,
     comment_id: int,
     x_agent_user: Optional[str] = Header(default=None),
-    x_knox_id: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    os_user, knox_id = _comment_identity(x_agent_user, x_knox_id)
+    os_user = _comment_identity(x_agent_user)
     db = _get_db(request)
     c = db.get_comment(comment_id)
     if not c or c["skill_id"] != skill_id or c["deleted"]:
         raise HTTPException(status_code=404, detail="댓글을 찾을 수 없습니다.")
-    mine = SkillDB._same_identity(c["os_user"], c["knox_id"], os_user, knox_id)
+    mine = SkillDB._same_identity(c["os_user"], os_user)
     if not mine and not _is_admin(_get_settings(request), os_user):
         raise HTTPException(status_code=403, detail="본인이 작성한 댓글만 삭제할 수 있습니다.")
     db.delete_comment(comment_id)
@@ -1455,7 +1435,7 @@ async def extract_skill_from_chat(
     if not payload.messages:
         raise HTTPException(status_code=400, detail="추출할 대화 내용이 비어 있습니다.")
 
-    author = (x_agent_user or payload.user_id or x_knox_id or "anonymous").strip()
+    author = (x_agent_user or payload.user_id or "anonymous").strip()
     user_title = (payload.title or "").strip()
     locked_category = normalize_category(payload.category or "Default")
     user_purpose = (payload.purpose or "").strip()

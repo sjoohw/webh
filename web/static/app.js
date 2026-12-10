@@ -205,6 +205,7 @@
   // ---- Inline SVG Icons ----
   const ICONS = {
     heart: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>`,
+    comment: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`,
     heartSm: `<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>`,
     arrowUpRight: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M7 7h10v10"/></svg>`,
     trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>`,
@@ -3980,7 +3981,7 @@
       if (info.workspaceWarning) {
         showToast(`Workspace 경로 안내: ${info.workspaceWarning}`);
       }
-      $("skAuthorLabel").textContent = info.userId || state.userConfig.knox_id || "unknown";
+      $("skAuthorLabel").textContent = info.userId || "unknown";
       $("installBanner").classList.add("hidden");
       $("settingsInstallSection").classList.add("hidden");
       $("settingsConnectStatus").textContent = `연결됨 (${info.userId || "local"})`;
@@ -4024,7 +4025,7 @@
       txt.textContent = "로컬 에이전트 미연결";
       state.mcpConfiguredPort = null;
       stopHspiceAutoPoll();
-      $("skAuthorLabel").textContent = state.userConfig.knox_id || "미연결";
+      $("skAuthorLabel").textContent = "미연결";
       $("settingsInstallSection").classList.remove("hidden");
       if (!state.bannerDismissed) {
         $("installBanner").classList.remove("hidden");
@@ -5112,7 +5113,7 @@
         ? `<button class="btn btn-xs btn-update-skill install-btn" title="로컬 v${escapeHtml(localVer)} → Hub v${escapeHtml(hubVer)} 업데이트">업데이트</button>`
         : existingLocal
           ? `<button class="btn btn-xs btn-installed-skill install-btn" title="최신 버전(v${escapeHtml(localVer)})이 설치되어 있습니다">설치됨</button>`
-          : `<button class="btn btn-xs btn-primary install-btn">내 PC에 받기</button>`;
+          : `<button class="btn btn-xs btn-primary install-btn">받기</button>`;
       card.innerHTML = `
         <div class="skill-card-head">
           <div class="skill-card-titles">
@@ -5126,10 +5127,16 @@
               ${warnBadge}
             </div>
           </div>
-          <button class="like-btn ${sk.liked_by_me ? "liked" : ""}" data-like-id="${sk.id}" title="좋아요">
-            ${ICONS.heart}
-            <span>${sk.like_count}</span>
-          </button>
+          <div class="skill-card-counts">
+            <button class="like-btn ${sk.liked_by_me ? "liked" : ""}" data-like-id="${sk.id}" title="좋아요">
+              ${ICONS.heart}
+              <span>${sk.like_count}</span>
+            </button>
+            <button class="like-btn comment-count-btn" data-comment-skill-id="${sk.id}" title="댓글 보기">
+              ${ICONS.comment}
+              <span>${Number(sk.comment_count) || 0}</span>
+            </button>
+          </div>
         </div>
         <p>${escapeHtml(sk.description)}</p>
         <div class="tag-row">${tagsHtml}</div>
@@ -5142,14 +5149,22 @@
           <div class="card-actions">
             ${editBtnHtml}
             ${delBtnHtml}
-            <button class="btn btn-xs preview-btn">미리보기</button>
+            <button class="btn btn-xs comment-btn">댓글</button>
             ${installBtnHtml}
           </div>
         </div>
       `;
       const likeBtnEl = card.querySelector(".like-btn");
       likeBtnEl.onclick = () => toggleLike(sk.id, likeBtnEl);
-      card.querySelector(".preview-btn").onclick = () => openPreviewModal(sk);
+      card.querySelector(".comment-btn").onclick = () => openHubCommentsModal(sk);
+      card.querySelector(".comment-count-btn").onclick = () => openHubCommentsModal(sk);
+      // Clicking anywhere else on the card (not a button/tag) opens the preview
+      card.classList.add("is-clickable");
+      card.addEventListener("click", (ev) => {
+        if (ev.target.closest("button, a, input, textarea, select, .tag")) return;
+        if (window.getSelection && String(window.getSelection()).trim()) return;
+        openPreviewModal(sk);
+      });
       card.querySelector(".install-btn").onclick = () => installHubSkillToLocal(sk);
       const editBtn = card.querySelector(".edit-hub-btn");
       if (editBtn) editBtn.onclick = () => openHubSkillEditor(sk);
@@ -5175,8 +5190,8 @@
   }
 
   async function toggleLike(skillId, btnEl = null) {
-    if (!relay.userId && !state.userConfig.knox_id) {
-      showToast("좋아요는 로컬 에이전트 연결(whoami) 또는 KNOX ID 설정 후 이용할 수 있습니다.", true);
+    if (!relay.userId) {
+      showToast("좋아요는 로컬 에이전트 연결(OS 계정 확인) 후 이용할 수 있습니다.", true);
       openModal("installModal");
       return;
     }
@@ -5213,7 +5228,7 @@
       const res = await fetch(`/api/skills/${skillId}/like`, {
         method: "POST",
         headers: apiHeaders(),
-        body: JSON.stringify({ user_id: relay.userId || state.userConfig.knox_id }),
+        body: JSON.stringify({ user_id: relay.userId }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -6102,7 +6117,10 @@
     } catch (e) {
       return { posted: false, error: `스킬 정보를 불러오지 못했습니다: ${e.message}` };
     }
-    const who = state.userConfig.knox_id || relay.userId || "";
+    if (!relay.userId) {
+      return { posted: false, error: "로컬 에이전트가 연결되지 않아 댓글을 등록할 수 없습니다 (댓글은 OS 계정으로만 작성). 사용자에게 에이전트 연결을 안내하고 초안만 보여 주세요." };
+    }
+    const who = relay.userId;
     const detailHtml =
       `<div class="approval-meta">대상 스킬: <b>${escapeHtml(skillTitle)}</b>${who ? ` · 작성자: <b>@${escapeHtml(who)}</b>` : ""}</div>` +
       parentHtml +
@@ -9453,7 +9471,7 @@
       coInput.title = canManageCo ? "" : "원작성자 또는 관리자만 공동 저자 목록을 변경할 수 있습니다.";
     }
     $("skContent").value = data.content_md || "";
-    $("skAuthorLabel").textContent = relay.userId || state.userConfig.knox_id || "미연결";
+    $("skAuthorLabel").textContent = relay.userId || "미연결";
     const filesBox = document.querySelector("#skillModal .editor-files-box");
     const shareOpts = document.querySelector("#skillModal .share-options");
     if (filesBox) filesBox.classList.toggle("hidden", isHubEdit);
@@ -9640,7 +9658,7 @@
         coInput.classList.toggle("readonly-input", !canManageCo);
         coInput.title = canManageCo ? "" : "원작성자 또는 관리자만 공동 저자 목록을 변경할 수 있습니다.";
       }
-      const authorLabel = relay.userId || state.userConfig.knox_id || "미확인";
+      const authorLabel = relay.userId || "미연결 (에이전트 필요)";
       const baseVerLabel = baseVersion !== version ? ` · 기준 v${escapeHtml(baseVersion)}` : "";
       metaBox.innerHTML = `
         <div class="hub-upload-meta-row">
@@ -9778,8 +9796,8 @@
       }
     }
     selectedUploadLocalSkill.category = uploadCategoryRaw || "Default";
-    if (!relay.userId && !state.userConfig.knox_id) {
-      setHubUploadError("Skill Hub 업로드는 로컬 에이전트 연결 또는 KNOX ID 설정이 필요합니다.");
+    if (!relay.userId) {
+      setHubUploadError("Skill Hub 업로드는 로컬 에이전트 연결(OS 계정 확인)이 필요합니다.");
       return;
     }
 
@@ -9860,7 +9878,7 @@
           tags,
           co_authors: coAuthors,
           content_md: selectedUploadLocalSkill.content_md,
-          author: relay.userId || state.userConfig.knox_id,
+          author: relay.userId,
           files: filesPayload,
         }),
       });
@@ -10430,8 +10448,8 @@
     }));
 
     if (shareHub) {
-      if (!relay.userId && !state.userConfig.knox_id) {
-        showToast("Skill Hub 업로드는 로컬 에이전트 연결 또는 KNOX ID 설정이 필요합니다.");
+      if (!relay.userId) {
+        showToast("Skill Hub 업로드는 로컬 에이전트 연결(OS 계정 확인)이 필요합니다.");
         return;
       }
       const res = await fetch("/api/skills", {
@@ -10446,7 +10464,7 @@
           tags,
           co_authors: coAuthors,
           content_md,
-          author: relay.userId || state.userConfig.knox_id,
+          author: relay.userId,
           files: filesPayload,
         }),
       });
@@ -10595,7 +10613,7 @@
       btn.title = `최신 버전(v${localVer})이 설치되어 있습니다`;
     } else {
       btn.classList.add("btn-primary");
-      btn.textContent = "내 PC에 받기";
+      btn.textContent = "받기";
       btn.title = "";
     }
   }
@@ -10700,6 +10718,13 @@
       delBtn.onclick = showDel ? () => deleteHubSkill(sk) : null;
     }
     $("previewOpenGeditBtn").classList.toggle("hidden", !sk.isLocal);
+    const cmtBtn = $("previewCommentsBtn");
+    if (cmtBtn) {
+      const isHub = !sk.isLocal && !sk.isDefault && sk.id;
+      cmtBtn.classList.toggle("hidden", !isHub);
+      cmtBtn.textContent = `댓글 ${Number(sk.comment_count) || 0}`;
+      cmtBtn.onclick = isHub ? () => openHubCommentsModal(sk) : null;
+    }
     updatePreviewInstallButton(sk);
     $("previewUseInChatBtn").classList.toggle("hidden", !sk.isLocal && !sk.isDefault);
     const dlBtn = $("previewDownloadMdBtn");
@@ -10710,9 +10735,7 @@
     sk.currentPreviewFilePath = "";
     if (!sk.isLocal && !sk.isDefault && sk.id) {
       loadPreviewRelatedSkills(sk.id);
-      loadHubComments(sk.id);
     } else {
-      hideHubComments();
       previewRelatedSeq++;
       const relBox = $("previewRelatedSkills");
       if (relBox) {
@@ -10807,9 +10830,37 @@
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   }
 
+  function openHubCommentsModal(sk, focusCommentId = null) {
+    if (!sk || !sk.id) return;
+    $("hubCommentsTitle").textContent = sk.title ? `댓글 · ${sk.title}` : "댓글";
+    $("hubCommentsMeta").textContent = sk.author ? `@${sk.author}${sk.slug ? ` · /${sk.slug}` : ""}` : "";
+    const box = $("hubCommentsBox");
+    if (box) box.innerHTML = "";
+    openModal("hubCommentsModal");
+    loadHubComments(sk.id, focusCommentId);
+  }
+
+  // Keep the comment counters on cards / preview in sync after loading or posting
+  function syncHubCommentCount(skillId, total) {
+    const n = Number(total) || 0;
+    [state.hubSkills, state.top5Skills].forEach((list) => {
+      (list || []).forEach((it) => {
+        if (it.id === skillId) it.comment_count = n;
+      });
+    });
+    document.querySelectorAll(`.comment-count-btn[data-comment-skill-id="${skillId}"] span`).forEach((el) => {
+      el.textContent = String(n);
+    });
+    const cmtBtn = $("previewCommentsBtn");
+    if (cmtBtn && !cmtBtn.classList.contains("hidden") && state.previewSkill && state.previewSkill.id === skillId) {
+      state.previewSkill.comment_count = n;
+      cmtBtn.textContent = `댓글 ${n}`;
+    }
+  }
+
   function hideHubComments() {
     hubCommentsSeq++;
-    const box = $("previewComments");
+    const box = $("hubCommentsBox");
     if (box) {
       box.classList.add("hidden");
       box.innerHTML = "";
@@ -10817,7 +10868,7 @@
   }
 
   async function loadHubComments(skillId, focusCommentId = null) {
-    const box = $("previewComments");
+    const box = $("hubCommentsBox");
     if (!box) return;
     const seq = ++hubCommentsSeq;
     box.classList.remove("hidden");
@@ -10833,10 +10884,11 @@
   }
 
   function renderHubComments(skillId, data, focusCommentId = null) {
-    const box = $("previewComments");
+    const box = $("hubCommentsBox");
     if (!box) return;
+    syncHubCommentCount(skillId, data?.total);
     const comments = Array.isArray(data?.comments) ? data.comments : [];
-    const canWrite = Boolean(relay.userId || state.userConfig.knox_id);
+    const canWrite = Boolean(relay.userId); // comments are tied to the OS account only
 
     const itemHtml = (c, topId, isReply) => {
       const actions = c.deleted
@@ -10850,7 +10902,7 @@
             <span class="hc-time">${escapeHtml(formatCommentTime(c.created_at))}</span>
             <span class="hc-actions">${canWrite ? actions : ""}</span>
           </div>
-          <div class="hc-body${c.deleted ? " is-deleted" : ""}">${c.deleted ? "삭제된 댓글입니다." : escapeHtml(c.content)}</div>
+          <div class="hc-body${c.deleted ? " is-deleted" : ""}">${c.deleted ? "(삭제된 댓글입니다)" : escapeHtml(c.content)}</div>
         </div>`;
     };
 
@@ -10880,7 +10932,7 @@
               <textarea maxlength="2000" rows="2" placeholder="사용 후기, 질문, 개선 제안을 남겨 주세요"></textarea>
               <div class="hc-form-actions"><button type="submit" class="btn btn-xs btn-primary">댓글 등록</button></div>
             </form>`
-          : '<div class="empty-hint">댓글을 쓰려면 설정에서 KNOX ID를 입력하거나 로컬 에이전트를 연결해 주세요.</div>'
+          : '<div class="empty-hint">댓글을 쓰려면 로컬 에이전트를 연결해 주세요 (OS 계정으로 작성됩니다).</div>'
       }`;
 
     const submit = async (form, parentId) => {
@@ -10984,6 +11036,11 @@
   async function loadHubNotifications() {
     const list = $("hubNotifList");
     if (!list) return;
+    if (!relay.userId) {
+      list.innerHTML = '<div class="empty-hint">댓글 알림은 로컬 에이전트 연결(OS 계정) 후 볼 수 있습니다.</div>';
+      setHubUnread(0);
+      return;
+    }
     try {
       const res = await fetch("/api/skills/notifications", { headers: apiHeaders() });
       if (!res.ok) throw new Error("알림을 불러오지 못했습니다.");
@@ -11023,8 +11080,7 @@
           try {
             const r = await fetch(`/api/skills/${btn.dataset.sid}`, { headers: apiHeaders() });
             if (!r.ok) throw new Error("스킬을 찾을 수 없습니다 (삭제되었을 수 있습니다).");
-            openPreviewModal(await r.json());
-            loadHubComments(Number(btn.dataset.sid), Number(btn.dataset.cid));
+            openHubCommentsModal(await r.json(), Number(btn.dataset.cid));
           } catch (e) {
             showToast(e.message, true);
           }
@@ -11073,7 +11129,7 @@
   function openModal(id) { $(id).classList.remove("hidden"); }
   function closeModal(id) {
     $(id).classList.add("hidden");
-    if (id === "previewModal") hideHubComments();
+    if (id === "hubCommentsModal") hideHubComments();
     if (id === "installModal") stopAutoPolling();
     if (id === "skillModal") state.editingHubSkillId = null;
     if (id === "adminAccessModal") resetAdminAccessModalState();

@@ -1025,15 +1025,33 @@ C:\&gt; SPICEMATE.EXE /HSPICE<span class="dos-cursor"></span></div>
         </div>
         <pre id="previewContent" class="preview-pre"></pre>
         <div id="previewRelatedSkills" class="preview-related-box hidden"></div>
-        <section id="previewComments" class="hub-comments hidden" aria-label="댓글"></section>
       </div>
       <div class="modal-footer">
         <button id="previewEditHubBtn" class="btn hidden">수정</button>
         <button id="previewDeleteHubBtn" class="btn btn-danger hidden">삭제</button>
+        <button id="previewCommentsBtn" class="btn hidden">댓글</button>
         <button id="previewOpenGeditBtn" class="btn hidden">gedit으로 열기</button>
         <button id="previewDownloadMdBtn" class="btn btn-ghost">.md 파일 다운로드</button>
         <button id="previewUseInChatBtn" class="btn btn-primary hidden">채팅에 적용</button>
-        <button id="previewInstallLocalBtn" class="btn btn-primary">내 PC에 받기</button>
+        <button id="previewInstallLocalBtn" class="btn btn-primary">받기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Skill Hub Comments -->
+  <div id="hubCommentsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="hubCommentsTitle">
+    <div class="modal-card hub-comments-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="hubCommentsTitle">댓글</h2>
+          <div id="hubCommentsMeta" class="modal-sub"></div>
+        </div>
+        <button class="btn-icon modal-close" data-close="hubCommentsModal" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <section id="hubCommentsBox" class="hub-comments" aria-label="댓글"></section>
       </div>
     </div>
   </div>

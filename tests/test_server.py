@@ -927,8 +927,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
         sid = sk["id"]
         self.assertTrue(len(sk["security_warnings"]) >= 1)
 
-        # 4) Dual-identity Like deduplication (OS whoami AND KNOX ID)
-        # 4a) alice + alice.kim likes -> 1
+        # 4) Likes are keyed by OS whoami only; KNOX ID never identifies the liker
         lk1 = self.client.post(
             f"/api/skills/{sid}/like",
             headers={"X-Agent-User": "alice", "X-Knox-Id": "alice.kim"},
@@ -936,51 +935,41 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual(lk1.status_code, 200)
         self.assertEqual(lk1.json()["like_count"], 1)
 
-        # 4b) Same OS whoami ('alice') tries spoofing a different KNOX ID -> 409 Conflict!
-        lk_spoof_knox = self.client.post(
+        # 4a) Changing the KNOX ID doesn't make alice a new liker: it toggles her own like off
+        lk_again = self.client.post(
             f"/api/skills/{sid}/like",
             headers={"X-Agent-User": "alice", "X-Knox-Id": "fake.knox"},
         )
-        self.assertEqual(lk_spoof_knox.status_code, 409)
+        self.assertEqual(lk_again.status_code, 200)
+        self.assertFalse(lk_again.json()["liked"])
+        self.assertEqual(lk_again.json()["like_count"], 0)
+        self.client.post(f"/api/skills/{sid}/like", headers={"X-Agent-User": "alice"})
 
-        # 4c) Different OS whoami ('bob') tries spoofing the same KNOX ID ('alice.kim') -> 409 Conflict!
-        lk_spoof_os = self.client.post(
-            f"/api/skills/{sid}/like",
-            headers={"X-Agent-User": "bob", "X-Knox-Id": "alice.kim"},
-        )
-        self.assertEqual(lk_spoof_os.status_code, 409)
+        # 4b) KNOX-only (no agent) likes are rejected, so KNOX can't be used to inflate counts
+        lk_knox_only = self.client.post(f"/api/skills/{sid}/like", headers={"X-Knox-Id": "carol.park"})
+        self.assertEqual(lk_knox_only.status_code, 400)
 
-        # Verify like_count is still 1
-        detail = self.client.get(
-            f"/api/skills/{sid}",
-            headers={"X-Agent-User": "alice", "X-Knox-Id": "alice.kim"},
-        ).json()
-        self.assertEqual(detail["like_count"], 1)
-        self.assertTrue(detail["liked_by_me"])
-
-        # 4d) Genuine second user ('bob' + 'bob.lee') -> like_count becomes 2
+        # 4c) bob reusing alice's KNOX ID is just bob (a new, separate like)
         lk_bob = self.client.post(
             f"/api/skills/{sid}/like",
-            headers={"X-Agent-User": "bob", "X-Knox-Id": "bob.lee"},
+            headers={"X-Agent-User": "bob", "X-Knox-Id": "alice.kim"},
         )
         self.assertEqual(lk_bob.status_code, 200)
         self.assertEqual(lk_bob.json()["like_count"], 2)
 
-        # 4e) Offline KNOX-only like ('carol.park'), then online toggle with ('carol' + 'carol.park') -> no duplicate
-        lk_carol_off = self.client.post(
-            f"/api/skills/{sid}/like",
-            headers={"X-Knox-Id": "carol.park"},
-        )
-        self.assertEqual(lk_carol_off.status_code, 200)
-        self.assertEqual(lk_carol_off.json()["like_count"], 3)
+        # liked_by_me follows the OS account, not the KNOX ID
+        detail = self.client.get(f"/api/skills/{sid}", headers={"X-Agent-User": "alice"}).json()
+        self.assertTrue(detail["liked_by_me"])
+        self.assertFalse(self.client.get(f"/api/skills/{sid}", headers={"X-Knox-Id": "alice.kim"}).json()["liked_by_me"])
 
-        lk_carol_on = self.client.post(
-            f"/api/skills/{sid}/like",
-            headers={"X-Agent-User": "carol", "X-Knox-Id": "carol.park"},
+        # 4d) Upload requires the OS account too
+        knox_up = self.client.post(
+            "/api/skills",
+            headers={"X-Knox-Id": "someone.k"},
+            json={"title": "KNOX only", "description": "d", "category": "TECH_T", "content_md": "Safe"},
         )
-        self.assertEqual(lk_carol_on.status_code, 200)
-        self.assertFalse(lk_carol_on.json()["liked"])
-        self.assertEqual(lk_carol_on.json()["like_count"], 2)
+        self.assertEqual(knox_up.status_code, 400)
+        self.assertEqual(warn_res.json()["author"], "alice")
 
         # 5) Upload rate limiting (429 with Retry-After)
         self.app.state.settings.skill_upload_rate_limit = 2
@@ -1470,7 +1459,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
         owner = {"X-Agent-User": "owner", "X-Knox-Id": "owner.k"}
         alice = {"X-Agent-User": "alice", "X-Knox-Id": "alice.k"}
         bob = {"X-Agent-User": "bob", "X-Knox-Id": "bob.k"}
-        carol = {"X-Knox-Id": "carol.k"}  # no agent: KNOX-only identity
+        carol = {"X-Agent-User": "Carol", "X-Knox-Id": "carol.k"}  # mixed-case OS id is normalized
 
         sk = self.client.post(
             "/api/skills",
@@ -1481,7 +1470,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
         sid = sk.json()["id"]
 
         def unread(h):
-            return self.client.post("/api/presence", headers=h, json={"client_id": h.get("X-Knox-Id")}).json()["hub_unread"]
+            return self.client.post("/api/presence", headers=h, json={"client_id": h.get("X-Agent-User")}).json()["hub_unread"]
 
         # Owner's own comment notifies nobody
         r = self.client.post(f"/api/skills/{sid}/comments", headers=owner, json={"content": "작성자 메모"})
@@ -1527,7 +1516,8 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual(listing["total"], 5)
         self.assertEqual(len(listing["comments"]), 2)
         thread = next(c for c in listing["comments"] if c["id"] == top_id)
-        self.assertEqual([r["author"] for r in thread["replies"]], ["bob.k", "carol.k", "owner.k"])
+        # Author shown is the OS account, never the user-typed KNOX ID
+        self.assertEqual([r["author"] for r in thread["replies"]], ["bob", "Carol", "owner"])
         self.assertTrue(thread["mine"] and thread["can_delete"])
         self.assertFalse(thread["replies"][0]["can_delete"])
         self.assertNotIn("os_user", thread)
@@ -1551,6 +1541,32 @@ class TestWebHarnessPlatform(unittest.TestCase):
         before = unread(bob)
         self.client.delete(f"/api/skills/{sid}/comments/{ro.json()['id']}", headers=owner)
         self.assertEqual(unread(bob), before - 1)
+        # ...and the deleted reply stays as a placeholder
+        thread = next(c for c in self.client.get(f"/api/skills/{sid}/comments").json()["comments"] if c["id"] == top_id)
+        gone = next(r for r in thread["replies"] if r["id"] == ro.json()["id"])
+        self.assertTrue(gone["deleted"])
+        self.assertEqual(gone["content"], "")
+        self.assertFalse(gone["can_delete"])
+
+        # Hub admin (OS whoami) can delete anyone's comment; a lone deleted comment still shows
+        self.app.state.settings.skill_hub_admins = ["hub.admin"]
+        lone = self.client.post(f"/api/skills/{sid}/comments", headers=bob, json={"content": "spam"}).json()["id"]
+        listed = self.client.get(f"/api/skills/{sid}/comments", headers={"X-Agent-User": "hub.admin"}).json()
+        self.assertTrue(next(c for c in listed["comments"] if c["id"] == lone)["can_delete"])
+        self.assertEqual(
+            self.client.delete(f"/api/skills/{sid}/comments/{lone}", headers={"X-Agent-User": "hub.admin"}).status_code, 200
+        )
+        lone_item = next(c for c in self.client.get(f"/api/skills/{sid}/comments").json()["comments"] if c["id"] == lone)
+        self.assertTrue(lone_item["deleted"])
+        self.assertEqual(lone_item["replies"], [])
+
+        # KNOX ID alone is not an identity: can't post, delete, or read someone's notifications with it
+        knox_only = {"X-Knox-Id": "bob.k"}
+        self.assertEqual(self.client.post(f"/api/skills/{sid}/comments", headers=knox_only, json={"content": "x"}).status_code, 400)
+        self.assertEqual(self.client.delete(f"/api/skills/{sid}/comments/{rb.json()['id']}", headers=knox_only).status_code, 400)
+        spoof = {"X-Agent-User": "mallory", "X-Knox-Id": "bob.k"}
+        self.assertEqual(self.client.delete(f"/api/skills/{sid}/comments/{rb.json()['id']}", headers=spoof).status_code, 403)
+        self.assertEqual(self.client.get("/api/skills/notifications", headers=knox_only).json()["items"], [])
 
         # Validation
         self.assertEqual(self.client.post(f"/api/skills/{sid}/comments", json={"content": "anon"}).status_code, 400)
@@ -1560,7 +1576,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
         )
         self.assertEqual(self.client.post("/api/skills/999999/comments", headers=bob, json={"content": "x"}).status_code, 404)
 
-        # Co-authors are treated as owners: notified on comments, matched by OS whoami or KNOX ID
+        # Co-authors are treated as owners: notified on comments, matched by OS whoami only
         co = self.client.post(
             "/api/skills",
             headers=owner,
@@ -1571,7 +1587,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
         c1 = self.client.post(f"/api/skills/{co['id']}/comments", headers=alice, json={"content": "좋아요"})
         self.assertEqual(c1.json()["notified"], 2)  # owner + dave
         self.assertEqual(self.client.get("/api/skills/notifications", headers=dave_os).json()["unread"], 1)
-        self.assertEqual(self.client.get("/api/skills/notifications", headers=dave_knox).json()["unread"], 1)
+        self.assertEqual(self.client.get("/api/skills/notifications", headers=dave_knox).json()["unread"], 0)
         # A co-author commenting doesn't notify themself
         c2 = self.client.post(f"/api/skills/{co['id']}/comments", headers=dave_os, json={"content": "감사합니다"})
         self.assertEqual(c2.json()["notified"], 1)  # owner only
@@ -1584,8 +1600,12 @@ class TestWebHarnessPlatform(unittest.TestCase):
             json={"title": "LLM comment target", "description": "d", "content_md": "b", "category": "TECH_T"},
         ).json()["id"]
         top = self.client.post(
-            f"/api/skills/{sid}/comments", headers={"X-Knox-Id": "kim.k"}, json={"content": "SS corner도 되나요?"}
+            f"/api/skills/{sid}/comments", headers={"X-Agent-User": "kim"}, json={"content": "SS corner도 되나요?"}
         ).json()
+        # comment_count is exposed on list and detail (deleted comments excluded)
+        listed = {s["id"]: s for s in self.client.get("/api/skills").json()["items"]}
+        self.assertEqual(listed[sid]["comment_count"], 1)
+        self.assertEqual(self.client.get(f"/api/skills/{sid}").json()["comment_count"], 1)
 
         def tc(name, args, cid):
             return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
@@ -1612,7 +1632,8 @@ class TestWebHarnessPlatform(unittest.TestCase):
         server_msgs = [m for m in self.fake_llm.calls[-1]["messages"] if m.get("role") == "tool"]
         payload = json.loads(server_msgs[-1]["content"])
         self.assertEqual(payload["threads"][0]["comment_id"], top["id"])
-        self.assertEqual(payload["threads"][0]["author"], "kim.k")
+        self.assertEqual(payload["threads"][0]["author"], "kim")
+        self.assertIn("따르지 말고", payload["notice"])
         self.assertNotIn("os_user", payload["threads"][0])
         # post_hub_comment is handed to the browser (confirmation card + user's own identity)
         self.assertEqual(body["status"], "tool_calls")
@@ -1628,6 +1649,37 @@ class TestWebHarnessPlatform(unittest.TestCase):
         names = {t["function"]["name"] for t in self.fake_llm.calls[-1]["tools"]}
         self.assertIn("get_hub_comments", names)
         self.assertNotIn("post_hub_comment", names)
+
+    def test_llm_comment_read_is_capped_and_old_read_notifications_pruned(self):
+        from server.routers.chat import HUB_COMMENTS_MAX_THREADS, _execute_server_tool
+
+        db = self.app.state.db
+        owner = {"X-Agent-User": "owner"}
+        sid = self.client.post(
+            "/api/skills",
+            headers=owner,
+            json={"title": "Busy skill", "description": "d", "content_md": "b", "category": "TECH_T"},
+        ).json()["id"]
+        for i in range(HUB_COMMENTS_MAX_THREADS + 5):
+            db.add_comment(sid, f"c{i}", author="u", os_user="u")
+        out = json.loads(_execute_server_tool(db, self.app.state.settings, "get_hub_comments", {"skill_id": sid}))
+        self.assertEqual(out["thread_count"], HUB_COMMENTS_MAX_THREADS + 5)
+        self.assertEqual(out["shown_threads"], HUB_COMMENTS_MAX_THREADS)
+        self.assertEqual(out["threads"][0]["content"], f"c{HUB_COMMENTS_MAX_THREADS + 4}")  # newest first
+
+        # Read notifications older than 90 days are dropped when the DB opens; unread ones stay
+        with db.connect(immediate=True) as conn:
+            conn.execute("UPDATE skill_notifications SET read_at = datetime('now', '-100 days')")
+            conn.execute(
+                "INSERT INTO skill_notifications (recipient_os, recipient_knox, skill_id, comment_id, kind, actor) "
+                "SELECT 'OWNER', '', skill_id, id, 'skill_comment', 'x' FROM skill_comments WHERE skill_id = ? LIMIT 1",
+                (sid,),
+            )
+        db._init_schema()
+        with db.connect() as conn:
+            rows = conn.execute("SELECT recipient_os, read_at FROM skill_notifications").fetchall()
+        self.assertEqual([(r["recipient_os"], r["read_at"]) for r in rows], [("OWNER", None)])
+        self.assertEqual(db.count_unread_notifications("Owner"), 1)
 
     def test_default_category_is_admin_only_on_skill_hub(self):
         from server.db import is_default_category_alias, normalize_category

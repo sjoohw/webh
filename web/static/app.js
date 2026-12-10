@@ -6071,13 +6071,85 @@
     return out;
   }
 
-  async function requestToolApproval(sRun, fnName, fnArgs) {
+  // LLM-requested Skill Hub comment: always confirmed by the user, then posted with the user's own identity headers.
+  async function runPostHubCommentTool(sRun, sessionId, fnArgs) {
+    if (isNightRunActiveForSession(sessionId)) {
+      return {
+        posted: false,
+        error: "자율 실행(사용자 부재) 중에는 댓글을 등록하지 않습니다. 등록할 내용은 최종 답변에 초안으로 남겨 주세요.",
+      };
+    }
+    const skillId = Number(fnArgs?.skill_id);
+    const content = String(fnArgs?.content || "").trim().slice(0, 2000);
+    const parentId = fnArgs?.parent_comment_id ? Number(fnArgs.parent_comment_id) : null;
+    if (!Number.isInteger(skillId) || skillId <= 0 || !content) {
+      return { posted: false, error: "skill_id(정수)와 content가 필요합니다." };
+    }
+    let skillTitle = `#${skillId}`;
+    let parentHtml = "";
+    try {
+      const r = await fetch(`/api/skills/${skillId}`, { headers: apiHeaders() });
+      if (!r.ok) return { posted: false, error: `skill_id=${skillId} 스킬을 찾을 수 없습니다.` };
+      skillTitle = (await r.json()).title || skillTitle;
+      if (parentId) {
+        const cr = await fetch(`/api/skills/${skillId}/comments`, { headers: apiHeaders() });
+        const all = cr.ok ? (await cr.json()).comments || [] : [];
+        const flat = all.flatMap((c) => [c, ...(c.replies || [])]);
+        const target = flat.find((c) => c.id === parentId);
+        if (!target) return { posted: false, error: `comment_id=${parentId} 댓글을 찾을 수 없습니다. get_hub_comments로 다시 확인하세요.` };
+        parentHtml = `<div class="approval-meta">답글 대상: <b>@${escapeHtml(target.author || "")}</b> — ${escapeHtml(String(target.content || "").slice(0, 120))}</div>`;
+      }
+    } catch (e) {
+      return { posted: false, error: `스킬 정보를 불러오지 못했습니다: ${e.message}` };
+    }
+    const who = state.userConfig.knox_id || relay.userId || "";
+    const detailHtml =
+      `<div class="approval-meta">대상 스킬: <b>${escapeHtml(skillTitle)}</b>${who ? ` · 작성자: <b>@${escapeHtml(who)}</b>` : ""}</div>` +
+      parentHtml +
+      `<pre class="approval-cmd approval-comment">${escapeHtml(content)}</pre>` +
+      `<div class="approval-meta">등록하면 스킬 작성자·스레드 참여자에게 알림이 갑니다.</div>`;
+    const approval = await requestToolApproval(sRun, "post_hub_comment", fnArgs, {
+      force: true,
+      detailHtml,
+      heading: parentId ? "Skill Hub 답글을 내 이름으로 등록할까요?" : "Skill Hub 댓글을 내 이름으로 등록할까요?",
+    });
+    if (!approval.allowed) {
+      return { posted: false, cancelled: true, error: "사용자가 등록을 취소했습니다. 같은 내용으로 다시 시도하지 마세요." };
+    }
+    try {
+      const res = await fetch(`/api/skills/${skillId}/comments`, {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify(parentId ? { content, parent_id: parentId } : { content }),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) return { posted: false, error: out.detail || `댓글 등록 실패 (HTTP ${res.status})` };
+      showToast(`'${skillTitle}'에 ${parentId ? "답글" : "댓글"}을 등록했습니다.`);
+      return {
+        posted: true,
+        comment_id: out.id,
+        parent_comment_id: out.parent_id,
+        skill_id: skillId,
+        skill_title: skillTitle,
+        notified: out.notified,
+      };
+    } catch (e) {
+      return { posted: false, error: `댓글 등록 실패: ${e.message}` };
+    }
+  }
+
+  // opts.force: always ask (ignores approval gate / session auto-approve) and hides "auto" — used for
+  // actions taken publicly in the user's name (e.g. posting a Skill Hub comment).
+  async function requestToolApproval(sRun, fnName, fnArgs, opts = {}) {
     const sessAutoApprove = Boolean(sRun?.session?._autoApprove) || (sRun?.sessionId === state.activeSessionId && state.sessionAutoApprove);
-    if (!state.approvalGate || sessAutoApprove || !APPROVAL_REQUIRED_TOOLS.has(fnName)) {
+    if (!opts.force && (!state.approvalGate || sessAutoApprove || !APPROVAL_REQUIRED_TOOLS.has(fnName))) {
       return { allowed: true };
     }
+    const cardOpts = opts.force ? { noAuto: true, heading: opts.heading || "" } : {};
     let detailHtml = "";
-    if (fnName === "write_file") {
+    if (opts.detailHtml) {
+      detailHtml = opts.detailHtml;
+    } else if (fnName === "write_file") {
       let existingContent = "";
       let isNew = false;
       try {
@@ -6106,7 +6178,7 @@
         settled = true;
         sRun.pendingApproval = null;
         renderWorkspaceTree();
-        if (decision === "auto") {
+        if (decision === "auto" && !opts.force) {
           if (sRun.session) sRun.session._autoApprove = true;
           if (state.activeSessionId === sRun.sessionId) {
             state.sessionAutoApprove = true;
@@ -6119,7 +6191,7 @@
       };
       sRun.statusLabel = `승인 대기 중 (${fnName})...`;
       sRun.lastActivityAt = Date.now();
-      sRun.pendingApproval = { toolName: fnName, detailHtml, onDecision, resolve };
+      sRun.pendingApproval = { toolName: fnName, detailHtml, onDecision, resolve, cardOpts };
       renderWorkspaceTree();
       const sessTag = sRun.session?.title ? `[${sRun.session.title}] ` : "";
       notifyUserEvent("실행 승인 대기", `${sessTag}${fnName} 실행 승인이 필요합니다.`, {
@@ -6135,7 +6207,7 @@
         );
       }
       if (sRun.view) {
-        sRun.view.showApprovalCard(fnName, detailHtml, onDecision);
+        sRun.view.showApprovalCard(fnName, detailHtml, onDecision, cardOpts);
       }
     });
   }
@@ -6371,7 +6443,7 @@
     }
     if (sRun.pendingApproval) {
       const pa = sRun.pendingApproval;
-      view.showApprovalCard(pa.toolName, pa.detailHtml, pa.onDecision);
+      view.showApprovalCard(pa.toolName, pa.detailHtml, pa.onDecision, pa.cardOpts || {});
     } else if (sRun.pendingQuestion) {
       const pq = sRun.pendingQuestion;
       view.showQuestionCard(pq.payload, pq.onDone, { narration: pq.narration || "" });
@@ -6835,6 +6907,9 @@
       if (raw === "update_task_plan") {
         return { key: "update_task_plan", icon: "📋", label: "작업 계획", kind: "skill" };
       }
+      if (raw === "post_hub_comment") {
+        return { key: "post_hub_comment", icon: "💬", label: "댓글 등록", kind: "skill" };
+      }
       if (isQuietTraceTool(raw)) {
         return { key: "__quiet__", icon: "🔍", label: "탐색", kind: "quiet" };
       }
@@ -7293,20 +7368,23 @@
         if (streamedText) copyMsgBtn.classList.remove("hidden");
         if (shouldScroll) scrollChatBottom();
       },
-      showApprovalCard(toolName, detailHtml, onDecision) {
+      showApprovalCard(toolName, detailHtml, onDecision, cardOpts = {}) {
         statusLine.classList.remove("hidden");
         statusLabel.textContent = `승인 대기 중 (${toolName})...`;
+        const heading = cardOpts.heading
+          ? `<strong>${escapeHtml(cardOpts.heading)}</strong>`
+          : `<strong>${escapeHtml(toolName)}</strong> 실행을 승인할까요?`;
         approvalSlot.innerHTML = `
           <div class="approval-card">
             <div class="approval-head">
               <span class="approval-badge">APPROVAL</span>
-              <strong>${escapeHtml(toolName)}</strong> 실행을 승인할까요?
+              ${heading}
             </div>
             ${detailHtml}
             <div class="approval-btns">
-              <button type="button" class="btn btn-primary btn-xs appr-allow">허용</button>
-              <button type="button" class="btn btn-xs appr-auto">이번 세션 자동 허용</button>
-              <button type="button" class="btn btn-ghost btn-xs appr-deny">거부</button>
+              <button type="button" class="btn btn-primary btn-xs appr-allow">${cardOpts.noAuto ? "등록" : "허용"}</button>
+              ${cardOpts.noAuto ? "" : '<button type="button" class="btn btn-xs appr-auto">이번 세션 자동 허용</button>'}
+              <button type="button" class="btn btn-ghost btn-xs appr-deny">${cardOpts.noAuto ? "취소" : "거부"}</button>
             </div>
           </div>
         `;
@@ -7315,7 +7393,8 @@
           onDecision(dec);
         };
         approvalSlot.querySelector(".appr-allow").onclick = () => done("allow");
-        approvalSlot.querySelector(".appr-auto").onclick = () => done("auto");
+        const autoBtn = approvalSlot.querySelector(".appr-auto");
+        if (autoBtn) autoBtn.onclick = () => done("auto");
         approvalSlot.querySelector(".appr-deny").onclick = () => done("deny");
         scrollChatBottom();
       },
@@ -8231,6 +8310,12 @@
                 allowed: true,
                 presetResult: JSON.stringify(planRes),
               });
+              continue;
+            }
+            if (fnName === "post_hub_comment") {
+              const result = await runPostHubCommentTool(sRun, sessionId, fnArgs);
+              throwIfCancelled();
+              preparedCalls.push({ idx, tc, fnName, fnArgs, allowed: true, presetResult: JSON.stringify(result) });
               continue;
             }
             if (fnName === "ask_user_question") {

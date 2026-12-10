@@ -24,7 +24,7 @@ from server.response_styles import (
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
-SERVER_TOOL_NAMES = {"search_skill_hub", "get_hub_skill"}
+SERVER_TOOL_NAMES = {"search_skill_hub", "get_hub_skill", "get_hub_comments"}
 HYBRID_INSTALL_TOOL = "install_hub_skill"
 LOCAL_TOOL_NAMES = {
     "read_file",
@@ -39,6 +39,7 @@ LOCAL_TOOL_NAMES = {
 }
 BROWSER_UI_TOOL_NAMES = {
     "ask_user_question",
+    "post_hub_comment",
     "update_task_plan",
 }
 
@@ -52,6 +53,7 @@ MAX_AUTO_ROUTED_HUB_SKILLS = 4
 # Mutating / execution tools excluded when Plan Mode is active
 PLAN_MODE_BLOCKED_EXACT = {
     "write_file",
+    "post_hub_comment",
     "run_cmd",
     "save_local_skill",
     HYBRID_INSTALL_TOOL,
@@ -62,6 +64,38 @@ PLAN_MODE_BLOCKED_EXACT = {
 PLAN_MODE_BLOCKED_PREFIXES = ("submit_", "write_", "delete_", "remove_", "run_", "promote_", "monitor_")
 
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_hub_comments",
+            "description": "Skill Hub 스킬(skill_id)에 달린 댓글과 대댓글을 조회합니다. 질문 정리, 답변 초안 작성, 답글 대상(comment_id) 확인에 사용하세요.",
+            "parameters": {
+                "type": "object",
+                "properties": {"skill_id": {"type": "integer", "description": "Skill Hub의 스킬 ID"}},
+                "required": ["skill_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "post_hub_comment",
+            "description": (
+                "사용자 이름으로 Skill Hub 스킬에 댓글 또는 답글을 등록합니다. 사용자가 댓글/답글 작성을 요청했을 때만 사용하세요. "
+                "등록 전 사용자에게 확인 카드가 표시되며, 사용자가 거절하면 등록되지 않습니다. "
+                "답글은 parent_comment_id에 get_hub_comments로 확인한 댓글 ID를 넣으세요 (댓글 깊이는 2단계)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "skill_id": {"type": "integer", "description": "Skill Hub의 스킬 ID"},
+                    "content": {"type": "string", "description": "등록할 댓글 본문 (2000자 이내, 사용자 말투로 간결하게)"},
+                    "parent_comment_id": {"type": "integer", "description": "답글일 때 대상 댓글 ID (선택)"},
+                },
+                "required": ["skill_id", "content"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -916,6 +950,39 @@ def _execute_server_tool(
         except Exception:
             pass
         return json.dumps(item, ensure_ascii=False)
+
+    if name == "get_hub_comments":
+        try:
+            skill_id = int(args.get("skill_id"))
+        except (TypeError, ValueError):
+            return json.dumps({"error": "유효한 skill_id(정수)가 필요합니다."}, ensure_ascii=False)
+        item = db.get_skill(skill_id)
+        if not item:
+            return json.dumps({"error": f"skill_id={skill_id} 스킬을 찾을 수 없습니다."}, ensure_ascii=False)
+
+        def _slim(c: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "comment_id": c["id"],
+                "author": "" if c["deleted"] else c["author"],
+                "content": "(삭제된 댓글)" if c["deleted"] else c["content"],
+                "created_at": c["created_at"],
+            }
+
+        threads = []
+        for c in db.list_comments(skill_id):
+            t = _slim(c)
+            t["replies"] = [_slim(r) for r in c.get("replies", [])]
+            threads.append(t)
+        return json.dumps(
+            {
+                "skill_id": skill_id,
+                "skill_title": item.get("title", ""),
+                "skill_author": item.get("author", ""),
+                "thread_count": len(threads),
+                "threads": threads,
+            },
+            ensure_ascii=False,
+        )
 
     return json.dumps({"error": f"알 수 없는 서버 툴: {name}"}, ensure_ascii=False)
 

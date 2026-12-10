@@ -1576,6 +1576,59 @@ class TestWebHarnessPlatform(unittest.TestCase):
         c2 = self.client.post(f"/api/skills/{co['id']}/comments", headers=dave_os, json={"content": "감사합니다"})
         self.assertEqual(c2.json()["notified"], 1)  # owner only
 
+    def test_llm_comment_tools_read_on_server_and_post_via_browser(self):
+        owner = {"X-Agent-User": "owner", "X-Knox-Id": "owner.k"}
+        sid = self.client.post(
+            "/api/skills",
+            headers=owner,
+            json={"title": "LLM comment target", "description": "d", "content_md": "b", "category": "TECH_T"},
+        ).json()["id"]
+        top = self.client.post(
+            f"/api/skills/{sid}/comments", headers={"X-Knox-Id": "kim.k"}, json={"content": "SS corner도 되나요?"}
+        ).json()
+
+        def tc(name, args, cid):
+            return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+        self.fake_llm.scripted_responses = [
+            {"role": "assistant", "content": None, "tool_calls": [tc("get_hub_comments", {"skill_id": sid}, "c1")]},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    tc("post_hub_comment", {"skill_id": sid, "content": "네, 됩니다.", "parent_comment_id": top["id"]}, "c2")
+                ],
+            },
+        ]
+        res = self.client.post(
+            "/api/chat/turn",
+            json={"messages": [{"role": "user", "content": "질문에 답글 달아줘"}], "harness_connected": False},
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        # get_hub_comments ran on the server (works even without the local agent)
+        log = body["server_tool_logs"][0]
+        self.assertEqual(log["tool"], "get_hub_comments")
+        server_msgs = [m for m in self.fake_llm.calls[-1]["messages"] if m.get("role") == "tool"]
+        payload = json.loads(server_msgs[-1]["content"])
+        self.assertEqual(payload["threads"][0]["comment_id"], top["id"])
+        self.assertEqual(payload["threads"][0]["author"], "kim.k")
+        self.assertNotIn("os_user", payload["threads"][0])
+        # post_hub_comment is handed to the browser (confirmation card + user's own identity)
+        self.assertEqual(body["status"], "tool_calls")
+        self.assertEqual(body["local_tool_calls"][0]["function"]["name"], "post_hub_comment")
+        # Nothing was posted by the server itself
+        self.assertEqual(len(self.client.get(f"/api/skills/{sid}/comments").json()["comments"][0]["replies"]), 0)
+
+        # Plan mode hides the posting tool but keeps the read tool
+        self.client.post(
+            "/api/chat/turn",
+            json={"messages": [{"role": "user", "content": "계획"}], "harness_connected": True, "plan_mode": True},
+        )
+        names = {t["function"]["name"] for t in self.fake_llm.calls[-1]["tools"]}
+        self.assertIn("get_hub_comments", names)
+        self.assertNotIn("post_hub_comment", names)
+
     def test_default_category_is_admin_only_on_skill_hub(self):
         from server.db import is_default_category_alias, normalize_category
 

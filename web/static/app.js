@@ -6375,7 +6375,10 @@
         if (typeof idx === "number" && idx >= 0) rewindOrForkAtTurn(idx, "fork");
       };
     }
-    $("chatMessages").appendChild(wrap);
+    // opts.before: insert above a live element (e.g. a running assistant turn) so the order matches a reload
+    const chat = $("chatMessages");
+    if (opts.before && opts.before.parentNode === chat) chat.insertBefore(wrap, opts.before);
+    else chat.appendChild(wrap);
     if (shouldScroll) scrollChatBottom(!opts.isSteer);
     return wrap;
   }
@@ -7081,6 +7084,7 @@
     };
 
     return {
+      el: wrap,
       setStatus(label) {
         if (!label) {
           statusLine.classList.add("hidden");
@@ -8604,7 +8608,7 @@
               const idx = session.uiTurns.length;
               session.uiTurns.push({ role: "user", text: combinedSteer, msgIndex: steerMsgIdx, isSteer: true });
               if (state.activeSessionId === sessionId) {
-                appendUserBubble(combinedSteer, true, { turnIndex: idx, isSteer: true });
+                appendUserBubble(combinedSteer, true, { turnIndex: idx, isSteer: true, before: sRun.view?.el || null });
               }
             }
             lastToolSig = "";

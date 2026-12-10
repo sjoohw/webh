@@ -1560,6 +1560,22 @@ class TestWebHarnessPlatform(unittest.TestCase):
         )
         self.assertEqual(self.client.post("/api/skills/999999/comments", headers=bob, json={"content": "x"}).status_code, 404)
 
+        # Co-authors are treated as owners: notified on comments, matched by OS whoami or KNOX ID
+        co = self.client.post(
+            "/api/skills",
+            headers=owner,
+            json={"title": "Co-authored", "description": "d", "content_md": "b", "category": "TECH_T", "co_authors": ["dave"]},
+        ).json()
+        dave_os = {"X-Agent-User": "dave"}
+        dave_knox = {"X-Knox-Id": "dave"}
+        c1 = self.client.post(f"/api/skills/{co['id']}/comments", headers=alice, json={"content": "좋아요"})
+        self.assertEqual(c1.json()["notified"], 2)  # owner + dave
+        self.assertEqual(self.client.get("/api/skills/notifications", headers=dave_os).json()["unread"], 1)
+        self.assertEqual(self.client.get("/api/skills/notifications", headers=dave_knox).json()["unread"], 1)
+        # A co-author commenting doesn't notify themself
+        c2 = self.client.post(f"/api/skills/{co['id']}/comments", headers=dave_os, json={"content": "감사합니다"})
+        self.assertEqual(c2.json()["notified"], 1)  # owner only
+
     def test_default_category_is_admin_only_on_skill_hub(self):
         from server.db import is_default_category_alias, normalize_category
 

@@ -7774,3 +7774,15 @@ html, body {
 }
 .hc-form textarea:focus { outline: none; border-color: var(--accent); }
 .hc-form-actions { display: flex; justify-content: flex-end; gap: 6px; }
+/* WinXP: the notification popover lives inside the blue topbar; restore normal XP button text */
+[data-theme="winxp"] .topbar .hub-notif-popover .btn {
+  background: linear-gradient(180deg, #ffffff 0%, #f4f3ee 60%, #e3e1d6 100%);
+  color: #000000;
+  border: 1px solid #003c74;
+  text-shadow: none;
+}
+[data-theme="winxp"] .topbar .hub-notif-popover .btn:hover {
+  border-color: #e5a01a;
+  box-shadow: inset 0 0 0 1px #f8d880;
+}
+[data-theme="winxp"] .hub-notif-head { color: #000000; background: linear-gradient(90deg, #ece9d8, #ffffff); }

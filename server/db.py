@@ -1451,7 +1451,7 @@ class SkillDB:
         knox_u = (knox_id or "").strip()
         with self.connect(immediate=True) as conn:
             skill = conn.execute(
-                "SELECT id, author_os_user, author_knox_id FROM skills WHERE id = ?", (skill_id,)
+                "SELECT id, author_os_user, author_knox_id, co_authors FROM skills WHERE id = ?", (skill_id,)
             ).fetchone()
             if not skill:
                 return None
@@ -1499,6 +1499,15 @@ class SkillDB:
                 for t in thread:
                     add_recipient(t["os_user"], t["knox_id"], "reply")
             add_recipient(skill["author_os_user"], skill["author_knox_id"], "skill_comment")
+            # Co-authors count as owners too (stored as plain IDs: match either OS whoami or KNOX ID)
+            try:
+                co_list = json.loads(skill["co_authors"] or "[]")
+            except (TypeError, ValueError):
+                co_list = []
+            for co in co_list if isinstance(co_list, list) else []:
+                co_id = str(co or "").strip()
+                if co_id:
+                    add_recipient(co_id, co_id, "skill_comment")
 
             for r_os, r_knox, kind in recipients:
                 conn.execute(

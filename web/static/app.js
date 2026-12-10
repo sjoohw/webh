@@ -695,6 +695,11 @@
     const blChipsEl = $("adminBlacklistChips");
     const report = state.adminAccessReport;
     if (!tbody || !report) return;
+    const keyToggle = $("adminKeyCheckToggle");
+    if (keyToggle) {
+      keyToggle.checked = report.agent_key_check !== false;
+      keyToggle.onchange = () => setAdminAgentKeyCheck(keyToggle.checked);
+    }
 
     const an = report.anomalies || {};
     const multiKnox = Array.isArray(an.multi_knox_per_whoami) ? an.multi_knox_per_whoami : [];
@@ -829,6 +834,32 @@
       showToast(action === "add" ? `'${whoami}'을(를) Blacklist에 등록했습니다 (404 차단).` : `'${whoami}' 차단을 해제했습니다.`);
     } catch (e) {
       showToast(e.message || "Blacklist 처리 실패", true);
+    }
+  }
+
+  async function setAdminAgentKeyCheck(enabled) {
+    if (!transientAdminPassword) return;
+    if (!enabled && !confirm("에이전트 키 검사를 끄면 OS 계정 이름만으로 다른 사람인 척 접속할 수 있습니다. 끌까요?")) {
+      renderAdminAccessTable();
+      return;
+    }
+    try {
+      const res = await fetch("/api/admin/agent-keys/enforce", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({ password: transientAdminPassword, enabled }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "설정 변경 실패");
+      }
+      const data = await res.json();
+      if (state.adminAccessReport) state.adminAccessReport.agent_key_check = data.enabled;
+      renderAdminAccessTable();
+      showToast(data.enabled ? "에이전트 키 검사를 켰습니다." : "에이전트 키 검사를 껐습니다. 문제가 해결되면 다시 켜 주세요.");
+    } catch (e) {
+      showToast(e.message || "설정 변경 실패", true);
+      renderAdminAccessTable();
     }
   }
 

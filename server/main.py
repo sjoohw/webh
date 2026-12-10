@@ -390,6 +390,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         removed = app.state.agent_keys.reset(target)
         return {"ok": True, "whoami": target, "removed": removed}
 
+    @app.post("/api/admin/agent-keys/enforce")
+    async def set_agent_key_enforce(request: Request):
+        """Admin switch: turn the agent-key requirement off (e.g. if owner checks fail on site) or back on."""
+        body = await request.json()
+        body = body if isinstance(body, dict) else {}
+        _authorize_admin_access(request, str(body.get("password") or ""))
+        on = await asyncio.to_thread(app.state.agent_keys.set_enforced, bool(body.get("enabled")))
+        return {"ok": True, "enabled": on}
+
     def _with_live_status(report: Dict) -> Dict:
         """Annotate access pairs with who is online / running an answer right now (in-memory, cheap)."""
         _prune_presence()
@@ -409,6 +418,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         # Live users first, then the usual order
         report["pairs"] = sorted(report.get("pairs", []), key=lambda p: {"running": 0, "online": 1}.get(p["live"], 2))
         report["live"] = {"online": n_online, "running": n_running}
+        report["agent_key_check"] = app.state.agent_keys.enforced
         return report
 
     def _render_access_pairs_response(report: Dict, fmt: str):

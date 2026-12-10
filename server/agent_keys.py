@@ -37,7 +37,12 @@ CREATE TABLE IF NOT EXISTS agent_keys (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (os_user, key_hash)
 );
+CREATE TABLE IF NOT EXISTS admin_settings (
+    key    TEXT PRIMARY KEY,
+    value  TEXT NOT NULL
+);
 """
+ENFORCE_SETTING = "agent_key_check"
 
 MAX_KEYS_PER_USER = 10
 CHALLENGE_TTL_SEC = 120
@@ -72,9 +77,13 @@ class AgentKeyStore:
         self._challenges: Dict[str, Tuple[str, float]] = {}
         self._lock = threading.Lock()
         self.owner_check = os.name == "posix"  # file owners can be checked
+        self.enforced = True  # admin switch: off = keys are still issued but never required
         with self.db.connect() as conn:
             conn.executescript(SCHEMA_SQL)
             self._reload(conn)
+            row = conn.execute("SELECT value FROM admin_settings WHERE key = ?", (ENFORCE_SETTING,)).fetchone()
+            if row is not None:
+                self.enforced = row["value"] == "1"
 
     @property
     def can_verify(self) -> bool:
@@ -93,13 +102,22 @@ class AgentKeyStore:
     def verify(self, os_user: Optional[str], key: Optional[str]) -> bool:
         """True when the account has no key yet, or the given key is one of its keys (0 DB queries)."""
         hashes = self._cache.get(_norm(os_user))
-        if not hashes:
+        if not hashes or not self.enforced:
             return True
         k = str(key or "").strip()
         if not k:
             return False
         h = _hash(k)
         return any(hmac.compare_digest(h, s) for s in hashes)
+
+    def set_enforced(self, on: bool) -> bool:
+        with self.db.connect() as conn:
+            conn.execute(
+                "INSERT INTO admin_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (ENFORCE_SETTING, "1" if on else "0"),
+            )
+        self.enforced = bool(on)
+        return self.enforced
 
     def _add_key(self, u: str, key: str) -> None:
         h = _hash(key)

@@ -25,6 +25,7 @@ class TestAgentKeys(unittest.TestCase):
             skill_hub_admins=["boss"],
             admin_access_password_hash=hash_admin_password("pw-1234"),
         )
+        self.cfg = cfg
         self.app = create_app(cfg)
         self.keys = self.app.state.agent_keys
         self.keys.owner_check = False  # trust-on-first-use mode unless a test turns the owner check on
@@ -84,6 +85,24 @@ class TestAgentKeys(unittest.TestCase):
         pairs = r.json()["report"]["pairs"] if "report" in r.json() else r.json()["pairs"]
         boss = [p for p in pairs if p["whoami"] == "boss"][0]
         self.assertTrue(boss["has_agent_key"])
+
+    def test_admin_can_switch_key_check_off_and_on(self):
+        boss_key = self.issue("boss").json()["key"]
+        self.issue("kim")
+        admin = {"X-Agent-User": "boss", "X-Agent-Key": boss_key}
+        r = self.client.post("/api/admin/agent-keys/enforce", headers={"X-Agent-User": "kim"}, json={"password": "pw-1234", "enabled": False})
+        self.assertNotEqual(r.status_code, 200)  # not an admin (and no key)
+        r = self.client.post("/api/admin/agent-keys/enforce", headers=admin, json={"password": "wrong", "enabled": False})
+        self.assertEqual(r.status_code, 403)
+        r = self.client.post("/api/admin/agent-keys/enforce", headers=admin, json={"password": "pw-1234", "enabled": False})
+        self.assertFalse(r.json()["enabled"])
+        self.assertEqual(self.client.get("/api/skills", headers={"X-Agent-User": "kim"}).status_code, 200)
+        r = self.client.post("/api/admin/access-pairs", headers=admin, json={"password": "pw-1234"})
+        self.assertFalse(r.json()["agent_key_check"])
+        # survives a restart
+        self.assertFalse(create_app(self.cfg).state.agent_keys.enforced)
+        self.client.post("/api/admin/agent-keys/enforce", headers=admin, json={"password": "pw-1234", "enabled": True})
+        self.assertEqual(self.client.get("/api/skills", headers={"X-Agent-User": "kim"}).status_code, 401)
 
     # ---- owner check (no admin needed) ----
     def prove(self, user, file_owner, *, content=None, claim=None):

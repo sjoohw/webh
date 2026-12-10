@@ -10,7 +10,7 @@ import re
 import urllib.parse
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
@@ -46,9 +46,38 @@ _INLINE_SECRET_RE = re.compile(
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{12,}")
 
 
-def mask_sensitive_paths(text: str) -> str:
-    """Mask personal home/user paths, internal RFC1918 IPs, and inline secrets."""
-    masked = re.sub(r"/(?:user|home)/[a-zA-Z0-9._-]+", "<WORKSPACE_PATH>", text)
+_PERSONAL_PATH_RE = re.compile(r"/(user|home)/([a-zA-Z0-9._-]+)")
+
+# Set at app start-up: returns the lowercased OS accounts the server has seen (SkillDB.known_os_accounts).
+_known_accounts_provider: Optional[Callable[[], set]] = None
+
+
+def set_known_accounts_provider(provider: Optional[Callable[[], set]]) -> None:
+    global _known_accounts_provider
+    _known_accounts_provider = provider
+
+
+def mask_sensitive_paths(text: str, *, extra_accounts: Optional[set] = None) -> str:
+    """Mask personal paths, internal RFC1918 IPs, and inline secrets.
+
+    /home/<x> is always personal. /user/<x> is shared by personal AND project/team directories
+    (anyone can create folders there, servers live there too), so it is masked only when <x> is a
+    known person's OS account (or the uploader's). Without an account source, fall back to masking all."""
+    accounts: Optional[set] = None
+    if _known_accounts_provider is not None:
+        try:
+            accounts = set(_known_accounts_provider())
+        except Exception:
+            accounts = None
+    if accounts is not None and extra_accounts:
+        accounts |= {str(a).strip().lower() for a in extra_accounts if str(a).strip()}
+
+    def _sub(m: "re.Match[str]") -> str:
+        if m.group(1) == "home" or accounts is None or m.group(2).lower() in accounts:
+            return "<WORKSPACE_PATH>"
+        return m.group(0)
+
+    masked = _PERSONAL_PATH_RE.sub(_sub, text)
     masked = _PRIVATE_IPV4_RE.sub("<INTERNAL_IP>", masked)
     masked = _BEARER_RE.sub("Bearer <SECRET>", masked)
     masked = _INLINE_SECRET_RE.sub(r"\1\2<SECRET>", masked)
@@ -662,7 +691,7 @@ def create_skill(
         primary_author=author,
         author_os_user=os_user,
     )
-    masked_body = mask_sensitive_paths(body if meta else payload.content_md)
+    masked_body = mask_sensitive_paths(body if meta else payload.content_md, extra_accounts={os_user})
     full_md = build_skill_md(
         slug=slug,
         title=payload.title.strip(),

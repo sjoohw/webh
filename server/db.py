@@ -386,6 +386,7 @@ class SkillDB:
         self._blacklist_cache: set = set()
         self._knox_owner_cache: Dict[str, str] = {}
         # (cache key, skill count, term -> #skills, skill id -> (category, title/tags/desc terms))
+        self._known_accounts_cache: Tuple[float, Optional[set]] = (0.0, None)
         self._term_index_cache: Tuple[Any, int, Dict[str, int], Dict[int, Tuple[str, frozenset]]] = (None, 0, {}, {})
         self._init_schema()
 
@@ -1189,6 +1190,32 @@ class SkillDB:
                 df[t] = df.get(t, 0) + 1
         self._term_index_cache = (key, len(profiles), df, profiles)
         return len(profiles), df, profiles
+
+    def known_os_accounts(self, *, max_age_sec: float = 60.0) -> set:
+        """Lowercased OS accounts (whoami) this server has seen: access audit pairs, skill authors /
+        co-authors, likers and commenters. Used to tell personal /user/<account> paths apart from
+        shared /user/<project> paths when masking uploads. Cached briefly (cheap DISTINCT scans)."""
+        now = time.monotonic()
+        cached_at, cached = self._known_accounts_cache
+        if cached is not None and now - cached_at < max_age_sec:
+            return cached
+        accounts: set = set()
+        with self.connect() as conn:
+            for sql in (
+                "SELECT DISTINCT os_user AS v FROM access_identity_pairs",
+                "SELECT DISTINCT author_os_user AS v FROM skills",
+                "SELECT DISTINCT os_user AS v FROM skill_likes",
+                "SELECT DISTINCT os_user AS v FROM skill_comments",
+            ):
+                accounts.update(str(r["v"]).strip().lower() for r in conn.execute(sql) if r["v"])
+            for r in conn.execute("SELECT co_authors FROM skills WHERE co_authors != '[]'"):
+                try:
+                    accounts.update(str(c).strip().lower() for c in json.loads(r["co_authors"] or "[]") if str(c).strip())
+                except (TypeError, ValueError):
+                    pass
+        accounts.discard("")
+        self._known_accounts_cache = (now, accounts)
+        return accounts
 
     def _drop_common_terms(self, conn: sqlite3.Connection, terms: List[str]) -> List[str]:
         n, df, _ = self._term_index(conn)

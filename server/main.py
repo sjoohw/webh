@@ -99,6 +99,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     app.state.settings = cfg
     app.state.db = SkillDB(cfg.db_path, journal_mode=cfg.sqlite_journal_mode)
+    # Upload masking hides /user/<x> only when <x> is a known person (shared project dirs stay readable)
+    skills.set_known_accounts_provider(app.state.db.known_os_accounts)
     app.state.llm = LLMClient(cfg)
     app.state.rate_limiter = SlidingWindowLimiter()
     app.state.chat_runs = ChatRunManager()

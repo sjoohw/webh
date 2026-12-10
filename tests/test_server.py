@@ -310,7 +310,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
         # 1) Parse ZIP (raw body, no python-multipart)
         parse_res = self.client.post(
             "/api/skills/parse-zip",
-            headers={"Content-Type": "application/zip", "X-Filename": "hspice-kit.zip"},
+            headers={"Content-Type": "application/zip", "X-Filename": "hspice-kit.zip", "X-Agent-User": "alice"},
             content=raw_zip,
         )
         self.assertEqual(parse_res.status_code, 200)
@@ -1735,6 +1735,32 @@ class TestWebHarnessPlatform(unittest.TestCase):
         # Same category, shared domain tags, one shared keyword ("license") -> nothing
         for key in ("schematic", "mc", "corner", "calibre"):
             self.assertEqual(related(key), [], key)
+
+    def test_masking_hides_personal_accounts_but_keeps_shared_project_paths(self):
+        # carol has used the server before (known account); sram_proj is a shared project dir
+        self.client.post("/api/presence", headers={"X-Agent-User": "carol", "X-Knox-Id": "carol.k"}, json={"client_id": "c"})
+        body = "\n".join(
+            [
+                "uploader: /user/uploader1/sim/run.sp",
+                "colleague: /user/carol/tb/inv.sp",
+                "shared model: /user/sram_proj/models/tt.lib",
+                "tool: /user/eda_tools/hspice-mcp/run.sh",
+                "home: /home/anyone/.cshrc",
+            ]
+        )
+        res = self.client.post(
+            "/api/skills",
+            headers={"X-Agent-User": "uploader1"},
+            json={"title": "Masking", "description": "d", "category": "TECH_T", "content_md": body},
+        )
+        self.assertEqual(res.status_code, 201, res.text)
+        md = res.json()["content_md"]
+        self.assertNotIn("/user/uploader1", md)  # uploader's own account
+        self.assertNotIn("/user/carol", md)  # known person
+        self.assertNotIn("/home/anyone", md)  # /home is always personal
+        self.assertIn("/user/sram_proj/models/tt.lib", md)  # shared project path kept
+        self.assertIn("/user/eda_tools/hspice-mcp/run.sh", md)
+        self.assertEqual(md.count("<WORKSPACE_PATH>"), 3)
 
     def test_default_category_is_admin_only_on_skill_hub(self):
         from server.db import is_default_category_alias, normalize_category

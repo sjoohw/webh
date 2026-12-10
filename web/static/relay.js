@@ -11,6 +11,7 @@ class HarnessRelay {
     this.connecting = false;
     this.port = null;
     this.userId = "";
+    this.agentKey = ""; // proves userId to the server (X-Agent-Key); never shown or stored by the page
     this.hostname = "";
     this.version = "";
     this.workspacePath = "";
@@ -309,6 +310,7 @@ class HarnessRelay {
           this.connecting = false;
           this.port = port;
           this.userId = ready.user_id || "";
+          this.agentKey = ready.agent_key || "";
           this.hostname = ready.hostname || "";
           this.version = ready.version || "";
           this.workspacePath = ready.workspace_path || workspacePath;

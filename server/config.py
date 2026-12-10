@@ -177,7 +177,7 @@ class Settings:
 
     # Local harness custom URL scheme (configurable by target system)
     agent_scheme: str = field(default_factory=lambda: os.getenv("AGENT_SCHEME", "myagent").strip())
-    agent_version: str = field(default_factory=lambda: os.getenv("AGENT_VERSION", "1.6.6").strip())
+    agent_version: str = field(default_factory=lambda: os.getenv("AGENT_VERSION", "1.7.0").strip())
     web_ui_version: str = field(default_factory=lambda: os.getenv("WEB_UI_VERSION", WEB_UI_VERSION).strip() or WEB_UI_VERSION)
     git_commit: str = field(default_factory=_detect_git_short_sha)
     # Local stdio MCP servers launched by the Go agent under the user's OS account
@@ -200,6 +200,9 @@ class Settings:
             os.getenv("DB_PATH", str(Path(__file__).resolve().parent.parent / "data" / "skill_hub.db"))
         )
     )
+    # Shared folder where local agents prove their OS account by creating a file (owner = whoami).
+    # Must be reachable at the same path from users' machines (e.g. under /user/). Default: next to the DB.
+    agent_verify_dir: str = field(default_factory=lambda: os.getenv("AGENT_VERIFY_DIR", "").strip())
     # SQLite journal mode: AUTO (uses DELETE on NFS, WAL on local disk), WAL, or DELETE
     sqlite_journal_mode: str = field(
         default_factory=lambda: os.getenv("SQLITE_JOURNAL_MODE", "AUTO").strip().upper() or "AUTO"

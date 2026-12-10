@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
@@ -17,12 +18,21 @@ from server.chat_runs import ChatRunManager
 from server.config import Settings, get_settings
 from server.db import SkillDB
 from server.llm import LLMClient
-from server.routers import chat, skills
+from server.agent_keys import AgentKeyStore
+from server.routers import chat, ext, skills
 from server.security import SlidingWindowLimiter, verify_admin_password
 from server.watchdog import Watchdog
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "web" / "static"
+# Reachable without the agent key (health checks, version check, and getting the key itself)
+AGENT_KEY_EXEMPT_PATHS = {
+    "/api/health",
+    "/api/agent/version",
+    "/api/agent-key/issue",
+    "/api/agent-key/challenge",
+    "/api/agent-key/verify",
+}
 SCRIPTS_DIR = BASE_DIR / "harness" / "scripts"
 
 
@@ -115,6 +125,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.watchdog = Watchdog(cfg, app.state.db, app.state.llm, BASE_DIR)
     app.state.rate_limiter = SlidingWindowLimiter()
     app.state.chat_runs = ChatRunManager()
+    app.state.agent_keys = AgentKeyStore(
+        app.state.db,
+        verify_dir=Path(cfg.agent_verify_dir) if cfg.agent_verify_dir else Path(cfg.db_path).resolve().parent / "agent-verify",
+    )
+    app.state.watchdog.agent_keys = app.state.agent_keys
 
     @app.middleware("http")
     async def add_csp_headers(request: Request, call_next):
@@ -131,6 +146,23 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             and app.state.db.is_os_user_blacklisted(agent_hdr)
         ):
             return JSONResponse(status_code=404, content={"detail": "Not Found"})
+
+        # 1-b) Accounts with an agent key must prove it (X-Agent-Key from their local agent), so a typed
+        #      X-Agent-User alone cannot act as someone else. Accounts without a key work as before.
+        if (
+            path.startswith("/api/")
+            and agent_hdr
+            and path not in AGENT_KEY_EXEMPT_PATHS
+            and not app.state.agent_keys.verify(agent_hdr, request.headers.get("X-Agent-Key"))
+        ):
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "error_code": "AGENT_KEY_MISMATCH",
+                    "detail": "로컬 에이전트 확인에 실패했습니다. 페이지를 새로고침해 에이전트를 다시 연결해 주세요. "
+                    "계속되면 관리자에게 에이전트 키 초기화를 요청하세요.",
+                },
+            )
 
         # 2) KNOX ID duplicate ownership conflict -> record attempt for audit & block usage with 409
         is_conflict_checked_path = (
@@ -184,6 +216,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     app.include_router(skills.router)
     app.include_router(chat.router)
+    app.include_router(ext.router)
 
     def _public_url(request: Request) -> str:
         if cfg.server_public_url:
@@ -306,6 +339,59 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 detail="관리자 비밀번호가 올바르지 않습니다.",
             )
 
+    @app.post("/api/agent-key/issue")
+    def issue_agent_key(request: Request):
+        """Called by the local agent at start-up: first key for this OS account (trust on first use)."""
+        os_user = (request.headers.get("X-Agent-User") or "").strip()
+        if not os_user:
+            raise HTTPException(status_code=401, detail="X-Agent-User(OS 계정) 헤더가 필요합니다.")
+        status, key = app.state.agent_keys.issue(os_user, request.headers.get("X-Agent-Key"))
+        if status == "conflict":
+            raise HTTPException(
+                status_code=409,
+                detail="이 OS 계정에는 이미 다른 에이전트 키가 등록되어 있습니다. 관리자에게 키 초기화를 요청하세요.",
+            )
+        out = {"status": status}  # "verify" -> prove the account via /api/agent-key/challenge
+        if key:
+            out["key"] = key
+        return out
+
+    @app.post("/api/agent-key/challenge")
+    def agent_key_challenge(request: Request):
+        """Step 1 of the owner check: a random file name the agent must create in the shared folder."""
+        os_user = (request.headers.get("X-Agent-User") or "").strip()
+        if not os_user:
+            raise HTTPException(status_code=401, detail="X-Agent-User(OS 계정) 헤더가 필요합니다.")
+        try:
+            return app.state.agent_keys.new_challenge(os_user)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=501, detail=str(exc))
+        except PermissionError as exc:
+            raise HTTPException(status_code=429, detail=str(exc))
+
+    @app.post("/api/agent-key/verify")
+    async def agent_key_verify(request: Request):
+        """Step 2: the file exists and its owner is this OS account -> a new key for this machine."""
+        os_user = (request.headers.get("X-Agent-User") or "").strip()
+        body = await request.json()
+        nonce = str((body or {}).get("nonce") or "") if isinstance(body, dict) else ""
+        try:
+            key = await asyncio.to_thread(app.state.agent_keys.complete_challenge, os_user, nonce)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        return {"status": "issued", "key": key}
+
+    @app.post("/api/admin/agent-keys/reset")
+    async def reset_agent_key(request: Request):
+        body = await request.json()
+        body = body if isinstance(body, dict) else {}
+        _authorize_admin_access(request, str(body.get("password") or ""))
+        target = str(body.get("whoami") or "").strip()
+        if not target:
+            raise HTTPException(status_code=400, detail="초기화할 whoami를 입력해 주세요.")
+        removed = app.state.agent_keys.reset(target)
+        return {"ok": True, "whoami": target, "removed": removed}
+
     def _with_live_status(report: Dict) -> Dict:
         """Annotate access pairs with who is online / running an answer right now (in-memory, cheap)."""
         _prune_presence()
@@ -319,6 +405,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             is_running = any(online.get(k, 0) > 0 or k in running for k in keys)
             is_online = is_running or any(k in online for k in keys)
             p["live"] = "running" if is_running else ("online" if is_online else "")
+            p["has_agent_key"] = app.state.agent_keys.has_key(p.get("whoami"))
             n_online += is_online
             n_running += is_running
         # Live users first, then the usual order
@@ -513,6 +600,16 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         content = content.replace("__AGENT_SCHEME__", cfg.agent_scheme)
         content = content.replace("__LOCAL_ENV_SCRIPT__", cfg.local_env_script)
         return PlainTextResponse(content, media_type="text/x-shellscript")
+
+    @app.get("/help/agents", response_class=HTMLResponse)
+    @app.get("/api/help", response_class=HTMLResponse)
+    def serve_external_agent_help(request: Request):
+        """How to use SPICEmate from opencode / Hermes (agent mcp, agent sync), with this server's URL filled in."""
+        page = STATIC_DIR / "help_agents.html"
+        if not page.exists():
+            raise HTTPException(status_code=404, detail="help page not found")
+        content = page.read_text(encoding="utf-8").replace("__SERVER_URL__", html.escape(_public_url(request)))
+        return HTMLResponse(content)
 
     @app.get("/launcher.sh", response_class=PlainTextResponse)
     def serve_launcher_script(request: Request):

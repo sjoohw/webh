@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-const agentVersion = "1.6.6"
+const agentVersion = "1.7.0"
 
 type rpcRequest struct {
 	ID     string         `json:"id"`
@@ -337,6 +337,7 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 				"local_skills":   skills,
 				"user_config":    buildUserConfigMap(userCfg, cfgPath),
 				"agents_md":      agentsMdInfo,
+				"agent_key":      loadAgentKey(), // browser sends it as X-Agent-Key (proves this OS account)
 			}
 			if workspaceWarning != "" {
 				result["workspace_warning"] = workspaceWarning
@@ -618,6 +619,18 @@ func resolveCallWorkspace(defaultWorkspace string, params map[string]any) (strin
 }
 
 func main() {
+	// Sub-commands for external agents (opencode / Hermes): see extmcp.go
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "mcp":
+			runExtMCP(os.Args[2:])
+			return
+		case "sync":
+			runExtSync(os.Args[2:])
+			return
+		}
+	}
+
 	port := flag.Int("port", 41234, "Local loopback port to bind on 127.0.0.1")
 	tokenFile := flag.String("token-file", "", "Path to chmod-600 token file (read once then immediately unlinked)")
 	allowedOrigin := flag.String("allowed-origin", "", "Allowed Web UI Origin header (e.g. https://llm.internal)")
@@ -678,7 +691,10 @@ func main() {
 	}()
 
 	srv.startIdleWatchdog(ln)
+	// Get this account's agent key before the browser connects, so its first requests already carry it
+	ensureAgentKey(*serverURL, 10*time.Second)
 	checkSelfUpdateAsync(*serverURL)
+	rememberServerURL(*serverURL)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", srv.handleWS)

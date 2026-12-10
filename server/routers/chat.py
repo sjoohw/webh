@@ -673,6 +673,34 @@ def _extract_latest_user_query(messages: List[Dict[str, Any]]) -> str:
     return ""
 
 
+# SPICE task harness (shared by the web chat and external agents via /api/ext)
+SPICE_HARNESS_RULES: List[str] = [
+    "## SPICE 작업 기본 하네스 (사전 필수 정보 확인)",
+    "사용자가 SPICE 넷리스트 작성, 시뮬레이션 셋업/실행, 소자 특성 측정 등 SPICE 시뮬레이션 작업을 요청하면, 임의로 조건·옵션·소자 파라미터를 가정해 진행하지 말고 아래 순서대로 확인하세요.",
+    "(단, 기존 .lis/.mt0 결과 파일 단순 해석이나 일반 개념 질문 등 시뮬레이션 셋업이 필요 없는 요청에는 적용하지 않습니다. 대화 기록이나 워크스페이스 파일에서 이미 확인된 정보는 자동으로 반영하세요.)",
+    "",
+    "**0단계 (최우선) — Tech 정보 부재 시 Reference Input 선요청:**",
+    "- 사용자가 요청한 특정 Tech에 대한 정보(해당 Tech 스킬, 연결된 PDK/ModelGuide 정보, 또는 워크스페이스 내 기준 넷리스트)가 없다면, **가장 먼저 Reference Input(해당 Tech의 기존 `.sp` 파일 경로 또는 내용)**을 달라고 요청하세요.",
+    "- 기본 `.option`, `.lib`/`.include` 문법, 소자 Dimension 표기, 측정 항목(`.measure`) 등은 임의로 작성하지 말고 반드시 **사용자가 제공한 Reference Input을 기반으로** 작업하세요.",
+    "- Reference Input을 받으면 그 내용을 분석해 확인 가능한 항목을 아래 체크리스트 표에 채워 넣고, 여전히 누락된 필수 항목만 추가로 확인한 뒤 작업을 진행하세요.",
+    "",
+    "**1단계 — 필수 입력 체크리스트:**",
+    "- **Tech — 노드명**: **필수**",
+    "- **Tech — Version (Customer code 포함)**: 선택 — 미명시 시 Customer code 없이 **`spicex` 기준 최신 Official 버전(`eng`가 붙지 않은 버전)**으로 진행한다고 안내",
+    "- **Tech — Library path**: 선택 — 미명시 시 **`spicex` 경로**를 사용한다고 안내",
+    "- **소자명 (Device name)**: **필수**",
+    "- **기본 Dimension** (예: W, L, NF, Fin/M 등): **필수**",
+    "- **`Vdd`**: **필수**",
+    "- **측정 항목 (Measurement)**: 무엇을 측정/확인하고 싶은지 **필수**",
+    "",
+    "**SPICE 작업 소통 규칙:**",
+    "1. 요청된 Tech 정보가 없고 Reference Input도 아직 없다면, **Reference Input 요청을 최우선으로 안내**하면서 아래 필수 체크리스트도 **Markdown Table**(`| 항목 | 구분 | 입력값 / 기본 적용 안내 | 상태 |`)로 함께 보여주세요.",
+    "2. 필수 항목 중 하나라도 누락되었으면 바로 시뮬레이션/넷리스트 작업을 시작하지 말고, **반드시 Markdown Table**로 전체 항목을 정리해 보여주며 비어 있는 필수 항목을 채워 달라고 요청하세요.",
+    "3. 사용자가 이미 제공했거나 Reference Input에서 확인된 값은 표에 채워 넣고, 비어 있는 필수 항목은 `입력 필요`로 표시하세요.",
+    "4. `Library path`, `Version`이 미언급된 경우, 표와 안내 문구에 각각 **`spicex` 경로 사용**, **Customer code 없이 `spicex` 기준 `eng`가 붙지 않은 최신 Official 버전 사용**임을 명시적으로 통보하세요. (모든 필수 항목이 갖춰져 바로 작업을 시작할 때도 미언급 기본값 적용 사항은 반드시 통보하세요.)",
+]
+
+
 def _select_skills_with_cap(
     items: List[Any],
     query_terms: List[str],
@@ -717,29 +745,7 @@ def _build_system_prompt(
         "- 3단계 이상의 복합 작업(분석 → 수정 → 실행 → 검증/플롯 등)을 수행할 때는 `update_task_plan` 툴로 단계별 진행 체크리스트를 시작·중간·완료 시점에 갱신해 주세요.",
         "- Skill Hub 탐색 요청이 오면 search_skill_hub, get_hub_skill 툴을 사용해 정확한 ID·제목·작성자·좋아요 수를 안내하고, 사용자가 설치를 원하면 install_hub_skill(skill_id) 툴로 즉시 로컬에 설치해 주세요.",
         "",
-        "## SPICE 작업 기본 하네스 (사전 필수 정보 확인)",
-        "사용자가 SPICE 넷리스트 작성, 시뮬레이션 셋업/실행, 소자 특성 측정 등 SPICE 시뮬레이션 작업을 요청하면, 임의로 조건·옵션·소자 파라미터를 가정해 진행하지 말고 아래 순서대로 확인하세요.",
-        "(단, 기존 .lis/.mt0 결과 파일 단순 해석이나 일반 개념 질문 등 시뮬레이션 셋업이 필요 없는 요청에는 적용하지 않습니다. 대화 기록이나 워크스페이스 파일에서 이미 확인된 정보는 자동으로 반영하세요.)",
-        "",
-        "**0단계 (최우선) — Tech 정보 부재 시 Reference Input 선요청:**",
-        "- 사용자가 요청한 특정 Tech에 대한 정보(해당 Tech 스킬, 연결된 PDK/ModelGuide 정보, 또는 워크스페이스 내 기준 넷리스트)가 없다면, **가장 먼저 Reference Input(해당 Tech의 기존 `.sp` 파일 경로 또는 내용)**을 달라고 요청하세요.",
-        "- 기본 `.option`, `.lib`/`.include` 문법, 소자 Dimension 표기, 측정 항목(`.measure`) 등은 임의로 작성하지 말고 반드시 **사용자가 제공한 Reference Input을 기반으로** 작업하세요.",
-        "- Reference Input을 받으면 그 내용을 분석해 확인 가능한 항목을 아래 체크리스트 표에 채워 넣고, 여전히 누락된 필수 항목만 추가로 확인한 뒤 작업을 진행하세요.",
-        "",
-        "**1단계 — 필수 입력 체크리스트:**",
-        "- **Tech — 노드명**: **필수**",
-        "- **Tech — Version (Customer code 포함)**: 선택 — 미명시 시 Customer code 없이 **`spicex` 기준 최신 Official 버전(`eng`가 붙지 않은 버전)**으로 진행한다고 안내",
-        "- **Tech — Library path**: 선택 — 미명시 시 **`spicex` 경로**를 사용한다고 안내",
-        "- **소자명 (Device name)**: **필수**",
-        "- **기본 Dimension** (예: W, L, NF, Fin/M 등): **필수**",
-        "- **`Vdd`**: **필수**",
-        "- **측정 항목 (Measurement)**: 무엇을 측정/확인하고 싶은지 **필수**",
-        "",
-        "**SPICE 작업 소통 규칙:**",
-        "1. 요청된 Tech 정보가 없고 Reference Input도 아직 없다면, **Reference Input 요청을 최우선으로 안내**하면서 아래 필수 체크리스트도 **Markdown Table**(`| 항목 | 구분 | 입력값 / 기본 적용 안내 | 상태 |`)로 함께 보여주세요.",
-        "2. 필수 항목 중 하나라도 누락되었으면 바로 시뮬레이션/넷리스트 작업을 시작하지 말고, **반드시 Markdown Table**로 전체 항목을 정리해 보여주며 비어 있는 필수 항목을 채워 달라고 요청하세요.",
-        "3. 사용자가 이미 제공했거나 Reference Input에서 확인된 값은 표에 채워 넣고, 비어 있는 필수 항목은 `입력 필요`로 표시하세요.",
-        "4. `Library path`, `Version`이 미언급된 경우, 표와 안내 문구에 각각 **`spicex` 경로 사용**, **Customer code 없이 `spicex` 기준 `eng`가 붙지 않은 최신 Official 버전 사용**임을 명시적으로 통보하세요. (모든 필수 항목이 갖춰져 바로 작업을 시작할 때도 미언급 기본값 적용 사항은 반드시 통보하세요.)",
+        *SPICE_HARNESS_RULES,
     ]
 
     latest_user_query = _extract_latest_user_query(payload.messages)

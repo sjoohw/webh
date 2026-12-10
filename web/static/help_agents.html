@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SPICEmate · opencode / Hermes 연결 안내</title>
+<style>
+  body { margin: 0; background: #f6f5f1; color: #23211d; font: 15px/1.65 -apple-system, "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 22px 64px; }
+  h1 { font-size: 24px; margin: 0 0 6px; }
+  .sub { color: #5c5951; margin: 0 0 28px; }
+  h2 { font-size: 18px; margin: 34px 0 10px; padding-top: 14px; border-top: 1px solid #dedad0; }
+  h3 { font-size: 15px; margin: 20px 0 6px; }
+  code { font-family: ui-monospace, "D2Coding", Consolas, monospace; font-size: 13px; background: #ebe8df; padding: 1px 5px; border-radius: 4px; }
+  pre { background: #1f2421; color: #e8f0ea; padding: 12px 14px; border-radius: 8px; overflow-x: auto; font-size: 13px; line-height: 1.5; }
+  pre code { background: none; padding: 0; color: inherit; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 8px 0; }
+  th, td { border: 1px solid #dedad0; padding: 6px 9px; text-align: left; vertical-align: top; }
+  th { background: #ece9e0; }
+  .note { background: #fff8e6; border: 1px solid #ecd9a3; border-radius: 8px; padding: 10px 14px; margin: 12px 0; }
+  ol li, ul li { margin: 3px 0; }
+  a { color: #0f766e; }
+</style>
+</head>
+<body>
+<main>
+<h1>opencode / Hermes로 SPICEmate 쓰기</h1>
+<p class="sub">opencode나 Hermes 같은 코딩 에이전트가 SPICEmate 웹 채팅 대신 일하게 하는 방법입니다.
+에이전트는 자기 LLM으로 생각하고 자기 도구로 파일을 읽고 명령을 실행하며, SPICEmate에서는 HSPICE 작업 지침, 스킬 자동 선택, Skill Hub, 팀 MCP 도구를 받아 씁니다.</p>
+
+<h2>1. 처음 한 번만 할 일</h2>
+<ol>
+  <li>브라우저로 <a href="__SERVER_URL__/">__SERVER_URL__</a> 에 접속해 KNOX ID를 등록합니다. 이후에는 OS 계정(whoami)만으로 자동 확인됩니다.</li>
+  <li>로컬 에이전트를 설치하거나 최신 버전(v1.7.0 이상)으로 올립니다. 웹 화면 상단 안내의 설치 명령과 같습니다.
+<pre><code>curl -s __SERVER_URL__/install.sh | bash</code></pre></li>
+</ol>
+<p>에이전트는 <code>~/.agent-harness/bin/agent-linux-amd64</code> 에 설치되고, 서버 주소도 기억합니다. 아래 예시는 이 경로를 기준으로 합니다.</p>
+
+<h2>2. opencode 연결</h2>
+<h3>MCP 서버 추가</h3>
+<pre><code>opencode mcp add spicemate --global -- ~/.agent-harness/bin/agent-linux-amd64 mcp</code></pre>
+<p>설정 파일(<code>~/.config/opencode/opencode.json</code>)에 직접 쓸 때는:</p>
+<pre><code>{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "spicemate": {
+        "type": "local",
+        "command": ["{env:HOME}/.agent-harness/bin/agent-linux-amd64", "mcp"]
+      }
+    }
+  }
+}</code></pre>
+<p>이것만으로 작업 지침과 스킬 목록이 opencode 시스템 프롬프트에 자동으로 들어갑니다. 예전 버전 opencode는 <code>servers</code> 없이 <code>mcp</code> 바로 아래에 <code>"spicemate": {...}</code>를 씁니다.</p>
+<h3>(선택) 스킬을 opencode 기본 스킬로도 등록</h3>
+<pre><code>~/.agent-harness/bin/agent-linux-amd64 sync --target opencode</code></pre>
+<p>서버 기본 스킬과 내 PC 스킬을 <code>~/.config/opencode/skills/</code> 에 씁니다. opencode가 자체 <code>skill</code> 도구로도 고를 수 있게 됩니다.</p>
+
+<h2>3. Hermes 연결</h2>
+<h3>MCP 서버 추가 (<code>~/.hermes/config.yaml</code>)</h3>
+<pre><code>mcp_servers:
+  spicemate:
+    command: "/home/내계정/.agent-harness/bin/agent-linux-amd64"
+    args: ["mcp"]</code></pre>
+<h3>지침·스킬 파일 쓰기 (권장)</h3>
+<pre><code>~/.agent-harness/bin/agent-linux-amd64 sync --target hermes</code></pre>
+<p>스킬을 <code>~/.hermes/skills/spicemate/</code> 에, 작업 지침을 <code>~/.hermes/SOUL.md</code> 의 SPICEmate 구역에 씁니다. 기존 SOUL.md 내용은 그대로 둡니다.</p>
+
+<div class="note">스킬이나 개인 AGENTS.md를 바꿨다면 <code>sync</code>를 다시 실행하세요. MCP 연결 쪽은 에이전트를 새로 시작할 때마다 최신 내용을 받아 옵니다.</div>
+
+<h2>4. 연결하면 쓸 수 있는 것</h2>
+<table>
+  <tr><th>도구</th><th>하는 일</th></tr>
+  <tr><td><code>find_skills</code></td><td>요청에 맞는 스킬을 찾습니다 (서버 기본·Tech·내 PC 스킬 + Skill Hub 추천). 에이전트가 작업 전에 스스로 호출합니다.</td></tr>
+  <tr><td><code>load_skill</code></td><td>스킬 본문과 부속 파일을 읽습니다. 같은 이름이면 내 PC 스킬이 우선입니다.</td></tr>
+  <tr><td><code>search_skill_hub</code> · <code>get_hub_skill</code> · <code>get_hub_comments</code></td><td>Skill Hub 검색, 본문, 댓글</td></tr>
+  <tr><td><code>install_hub_skill</code></td><td>Hub 스킬을 내 PC(<code>~/.agent-harness/skills</code>)에 설치</td></tr>
+  <tr><td><code>post_hub_comment</code></td><td>내 이름으로 Hub 스킬에 댓글 (요청했을 때만)</td></tr>
+  <tr><td><code>spicemate_guide</code></td><td>작업 지침 전문 (지침이 안 보일 때)</td></tr>
+  <tr><td>팀 MCP 도구</td><td>서버에 등록된 MCP 도구(HSPICE job 등)를 내 OS 계정으로 그대로 사용</td></tr>
+</table>
+<p>작업 지침에는 웹 채팅과 같은 HSPICE 작업 규칙(필수 조건 확인, Reference Input 우선 등), 팀 공용 AGENTS.md, 내 개인 AGENTS.md(<code>~/.agent-harness/AGENTS.md</code>)가 들어 있습니다.</p>
+
+<h2>5. 웹 채팅과 다른 점</h2>
+<ul>
+  <li>생각은 opencode/Hermes에 설정한 LLM이 합니다. 사내 LLM을 쓰려면 그 도구 설정에 사내 LLM 주소와 헤더를 넣으세요.</li>
+  <li>파일 읽기·쓰기, 명령 실행은 opencode/Hermes 자체 도구로 합니다.</li>
+  <li>대화 기록은 웹 화면에 남지 않습니다. Skill Hub, 댓글, 설치한 스킬은 웹과 공유됩니다.</li>
+</ul>
+
+<h2>6. 문제 해결</h2>
+<table>
+  <tr><th>메시지</th><th>해결</th></tr>
+  <tr><td>아직 SPICEmate에 등록되지 않았습니다</td><td>브라우저로 웹 화면에 한 번 접속해 KNOX ID를 등록하세요.</td></tr>
+  <tr><td>서버 주소를 알 수 없습니다</td><td>명령 뒤에 <code>--server-url __SERVER_URL__</code> 를 붙이세요.</td></tr>
+  <tr><td>로컬 에이전트 확인에 실패했습니다</td><td>이 PC의 에이전트 키(<code>~/.agent-harness/agent_key</code>)가 없거나 다릅니다. 에이전트가 다시 시작될 때 OS 계정을 확인하고 새 키를 자동으로 받습니다. 계속되면 이 PC에서 서버의 공유 확인 폴더가 보이지 않는 경우이니 관리자에게 알려 주세요.</td></tr>
+  <tr><td>지원하지 않는 서브커맨드 / 도구가 안 보임</td><td>로컬 에이전트가 v1.7.0 미만입니다. 1번의 설치 명령을 다시 실행하세요.</td></tr>
+</table>
+<p>연결 확인:</p>
+<pre><code>echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ~/.agent-harness/bin/agent-linux-amd64 mcp</code></pre>
+</main>
+</body>
+</html>

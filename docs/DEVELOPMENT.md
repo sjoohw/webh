@@ -2,7 +2,7 @@
 
 > 사용자용 소개는 [README](../README.md)를 보세요. 이 문서는 저장소에서 작업하는 개발자와 AI 코딩 에이전트, 서버 운영자를 위한 참고 자료입니다.
 >
-> **현재 버전**: Web UI `v1.9.0` (`server/config.py:WEB_UI_VERSION`) · Go 로컬 에이전트 `v1.6.6` (`harness/main.go:agentVersion`)
+> **현재 버전**: Web UI `v1.9.0` (`server/config.py:WEB_UI_VERSION`) · Go 로컬 에이전트 `v1.7.0` (`harness/main.go:agentVersion`)
 
 ---
 
@@ -49,6 +49,7 @@ webh/
 │   ├── prompts/extract_skill.txt  # 대화 -> SKILL.md 추출 프롬프트
 │   └── routers/
 │       ├── chat.py            # /api/chat/* (runs, stream, compact, context, btw), 서버/브라우저/로컬 툴 스키마
+│       ├── ext.py             # /api/ext/* 외부 에이전트(opencode/Hermes)용: 지침 번들, 스킬 자동 선택, 서버 도구
 │       └── skills.py          # /api/skills/* (CRUD, 버전, Co-Author, ZIP 업로드/다운로드, 좋아요, 추출)
 ├── web/static/
 │   ├── index.html             # 단일 페이지 UI 마크업 (좌측 Workspace 트리, 채팅, 우측 파일/Jobs, 모달)
@@ -56,9 +57,10 @@ webh/
 │   ├── relay.js               # HarnessRelay: 로컬 WS 릴레이, per-call workspace_path, cancelBucket, 이미지 로드
 │   └── app.js                 # 메인 SPA 상태(state.sessionRuns), SSE 소비, 마크다운/플롯/CoT/Q&A/마일스톤 UI
 ├── harness/                   # Go 로컬 에이전트 (외부 의존성 0%)
-│   ├── main.go                # WS/HTTP 루프백 서버, agentVersion="1.6.6", resolveCallWorkspace, desktop.notify, launcher.sh 동기화, 세션/AGENTS.md RPC
+│   ├── main.go                # WS/HTTP 루프백 서버, agentVersion="1.7.0", resolveCallWorkspace, desktop.notify, launcher.sh 동기화, 세션/AGENTS.md RPC
 │   ├── tools.go               # read_file(스마트 구간/tail), grep_file, write_file, list_dir, run_cmd, open_gedit
 │   ├── mcp.go                 # 로컬 stdio MCP 프로세스 풀 & JSON-RPC 2.0 브리지
+│   ├── extmcp.go              # `agent mcp`(opencode/Hermes용 stdio MCP 서버) · `agent sync`(스킬·지침 파일 내보내기)
 │   ├── skills.go              # ~/.agent-harness/skills 로컬 스킬 CRUD
 │   ├── config.go              # ~/.agent-harness/config.json 개인 설정 동기화
 │   ├── ws.go                  # 표준 라이브러리 기반 RFC 6455 WebSocket (wmu 동시 쓰기 보호)
@@ -84,6 +86,8 @@ webh/
 | **채팅 보조** | `POST /api/chat/context`, `POST /api/chat/compact`, `POST /api/chat/btw` | 토큰 점유율 분석, 대화 요약 압축, 샛길 질문 |
 | **스킬** | `GET/POST /api/skills`, `GET/PUT/DELETE /api/skills/{id}`, `POST /api/skills/{id}/like` | Skill Hub CRUD, Co-Authors, 좋아요 |
 | **스킬 도구** | `GET /api/skills/defaults`, `POST /api/skills/extract`, `POST /api/skills/parse-md`, `POST /api/skills/parse-zip`, `GET /api/skills/{id}/download` | 서버 스킬 조회, 대화 Skill화, `.md`/`.zip` 파싱 및 다운로드 |
+| **에이전트 키** | `POST /api/agent-key/issue`, `POST /api/agent-key/challenge`, `POST /api/agent-key/verify`, `POST /api/admin/agent-keys/reset` | OS 계정별 키(PC별 최대 10개). 에이전트가 공유 확인 폴더(`AGENT_VERIFY_DIR`, 기본 DB 옆 `agent-verify/`, 1733)에 서버가 준 이름의 파일을 만들면 서버가 **파일 소유자 = whoami**를 확인하고 발급. 확인 폴더를 못 쓰는 서버는 최초 사용자 신뢰(TOFU). 키가 있는 계정은 모든 `/api/*` 요청에 `X-Agent-Key` 필수 (`server/agent_keys.py`, `harness/agentkey.go`) |
+| **외부 에이전트** | `GET /api/ext/bundle`, `POST /api/ext/find_skills`, `POST /api/ext/tool`, `GET /help/agents` (= `/api/help`) | opencode/Hermes용 지침·스킬 목록·자동 선택·서버 도구, 사용법 페이지. OS 계정(`X-Agent-User`)이 웹에서 KNOX ID를 1회 등록했어야 함 |
 
 - **SSE 이벤트 종류** (`/api/chat/runs/{run_id}/events`): `status`, `reasoning`, `delta`, `step_end`, `usage`, `server_tool_result`, `tool_calls`, `done`, `error`.
 
@@ -96,6 +100,8 @@ webh/
 | `tool.run_cmd` / `tool.cancel` | `command`, `timeout_sec`, `workspace_path`, `id` | 고루틴 비동기 실행 및 요청 ID 단위 프로세스 그룹 취소 |
 | `skills.list` / `skills.read` / `skills.save` / `skills.delete` | `slug`, `content`, `files` | 로컬 스킬 관리 |
 | `mcp.configure` / `mcp.list_tools` / `mcp.call_tool` | `servers`, `tool_name`, `arguments` | 로컬 stdio MCP 동적 연동 |
+
+- **외부 에이전트용 서브커맨드 (v1.7.0+)**: `agent-linux-amd64 mcp` 는 opencode/Hermes가 실행하는 stdio MCP 서버로, `/api/ext/*`를 OS 계정으로 호출해 지침(`instructions`)·`find_skills`·`load_skill`(내 PC 스킬 우선)·Skill Hub 도구와 서버 `LOCAL_MCP_SERVERS` 도구 프록시를 제공합니다. `agent-linux-amd64 sync --target opencode|hermes` 는 스킬을 각 도구의 skills 폴더에 쓰고(Hermes는 `SOUL.md`에 지침 구역도), sync가 만든 폴더(`.spicemate-managed`)만 덮어씁니다. 서버 주소는 `~/.agent-harness/server_url` 에 기억합니다.
 
 ---
 

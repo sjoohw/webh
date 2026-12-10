@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import time
 import traceback
@@ -59,6 +60,7 @@ class Watchdog:
         self.db = db
         self.llm = llm
         self.base_dir = base_dir or Path(".")
+        self.agent_keys: Any = None  # AgentKeyStore, set by the app
         # signature -> {"times": [...], "type", "message", "where", "tb"}
         self._errors: Dict[str, Dict[str, Any]] = {}
         self._explained: Dict[str, Dict[str, str]] = {}
@@ -234,6 +236,18 @@ class Watchdog:
                 "새 사용자 설치와 에이전트 자동 업데이트가 실패합니다.",
                 "GitHub 저장소의 Actions 탭에서 최신 빌드 결과(agent-linux-amd64)를 받아 아래 위치에 올리세요.",
                 [f"cp agent-linux-amd64 {bin_path} && chmod +x {bin_path}"],
+            ))
+
+        # 5-b. Agent key owner check needs a shared folder every account can reach
+        ak = self.agent_keys
+        if ak is not None and os.name == "posix" and not ak.can_verify:
+            want = getattr(cfg, "agent_verify_dir", "") or "(DB 폴더)/agent-verify"
+            active.append(_alert(
+                "agent_verify_dir", "에이전트 키 확인 폴더를 쓸 수 없습니다",
+                f"사용자 에이전트가 OS 계정을 증명할 공유 폴더({want})에 다른 계정이 접근할 수 없습니다.",
+                "키를 잃어버린 사용자나 새 PC의 사용자가 자동으로 새 키를 받지 못하고, 처음 쓰는 계정은 이름만으로 키를 받을 수 있습니다.",
+                "모든 사용자가 들어갈 수 있는 /user/ 아래 폴더를 .env의 AGENT_VERIFY_DIR로 지정하고 재시작하세요. 상위 폴더들은 다른 계정이 지나갈 수 있어야(o+x) 합니다.",
+                ["nano .env   # AGENT_VERIFY_DIR=/user/<공유 위치>/spicemate-agent-verify", restart],
             ))
 
         # 6. KNOX ID misuse signs (pairs are recorded on every request, including blocked attempts)

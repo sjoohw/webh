@@ -10,7 +10,7 @@
 LLM과 대화하면 내 계정, 내 작업 폴더에서 HSPICE를 실행하고 결과를 정리해 줍니다.<br/>
 잘 된 작업은 **Skill**로 저장해 팀과 나눕니다.
 
-![Web UI](https://img.shields.io/badge/Web_UI-v1.9.0-0f766e?style=flat-square) ![Agent](https://img.shields.io/badge/Local_Agent-v1.6.6-1e3a8a?style=flat-square) ![Python](https://img.shields.io/badge/FastAPI-Python_3.9+-3776ab?style=flat-square&logo=python&logoColor=white) ![Go](https://img.shields.io/badge/Go-stdlib_only-00add8?style=flat-square&logo=go&logoColor=white) ![Frontend](https://img.shields.io/badge/Frontend-Vanilla_JS_·_no_npm-f7df1e?style=flat-square&logo=javascript&logoColor=black) ![Themes](https://img.shields.io/badge/Themes-14-c2410c?style=flat-square)
+![Web UI](https://img.shields.io/badge/Web_UI-v1.9.0-0f766e?style=flat-square) ![Agent](https://img.shields.io/badge/Local_Agent-v1.7.0-1e3a8a?style=flat-square) ![Python](https://img.shields.io/badge/FastAPI-Python_3.9+-3776ab?style=flat-square&logo=python&logoColor=white) ![Go](https://img.shields.io/badge/Go-stdlib_only-00add8?style=flat-square&logo=go&logoColor=white) ![Frontend](https://img.shields.io/badge/Frontend-Vanilla_JS_·_no_npm-f7df1e?style=flat-square&logo=javascript&logoColor=black) ![Themes](https://img.shields.io/badge/Themes-14-c2410c?style=flat-square)
 
 [주요 기능](#-주요-기능) · [Skill Hub](#-skill-hub) · [테마](#-14가지-테마) · [동작 방식](#-동작-방식) · [시작하기](#-시작하기) · [개발 문서](docs/DEVELOPMENT.md)
 

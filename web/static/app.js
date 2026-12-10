@@ -426,6 +426,7 @@
   function apiHeaders(extra = {}) {
     const headers = { "Content-Type": "application/json", ...extra };
     if (relay.userId) headers["X-Agent-User"] = relay.userId;
+    if (relay.userId && relay.agentKey) headers["X-Agent-Key"] = relay.agentKey;
     if (state.userConfig.knox_id) headers["X-Knox-Id"] = state.userConfig.knox_id;
     return headers;
   }
@@ -777,6 +778,7 @@
         <td>
           <div class="admin-row-actions">
             ${p.whoami ? `<button type="button" class="btn btn-xs ${isBl ? "btn-ghost" : "btn-danger"} admin-bl-toggle-btn">${isBl ? "해제" : "차단"}</button>` : ""}
+            ${p.whoami && p.has_agent_key ? `<button type="button" class="btn btn-xs btn-ghost admin-key-reset-btn" title="이 계정의 에이전트 키 초기화 (키 파일을 잃어버렸을 때)">키 초기화</button>` : ""}
             <button type="button" class="btn btn-xs btn-ghost admin-pair-del-btn" title="이 (KNOX, whoami) 기록 삭제">삭제</button>
           </div>
         </td>
@@ -786,6 +788,14 @@
         blBtn.onclick = () => {
           if (!isBl && !confirm(`'${p.whoami}' 계정을 Blacklist에 등록할까요? (접속 시 404 차단)`)) return;
           manageAdminBlacklist(p.whoami, isBl ? "remove" : "add");
+        };
+      }
+      const keyBtn = tr.querySelector(".admin-key-reset-btn");
+      if (keyBtn) {
+        keyBtn.onclick = () => {
+          if (!confirm(`'${p.whoami}'의 에이전트 키를 초기화할까요?
+보통은 필요 없습니다(에이전트가 OS 계정을 확인해 스스로 새 키를 받음). 이 계정의 키가 유출됐을 때만 쓰세요.`)) return;
+          resetAdminAgentKey(p.whoami);
         };
       }
       const delBtn = tr.querySelector(".admin-pair-del-btn");
@@ -819,6 +829,29 @@
       showToast(action === "add" ? `'${whoami}'을(를) Blacklist에 등록했습니다 (404 차단).` : `'${whoami}' 차단을 해제했습니다.`);
     } catch (e) {
       showToast(e.message || "Blacklist 처리 실패", true);
+    }
+  }
+
+  async function resetAdminAgentKey(whoami) {
+    if (!transientAdminPassword || !whoami) return;
+    try {
+      const res = await fetch("/api/admin/agent-keys/reset", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({ password: transientAdminPassword, whoami }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "키 초기화 실패");
+      }
+      const rows = state.adminAccessReport?.pairs || [];
+      rows.forEach((r) => {
+        if (String(r.whoami || "").toLowerCase() === whoami.toLowerCase()) r.has_agent_key = false;
+      });
+      renderAdminAccessTable();
+      showToast(`'${whoami}'의 에이전트 키를 초기화했습니다. 본인 PC 에이전트가 다시 시작될 때 새 키를 받습니다.`);
+    } catch (e) {
+      showToast(e.message || "키 초기화 실패", true);
     }
   }
 

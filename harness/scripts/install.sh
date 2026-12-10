@@ -14,6 +14,9 @@ APP_DIR="$HOME/.local/share/applications"
 
 mkdir -p "$BIN_DIR" "$SKILLS_DIR" "$RUN_DIR" "$APP_DIR"
 chmod 700 "$BASE_DIR" "$SKILLS_DIR" "$RUN_DIR"
+# Remember the web UI address for `agent mcp` / `agent sync` (opencode, Hermes)
+echo "$SERVER_URL" > "$BASE_DIR/server_url"
+chmod 600 "$BASE_DIR/server_url"
 
 TMP_BIN="$BIN_DIR/agent-linux-amd64.${HOST_SHORT}.$$.new"
 TMP_LAUNCHER="$BIN_DIR/launcher.sh.${HOST_SHORT}.$$.new"

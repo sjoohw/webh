@@ -768,7 +768,7 @@ func yamlQuote(s string) string {
 
 // ensureFrontmatter makes sure SKILL.md has name + description (needed for automatic skill selection).
 func ensureFrontmatter(md, name, desc string) string {
-	trimmed := strings.TrimLeft(md, "﻿")
+	trimmed := strings.TrimPrefix(md, "\ufeff")
 	if strings.HasPrefix(trimmed, "---") {
 		rest := trimmed[3:]
 		if end := strings.Index(rest, "\n---"); end >= 0 {

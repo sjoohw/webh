@@ -7654,3 +7654,123 @@ html, body {
 [data-theme="hitel"] ::-webkit-scrollbar-track { background: #000055; border-left: 1px solid #338888; }
 [data-theme="hitel"] ::-webkit-scrollbar-thumb { background: #00aaaa; border: 1px solid #55ffff; border-radius: 0; }
 [data-theme="hitel"] * { scrollbar-color: #00aaaa #000055; }
+
+/* ==========================================================================
+   Skill Hub comments (2 levels) & topbar comment notifications
+   ========================================================================== */
+.hub-notif-btn { position: relative; }
+.hub-notif-badge {
+  position: absolute;
+  top: -5px;
+  right: -6px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--header-bg, var(--surface));
+  pointer-events: none;
+}
+.hub-notif-popover { width: 340px; padding: 0; }
+.hub-notif-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  font-weight: 700;
+  font-size: 13px;
+}
+.hub-notif-list { max-height: 60vh; overflow-y: auto; }
+.hub-notif-list .empty-hint { margin: 12px; }
+.hub-notif-item {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px 10px 14px;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  color: var(--ink);
+  cursor: pointer;
+  position: relative;
+  font: inherit;
+}
+.hub-notif-item:hover { background: var(--surface-hover); }
+.hub-notif-item.is-unread::before {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 15px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--danger);
+}
+.hub-notif-line { font-size: 12.5px; }
+.hub-notif-item:not(.is-unread) .hub-notif-line { color: var(--ink-secondary); }
+.hub-notif-skill { font-size: 11.5px; color: var(--accent); font-weight: 600; }
+.hub-notif-snippet {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hub-notif-time { font-size: 11px; color: var(--ink-muted); }
+
+.hub-comments { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 14px; }
+.hc-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.hc-head h3 { margin: 0; font-size: 14px; }
+.hc-list { display: flex; flex-direction: column; gap: 10px; }
+.hc-thread {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 4px 0;
+}
+.hc-item { padding: 8px 12px; transition: background-color 0.4s; }
+.hc-item.is-focus { background: var(--accent-soft); }
+.hc-reply { margin-left: 22px; border-left: 2px solid var(--border); padding-left: 12px; }
+.hc-meta { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.hc-author { font-weight: 700; color: var(--ink); }
+.hc-item.is-mine .hc-author { color: var(--accent); }
+.hc-time { color: var(--ink-muted); }
+.hc-actions { margin-left: auto; display: inline-flex; gap: 4px; }
+.hc-act {
+  background: none;
+  border: none;
+  padding: 2px 6px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+}
+.hc-act:hover { background: var(--surface-hover); color: var(--ink); }
+.hc-del:hover { color: var(--danger); }
+.hc-body { margin-top: 4px; font-size: 13px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; color: var(--ink); }
+.hc-body.is-deleted { color: var(--ink-muted); font-style: italic; }
+.hc-form { display: flex; flex-direction: column; gap: 6px; }
+.hc-reply-form { margin: 4px 12px 8px 36px; }
+.hc-new-form { margin-top: 12px; }
+.hc-form textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 52px;
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+.hc-form textarea:focus { outline: none; border-color: var(--accent); }
+.hc-form-actions { display: flex; justify-content: flex-end; gap: 6px; }

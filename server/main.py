@@ -207,6 +207,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 resp["rpm_limit"] = snap["limit"]
             except Exception:
                 pass
+        # Skill Hub comment notifications ride on the existing heartbeat (no extra polling)
+        if knox or agent_user:
+            try:
+                resp["hub_unread"] = app.state.db.count_unread_notifications(agent_user, knox)
+            except Exception:
+                pass
         return resp
 
     def _is_admin_user(request: Request) -> bool:

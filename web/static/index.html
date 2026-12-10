@@ -70,6 +70,22 @@
           <span>Help</span>
         </button>
 
+        <div id="hubNotifWrap" class="theme-picker-wrap hub-notif-wrap">
+          <button id="hubNotifBtn" type="button" class="btn-icon hub-notif-btn" title="Skill Hub 댓글 알림" aria-label="Skill Hub 댓글 알림" aria-haspopup="true" aria-expanded="false">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+            </svg>
+            <span id="hubNotifBadge" class="hub-notif-badge hidden">0</span>
+          </button>
+          <div id="hubNotifPopover" class="theme-popover hub-notif-popover hidden" role="menu" aria-label="댓글 알림 목록">
+            <div class="hub-notif-head">
+              <span>댓글 알림</span>
+              <button id="hubNotifReadAllBtn" type="button" class="btn btn-xs">모두 읽음</button>
+            </div>
+            <div id="hubNotifList" class="hub-notif-list"><div class="empty-hint">새 알림이 없습니다.</div></div>
+          </div>
+        </div>
+
         <button id="notifyToggleBtn" class="btn-icon" title="작업 완료 · 승인 대기 알림 (꺼짐)" aria-label="작업 완료 알림 전환" aria-pressed="false">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
@@ -1009,6 +1025,7 @@ C:\&gt; SPICEMATE.EXE /HSPICE<span class="dos-cursor"></span></div>
         </div>
         <pre id="previewContent" class="preview-pre"></pre>
         <div id="previewRelatedSkills" class="preview-related-box hidden"></div>
+        <section id="previewComments" class="hub-comments hidden" aria-label="댓글"></section>
       </div>
       <div class="modal-footer">
         <button id="previewEditHubBtn" class="btn hidden">수정</button>

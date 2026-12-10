@@ -72,6 +72,33 @@ CREATE TABLE IF NOT EXISTS access_identity_pairs (
     PRIMARY KEY (knox_id, os_user)
 );
 
+CREATE TABLE IF NOT EXISTS skill_comments (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    skill_id    INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+    parent_id   INTEGER DEFAULT NULL REFERENCES skill_comments(id) ON DELETE CASCADE,
+    author      TEXT NOT NULL,
+    os_user     TEXT NOT NULL DEFAULT '',
+    knox_id     TEXT NOT NULL DEFAULT '',
+    content     TEXT NOT NULL,
+    deleted     INTEGER NOT NULL DEFAULT 0,
+    created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_skill_comments_skill ON skill_comments(skill_id, id);
+
+CREATE TABLE IF NOT EXISTS skill_notifications (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    recipient_os    TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+    recipient_knox  TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+    skill_id        INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+    comment_id      INTEGER NOT NULL REFERENCES skill_comments(id) ON DELETE CASCADE,
+    kind            TEXT NOT NULL,
+    actor           TEXT NOT NULL DEFAULT '',
+    created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+    read_at         DATETIME DEFAULT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_skill_notif_os ON skill_notifications(recipient_os, read_at);
+CREATE INDEX IF NOT EXISTS idx_skill_notif_knox ON skill_notifications(recipient_knox, read_at);
+
 CREATE TABLE IF NOT EXISTS blacklisted_users (
     os_user    TEXT PRIMARY KEY COLLATE NOCASE,
     reason     TEXT NOT NULL DEFAULT '',
@@ -1350,6 +1377,197 @@ class SkillDB:
                 (new_count, skill_id),
             )
             return status, liked, new_count
+
+    # ------------------------------------------------------------------ comments & notifications
+    @staticmethod
+    def _same_identity(os_a: str, knox_a: str, os_b: str, knox_b: str) -> bool:
+        os_a, knox_a, os_b, knox_b = (v.strip().lower() for v in (os_a or "", knox_a or "", os_b or "", knox_b or ""))
+        return bool((os_a and os_a == os_b) or (knox_a and knox_a == knox_b))
+
+    @staticmethod
+    def _recipient_where(os_user: str, knox_id: str) -> Tuple[str, List[Any]]:
+        conds: List[str] = []
+        params: List[Any] = []
+        if (os_user or "").strip():
+            conds.append("(recipient_os != '' AND recipient_os = ?)")
+            params.append(os_user.strip())
+        if (knox_id or "").strip():
+            conds.append("(recipient_knox != '' AND recipient_knox = ?)")
+            params.append(knox_id.strip())
+        if not conds:
+            return "0", []
+        return "(" + " OR ".join(conds) + ")", params
+
+    def list_comments(self, skill_id: int) -> List[Dict[str, Any]]:
+        """Return top-level comments with their replies (2 levels). Deleted top-level comments without
+        live replies are hidden; deleted ones with replies show as placeholders."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, parent_id, author, os_user, knox_id, content, deleted, created_at
+                FROM skill_comments WHERE skill_id = ? ORDER BY id ASC
+                """,
+                (skill_id,),
+            ).fetchall()
+        tops: List[Dict[str, Any]] = []
+        by_id: Dict[int, Dict[str, Any]] = {}
+        for r in rows:
+            item = {
+                "id": r["id"],
+                "parent_id": r["parent_id"],
+                "author": r["author"],
+                "os_user": r["os_user"],
+                "knox_id": r["knox_id"],
+                "content": "" if r["deleted"] else r["content"],
+                "deleted": bool(r["deleted"]),
+                "created_at": r["created_at"],
+            }
+            if r["parent_id"] is None:
+                item["replies"] = []
+                by_id[r["id"]] = item
+                tops.append(item)
+            elif r["parent_id"] in by_id and not r["deleted"]:
+                by_id[r["parent_id"]]["replies"].append(item)
+        return [t for t in tops if not t["deleted"] or t["replies"]]
+
+    def get_comment(self, comment_id: int) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            r = conn.execute("SELECT * FROM skill_comments WHERE id = ?", (comment_id,)).fetchone()
+        return dict(r) if r else None
+
+    def add_comment(
+        self,
+        skill_id: int,
+        content: str,
+        *,
+        author: str,
+        os_user: str = "",
+        knox_id: str = "",
+        parent_id: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Insert a comment (depth max 2: replying to a reply attaches to its top-level comment)
+        and fan out notifications. Returns {comment, notified} or None if skill/parent is missing."""
+        os_u = (os_user or "").strip()
+        knox_u = (knox_id or "").strip()
+        with self.connect(immediate=True) as conn:
+            skill = conn.execute(
+                "SELECT id, author_os_user, author_knox_id FROM skills WHERE id = ?", (skill_id,)
+            ).fetchone()
+            if not skill:
+                return None
+            top_id: Optional[int] = None
+            if parent_id is not None:
+                parent = conn.execute(
+                    "SELECT id, parent_id, deleted FROM skill_comments WHERE id = ? AND skill_id = ?",
+                    (parent_id, skill_id),
+                ).fetchone()
+                if not parent:
+                    return None
+                top_id = parent["parent_id"] if parent["parent_id"] is not None else parent["id"]
+            cur = conn.execute(
+                """
+                INSERT INTO skill_comments (skill_id, parent_id, author, os_user, knox_id, content)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (skill_id, top_id, author, os_u, knox_u, content),
+            )
+            comment_id = int(cur.lastrowid)
+
+            # Recipients: skill owner always; for a reply also the thread starter + every other replier.
+            recipients: List[Tuple[str, str, str]] = []  # (os, knox, kind)
+
+            def add_recipient(r_os: str, r_knox: str, kind: str) -> None:
+                r_os, r_knox = (r_os or "").strip(), (r_knox or "").strip()
+                if not r_os and not r_knox:
+                    return
+                if self._same_identity(r_os, r_knox, os_u, knox_u):
+                    return
+                for e_os, e_knox, _ in recipients:
+                    if self._same_identity(r_os, r_knox, e_os, e_knox):
+                        return
+                recipients.append((r_os, r_knox, kind))
+
+            if top_id is not None:
+                thread = conn.execute(
+                    """
+                    SELECT os_user, knox_id FROM skill_comments
+                    WHERE (id = ? OR parent_id = ?) AND id != ? AND deleted = 0
+                    ORDER BY id ASC
+                    """,
+                    (top_id, top_id, comment_id),
+                ).fetchall()
+                for t in thread:
+                    add_recipient(t["os_user"], t["knox_id"], "reply")
+            add_recipient(skill["author_os_user"], skill["author_knox_id"], "skill_comment")
+
+            for r_os, r_knox, kind in recipients:
+                conn.execute(
+                    """
+                    INSERT INTO skill_notifications (recipient_os, recipient_knox, skill_id, comment_id, kind, actor)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (r_os, r_knox, skill_id, comment_id, kind, author),
+                )
+            row = conn.execute("SELECT * FROM skill_comments WHERE id = ?", (comment_id,)).fetchone()
+        return {"comment": dict(row), "notified": len(recipients)}
+
+    def delete_comment(self, comment_id: int) -> bool:
+        """Soft-delete (keeps the thread shape) and drop its pending notifications."""
+        with self.connect(immediate=True) as conn:
+            cur = conn.execute(
+                "UPDATE skill_comments SET deleted = 1, content = '' WHERE id = ? AND deleted = 0", (comment_id,)
+            )
+            conn.execute("DELETE FROM skill_notifications WHERE comment_id = ?", (comment_id,))
+            return cur.rowcount > 0
+
+    def count_unread_notifications(self, os_user: str = "", knox_id: str = "") -> int:
+        where, params = self._recipient_where(os_user, knox_id)
+        if where == "0":
+            return 0
+        with self.connect() as conn:
+            r = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM skill_notifications WHERE read_at IS NULL AND {where}", params
+            ).fetchone()
+        return int(r["cnt"])
+
+    def list_notifications(self, os_user: str = "", knox_id: str = "", *, limit: int = 30) -> List[Dict[str, Any]]:
+        where, params = self._recipient_where(os_user, knox_id)
+        if where == "0":
+            return []
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT n.id, n.skill_id, n.comment_id, n.kind, n.actor, n.created_at, n.read_at,
+                       s.title AS skill_title, s.slug AS skill_slug, c.content AS snippet, c.parent_id
+                FROM skill_notifications n
+                JOIN skills s ON s.id = n.skill_id
+                JOIN skill_comments c ON c.id = n.comment_id
+                WHERE {where.replace('recipient_', 'n.recipient_')}
+                ORDER BY n.id DESC LIMIT ?
+                """,
+                [*params, max(1, min(100, int(limit)))],
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["snippet"] = (d.get("snippet") or "")[:120]
+            d["read"] = d.pop("read_at") is not None
+            out.append(d)
+        return out
+
+    def mark_notifications_read(
+        self, os_user: str = "", knox_id: str = "", *, ids: Optional[List[int]] = None
+    ) -> int:
+        where, params = self._recipient_where(os_user, knox_id)
+        if where == "0":
+            return 0
+        sql = f"UPDATE skill_notifications SET read_at = CURRENT_TIMESTAMP WHERE read_at IS NULL AND {where}"
+        if ids:
+            clean = [int(i) for i in ids][:200]
+            sql += f" AND id IN ({','.join('?' * len(clean))})"
+            params = [*params, *clean]
+        with self.connect(immediate=True) as conn:
+            return conn.execute(sql, params).rowcount
 
     def record_access_identity_pair(
         self,

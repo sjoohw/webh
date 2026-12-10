@@ -1466,6 +1466,100 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.client.post("/api/chat/turn", json={"messages": history, "harness_connected": True})
         self.assertEqual(self.fake_llm.calls[-1]["messages"][-1]["role"], "tool")
 
+    def test_skill_comments_two_levels_and_notifications(self):
+        owner = {"X-Agent-User": "owner", "X-Knox-Id": "owner.k"}
+        alice = {"X-Agent-User": "alice", "X-Knox-Id": "alice.k"}
+        bob = {"X-Agent-User": "bob", "X-Knox-Id": "bob.k"}
+        carol = {"X-Knox-Id": "carol.k"}  # no agent: KNOX-only identity
+
+        sk = self.client.post(
+            "/api/skills",
+            headers=owner,
+            json={"title": "Comment target", "description": "d", "content_md": "body", "category": "TECH_T"},
+        )
+        self.assertEqual(sk.status_code, 201)
+        sid = sk.json()["id"]
+
+        def unread(h):
+            return self.client.post("/api/presence", headers=h, json={"client_id": h.get("X-Knox-Id")}).json()["hub_unread"]
+
+        # Owner's own comment notifies nobody
+        r = self.client.post(f"/api/skills/{sid}/comments", headers=owner, json={"content": "작성자 메모"})
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.json()["notified"], 0)
+
+        # Top-level comment by alice → owner notified
+        top = self.client.post(f"/api/skills/{sid}/comments", headers=alice, json={"content": "질문 있어요"})
+        self.assertEqual(top.json()["notified"], 1)
+        top_id = top.json()["id"]
+        self.assertEqual(unread(owner), 1)
+        self.assertEqual(unread(alice), 0)
+
+        # bob replies → alice (thread starter) + owner
+        rb = self.client.post(f"/api/skills/{sid}/comments", headers=bob, json={"content": "저도요", "parent_id": top_id})
+        self.assertEqual(rb.json()["notified"], 2)
+        self.assertEqual(rb.json()["parent_id"], top_id)
+
+        # carol replies to bob's reply → flattened to depth 2; alice + bob + owner notified, not carol
+        rc = self.client.post(
+            f"/api/skills/{sid}/comments", headers=carol, json={"content": "@bob 해결법", "parent_id": rb.json()["id"]}
+        )
+        self.assertEqual(rc.json()["parent_id"], top_id)
+        self.assertEqual(rc.json()["notified"], 3)
+        self.assertEqual(unread(alice), 2)
+        self.assertEqual(unread(bob), 1)
+        self.assertEqual(unread(carol), 0)
+        self.assertEqual(unread(owner), 3)
+
+        # Owner (also skill author) replying → alice, bob, carol; owner deduped out
+        ro = self.client.post(f"/api/skills/{sid}/comments", headers=owner, json={"content": "답변", "parent_id": top_id})
+        self.assertEqual(ro.json()["notified"], 3)
+
+        notes = self.client.get("/api/skills/notifications", headers=alice).json()
+        self.assertEqual(notes["unread"], 3)
+        self.assertTrue(all(n["kind"] == "reply" for n in notes["items"]))
+        self.assertEqual(notes["items"][0]["skill_title"], "Comment target")
+        owner_kinds = {n["kind"] for n in self.client.get("/api/skills/notifications", headers=owner).json()["items"]}
+        self.assertEqual(owner_kinds, {"skill_comment"})
+
+        # Thread structure: 2 top-level comments, replies only under alice's
+        listing = self.client.get(f"/api/skills/{sid}/comments", headers=alice).json()
+        self.assertEqual(listing["total"], 5)
+        self.assertEqual(len(listing["comments"]), 2)
+        thread = next(c for c in listing["comments"] if c["id"] == top_id)
+        self.assertEqual([r["author"] for r in thread["replies"]], ["bob.k", "carol.k", "owner.k"])
+        self.assertTrue(thread["mine"] and thread["can_delete"])
+        self.assertFalse(thread["replies"][0]["can_delete"])
+        self.assertNotIn("os_user", thread)
+
+        # Mark one read, then all
+        first_id = notes["items"][0]["id"]
+        r1 = self.client.post("/api/skills/notifications/read", headers=alice, json={"ids": [first_id]})
+        self.assertEqual(r1.json()["unread"], 2)
+        rall = self.client.post("/api/skills/notifications/read", headers=alice, json={})
+        self.assertEqual(rall.json()["unread"], 0)
+
+        # Delete permissions: bob can't delete alice's comment; alice can (soft delete keeps thread)
+        self.assertEqual(self.client.delete(f"/api/skills/{sid}/comments/{top_id}", headers=bob).status_code, 403)
+        self.assertEqual(self.client.delete(f"/api/skills/{sid}/comments/{top_id}", headers=alice).status_code, 200)
+        thread = next(c for c in self.client.get(f"/api/skills/{sid}/comments").json()["comments"] if c["id"] == top_id)
+        self.assertTrue(thread["deleted"])
+        self.assertEqual(thread["content"], "")
+        self.assertEqual(len(thread["replies"]), 3)
+
+        # Deleting a reply removes its pending notifications
+        before = unread(bob)
+        self.client.delete(f"/api/skills/{sid}/comments/{ro.json()['id']}", headers=owner)
+        self.assertEqual(unread(bob), before - 1)
+
+        # Validation
+        self.assertEqual(self.client.post(f"/api/skills/{sid}/comments", json={"content": "anon"}).status_code, 400)
+        self.assertEqual(
+            self.client.post(f"/api/skills/{sid}/comments", headers=bob, json={"content": "x", "parent_id": 999999}).status_code,
+            404,
+        )
+        self.assertEqual(self.client.post("/api/skills/999999/comments", headers=bob, json={"content": "x"}).status_code, 404)
+
     def test_default_category_is_admin_only_on_skill_hub(self):
         from server.db import is_default_category_alias, normalize_category
 

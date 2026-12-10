@@ -229,6 +229,18 @@ class LikeRequest(BaseModel):
     user_id: Optional[str] = None
 
 
+class CommentRequest(BaseModel):
+    content: str = Field(..., min_length=1, max_length=2000)
+    parent_id: Optional[int] = None
+
+
+class NotificationReadRequest(BaseModel):
+    ids: Optional[List[int]] = None
+
+
+COMMENT_RATE_LIMIT_PER_MIN = 10
+
+
 class ExtractRequest(BaseModel):
     messages: List[Dict[str, Any]] = Field(default_factory=list)
     user_id: Optional[str] = None
@@ -702,6 +714,46 @@ def create_skill(
     created["can_delete"] = _can_delete_skill(created, settings, os_user)
     created["can_edit"] = _can_edit_skill(created, settings, os_user)
     return created
+
+
+def _comment_identity(x_agent_user: Optional[str], x_knox_id: Optional[str]) -> Tuple[str, str]:
+    os_user = _clean_optional_identity(x_agent_user)
+    knox_id = _clean_optional_identity(x_knox_id)
+    if not os_user and not knox_id:
+        raise HTTPException(
+            status_code=400,
+            detail="사용자 식별 정보(OS 계정명 또는 KNOX ID)가 확인되지 않았습니다. 설정에서 KNOX ID를 입력하거나 로컬 에이전트를 연결해 주세요.",
+        )
+    return os_user, knox_id
+
+
+@router.get("/notifications")
+def list_comment_notifications(
+    request: Request,
+    x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    os_user = _clean_optional_identity(x_agent_user)
+    knox_id = _clean_optional_identity(x_knox_id)
+    db = _get_db(request)
+    return {
+        "unread": db.count_unread_notifications(os_user, knox_id),
+        "items": db.list_notifications(os_user, knox_id),
+    }
+
+
+@router.post("/notifications/read")
+def read_comment_notifications(
+    request: Request,
+    payload: Optional[NotificationReadRequest] = None,
+    x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    os_user = _clean_optional_identity(x_agent_user)
+    knox_id = _clean_optional_identity(x_knox_id)
+    db = _get_db(request)
+    marked = db.mark_notifications_read(os_user, knox_id, ids=(payload.ids if payload else None))
+    return {"marked": marked, "unread": db.count_unread_notifications(os_user, knox_id)}
 
 
 @router.get("/{skill_id}")
@@ -1304,6 +1356,93 @@ def toggle_like(
         "liked": liked,
         "like_count": like_count,
     }
+
+
+@router.get("/{skill_id}/comments")
+def list_skill_comments(
+    request: Request,
+    skill_id: int,
+    x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    db = _get_db(request)
+    if not db.get_skill(skill_id):
+        raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
+    os_user = _clean_optional_identity(x_agent_user)
+    knox_id = _clean_optional_identity(x_knox_id)
+    is_admin = _is_admin(_get_settings(request), os_user)
+    comments = db.list_comments(skill_id)
+    total = 0
+    for c in [*comments, *[r for c in comments for r in c["replies"]]]:
+        mine = SkillDB._same_identity(c.pop("os_user"), c.pop("knox_id"), os_user, knox_id)
+        c["can_delete"] = (mine or is_admin) and not c["deleted"]
+        c["mine"] = mine
+        total += 0 if c["deleted"] else 1
+    return {"skill_id": skill_id, "total": total, "comments": comments}
+
+
+@router.post("/{skill_id}/comments", status_code=201)
+def create_skill_comment(
+    request: Request,
+    skill_id: int,
+    payload: CommentRequest,
+    x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    os_user, knox_id = _comment_identity(x_agent_user, x_knox_id)
+    content = payload.content.strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="댓글 내용을 입력해 주세요.")
+    limiter = _get_limiter(request)
+    ok, retry = limiter.check_and_record(
+        f"comment:{(os_user or knox_id).lower()}", limit=COMMENT_RATE_LIMIT_PER_MIN, window_sec=60
+    )
+    if not ok:
+        raise HTTPException(
+            status_code=429,
+            detail=f"댓글 작성이 너무 빠릅니다. {retry}초 후 다시 시도해 주세요.",
+            headers={"Retry-After": str(retry)},
+        )
+    db = _get_db(request)
+    result = db.add_comment(
+        skill_id,
+        content,
+        author=knox_id or os_user,
+        os_user=os_user,
+        knox_id=knox_id,
+        parent_id=payload.parent_id,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="스킬 또는 원 댓글을 찾을 수 없습니다.")
+    c = result["comment"]
+    return {
+        "id": c["id"],
+        "parent_id": c["parent_id"],
+        "author": c["author"],
+        "content": c["content"],
+        "created_at": c["created_at"],
+        "notified": result["notified"],
+    }
+
+
+@router.delete("/{skill_id}/comments/{comment_id}")
+def delete_skill_comment(
+    request: Request,
+    skill_id: int,
+    comment_id: int,
+    x_agent_user: Optional[str] = Header(default=None),
+    x_knox_id: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    os_user, knox_id = _comment_identity(x_agent_user, x_knox_id)
+    db = _get_db(request)
+    c = db.get_comment(comment_id)
+    if not c or c["skill_id"] != skill_id or c["deleted"]:
+        raise HTTPException(status_code=404, detail="댓글을 찾을 수 없습니다.")
+    mine = SkillDB._same_identity(c["os_user"], c["knox_id"], os_user, knox_id)
+    if not mine and not _is_admin(_get_settings(request), os_user):
+        raise HTTPException(status_code=403, detail="본인이 작성한 댓글만 삭제할 수 있습니다.")
+    db.delete_comment(comment_id)
+    return {"deleted": True, "id": comment_id}
 
 
 @router.post("/extract")

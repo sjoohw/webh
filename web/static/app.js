@@ -10621,7 +10621,9 @@
     sk.currentPreviewFilePath = "";
     if (!sk.isLocal && !sk.isDefault && sk.id) {
       loadPreviewRelatedSkills(sk.id);
+      loadHubComments(sk.id);
     } else {
+      hideHubComments();
       previewRelatedSeq++;
       const relBox = $("previewRelatedSkills");
       if (relBox) {
@@ -10701,9 +10703,288 @@
     openModal("previewModal");
   }
 
+  // ---- Skill Hub comments (2 levels) & comment notifications ----
+  let hubCommentsSeq = 0;
+
+  function formatCommentTime(raw) {
+    const t = Date.parse(String(raw || "").replace(" ", "T") + "Z");
+    if (!Number.isFinite(t)) return "";
+    const sec = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (sec < 60) return "방금";
+    if (sec < 3600) return `${Math.floor(sec / 60)}분 전`;
+    if (sec < 86400) return `${Math.floor(sec / 3600)}시간 전`;
+    if (sec < 86400 * 7) return `${Math.floor(sec / 86400)}일 전`;
+    const d = new Date(t);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  function hideHubComments() {
+    hubCommentsSeq++;
+    const box = $("previewComments");
+    if (box) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+    }
+  }
+
+  async function loadHubComments(skillId, focusCommentId = null) {
+    const box = $("previewComments");
+    if (!box) return;
+    const seq = ++hubCommentsSeq;
+    box.classList.remove("hidden");
+    if (!box.innerHTML) box.innerHTML = '<div class="empty-hint">댓글 불러오는 중...</div>';
+    try {
+      const res = await fetch(`/api/skills/${skillId}/comments`, { headers: apiHeaders() });
+      if (seq !== hubCommentsSeq) return;
+      if (!res.ok) throw new Error("댓글을 불러오지 못했습니다.");
+      renderHubComments(skillId, await res.json(), focusCommentId);
+    } catch (e) {
+      if (seq === hubCommentsSeq) box.innerHTML = `<div class="empty-hint">${escapeHtml(e.message)}</div>`;
+    }
+  }
+
+  function renderHubComments(skillId, data, focusCommentId = null) {
+    const box = $("previewComments");
+    if (!box) return;
+    const comments = Array.isArray(data?.comments) ? data.comments : [];
+    const canWrite = Boolean(relay.userId || state.userConfig.knox_id);
+
+    const itemHtml = (c, topId, isReply) => {
+      const actions = c.deleted
+        ? ""
+        : `<button type="button" class="hc-act" data-act="reply" data-top="${topId}" data-author="${escapeHtml(c.author)}">답글</button>` +
+          (c.can_delete ? `<button type="button" class="hc-act hc-del" data-act="delete" data-id="${c.id}">삭제</button>` : "");
+      return `
+        <div class="hc-item${isReply ? " hc-reply" : ""}${c.mine ? " is-mine" : ""}" data-cid="${c.id}">
+          <div class="hc-meta">
+            <span class="hc-author">${c.deleted ? "" : "@" + escapeHtml(c.author)}</span>
+            <span class="hc-time">${escapeHtml(formatCommentTime(c.created_at))}</span>
+            <span class="hc-actions">${canWrite ? actions : ""}</span>
+          </div>
+          <div class="hc-body${c.deleted ? " is-deleted" : ""}">${c.deleted ? "삭제된 댓글입니다." : escapeHtml(c.content)}</div>
+        </div>`;
+    };
+
+    const threads = comments
+      .map(
+        (c) => `
+        <div class="hc-thread" data-top="${c.id}">
+          ${itemHtml(c, c.id, false)}
+          ${(c.replies || []).map((r) => itemHtml(r, c.id, true)).join("")}
+          <form class="hc-form hc-reply-form hidden" data-parent="${c.id}">
+            <textarea maxlength="2000" rows="2" placeholder="답글을 입력하세요"></textarea>
+            <div class="hc-form-actions">
+              <button type="button" class="btn btn-xs" data-act="cancel">취소</button>
+              <button type="submit" class="btn btn-xs btn-primary">답글 등록</button>
+            </div>
+          </form>
+        </div>`
+      )
+      .join("");
+
+    box.innerHTML = `
+      <div class="hc-head"><h3>댓글</h3><span class="count-pill">${Number(data?.total) || 0}</span></div>
+      <div class="hc-list">${threads || '<div class="empty-hint">첫 댓글을 남겨 보세요. 스킬 작성자에게 알림이 갑니다.</div>'}</div>
+      ${
+        canWrite
+          ? `<form class="hc-form hc-new-form">
+              <textarea maxlength="2000" rows="2" placeholder="사용 후기, 질문, 개선 제안을 남겨 주세요"></textarea>
+              <div class="hc-form-actions"><button type="submit" class="btn btn-xs btn-primary">댓글 등록</button></div>
+            </form>`
+          : '<div class="empty-hint">댓글을 쓰려면 설정에서 KNOX ID를 입력하거나 로컬 에이전트를 연결해 주세요.</div>'
+      }`;
+
+    const submit = async (form, parentId) => {
+      const ta = form.querySelector("textarea");
+      const content = (ta?.value || "").trim();
+      if (!content) return;
+      const btn = form.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch(`/api/skills/${skillId}/comments`, {
+          method: "POST",
+          headers: apiHeaders(),
+          body: JSON.stringify(parentId ? { content, parent_id: parentId } : { content }),
+        });
+        const out = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(out.detail || "댓글 등록에 실패했습니다.");
+        await loadHubComments(skillId, out.id);
+      } catch (e) {
+        showToast(e.message, true);
+        if (btn) btn.disabled = false;
+      }
+    };
+
+    box.querySelectorAll("form.hc-form").forEach((form) => {
+      const parentId = form.dataset.parent ? Number(form.dataset.parent) : null;
+      form.onsubmit = (ev) => {
+        ev.preventDefault();
+        submit(form, parentId);
+      };
+      const ta = form.querySelector("textarea");
+      if (ta) {
+        ta.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
+            ev.preventDefault();
+            submit(form, parentId);
+          }
+        });
+      }
+    });
+
+    box.querySelectorAll("[data-act]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const act = el.dataset.act;
+        if (act === "reply") {
+          const form = box.querySelector(`form.hc-reply-form[data-parent="${el.dataset.top}"]`);
+          if (!form) return;
+          form.classList.remove("hidden");
+          const ta = form.querySelector("textarea");
+          const isReplyToReply = el.closest(".hc-item")?.classList.contains("hc-reply");
+          if (ta && isReplyToReply && el.dataset.author && !ta.value.trim()) ta.value = `@${el.dataset.author} `;
+          ta?.focus();
+        } else if (act === "cancel") {
+          const form = el.closest("form");
+          if (form) {
+            form.classList.add("hidden");
+            const ta = form.querySelector("textarea");
+            if (ta) ta.value = "";
+          }
+        } else if (act === "delete") {
+          if (!confirm("이 댓글을 삭제할까요?")) return;
+          try {
+            const res = await fetch(`/api/skills/${skillId}/comments/${el.dataset.id}`, {
+              method: "DELETE",
+              headers: apiHeaders(),
+            });
+            const out = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(out.detail || "삭제에 실패했습니다.");
+            loadHubComments(skillId);
+          } catch (e) {
+            showToast(e.message, true);
+          }
+        }
+      });
+    });
+
+    if (focusCommentId) {
+      const target = box.querySelector(`.hc-item[data-cid="${focusCommentId}"]`);
+      if (target) {
+        target.classList.add("is-focus");
+        target.scrollIntoView({ block: "center", behavior: "smooth" });
+        setTimeout(() => target.classList.remove("is-focus"), 2400);
+      }
+    }
+  }
+
+  function setHubUnread(count) {
+    const n = Math.max(0, Number(count) || 0);
+    state.hubUnread = n;
+    const badge = $("hubNotifBadge");
+    const btn = $("hubNotifBtn");
+    if (badge) {
+      badge.textContent = n > 99 ? "99+" : String(n);
+      badge.classList.toggle("hidden", n === 0);
+    }
+    if (btn) {
+      btn.classList.toggle("has-unread", n > 0);
+      btn.title = n > 0 ? `Skill Hub 댓글 알림 ${n}건` : "Skill Hub 댓글 알림";
+    }
+  }
+
+  async function loadHubNotifications() {
+    const list = $("hubNotifList");
+    if (!list) return;
+    try {
+      const res = await fetch("/api/skills/notifications", { headers: apiHeaders() });
+      if (!res.ok) throw new Error("알림을 불러오지 못했습니다.");
+      const data = await res.json();
+      setHubUnread(data.unread);
+      const items = Array.isArray(data.items) ? data.items : [];
+      if (!items.length) {
+        list.innerHTML = '<div class="empty-hint">새 알림이 없습니다.</div>';
+        return;
+      }
+      list.innerHTML = items
+        .map((it) => {
+          const what = it.kind === "reply" ? "답글을 남겼습니다" : "내 스킬에 댓글을 남겼습니다";
+          return `
+          <button type="button" class="hub-notif-item${it.read ? "" : " is-unread"}" data-nid="${it.id}" data-sid="${it.skill_id}" data-cid="${it.comment_id}">
+            <span class="hub-notif-line"><b>@${escapeHtml(it.actor)}</b>님이 ${what}</span>
+            <span class="hub-notif-skill">${escapeHtml(it.skill_title || "")}</span>
+            <span class="hub-notif-snippet">${escapeHtml(it.snippet || "")}</span>
+            <span class="hub-notif-time">${escapeHtml(formatCommentTime(it.created_at))}</span>
+          </button>`;
+        })
+        .join("");
+      list.querySelectorAll(".hub-notif-item").forEach((btn) => {
+        btn.onclick = async () => {
+          toggleHubNotifPopover(false);
+          const nid = Number(btn.dataset.nid);
+          if (btn.classList.contains("is-unread")) {
+            fetch("/api/skills/notifications/read", {
+              method: "POST",
+              headers: apiHeaders(),
+              body: JSON.stringify({ ids: [nid] }),
+            })
+              .then((r) => r.json())
+              .then((d) => setHubUnread(d.unread))
+              .catch(() => {});
+          }
+          try {
+            const r = await fetch(`/api/skills/${btn.dataset.sid}`, { headers: apiHeaders() });
+            if (!r.ok) throw new Error("스킬을 찾을 수 없습니다 (삭제되었을 수 있습니다).");
+            openPreviewModal(await r.json());
+            loadHubComments(Number(btn.dataset.sid), Number(btn.dataset.cid));
+          } catch (e) {
+            showToast(e.message, true);
+          }
+        };
+      });
+    } catch (e) {
+      list.innerHTML = `<div class="empty-hint">${escapeHtml(e.message)}</div>`;
+    }
+  }
+
+  function toggleHubNotifPopover(forceOpen = null) {
+    const pop = $("hubNotifPopover");
+    const btn = $("hubNotifBtn");
+    if (!pop || !btn) return;
+    const willOpen = forceOpen !== null ? Boolean(forceOpen) : pop.classList.contains("hidden");
+    pop.classList.toggle("hidden", !willOpen);
+    btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    if (willOpen) loadHubNotifications();
+  }
+
+  function bindHubNotifications() {
+    const btn = $("hubNotifBtn");
+    if (!btn) return;
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      toggleHubNotifPopover();
+    });
+    $("hubNotifReadAllBtn")?.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      try {
+        const r = await fetch("/api/skills/notifications/read", { method: "POST", headers: apiHeaders(), body: "{}" });
+        const d = await r.json();
+        setHubUnread(d.unread);
+        loadHubNotifications();
+      } catch (_) {}
+    });
+    document.addEventListener("click", (ev) => {
+      const wrap = $("hubNotifWrap");
+      if (wrap && !wrap.contains(ev.target)) toggleHubNotifPopover(false);
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") toggleHubNotifPopover(false);
+    });
+  }
+
   function openModal(id) { $(id).classList.remove("hidden"); }
   function closeModal(id) {
     $(id).classList.add("hidden");
+    if (id === "previewModal") hideHubComments();
     if (id === "installModal") stopAutoPolling();
     if (id === "skillModal") state.editingHubSkillId = null;
     if (id === "adminAccessModal") resetAdminAccessModalState();
@@ -10744,6 +11025,7 @@
   // ---- Event Wiring ----
   document.querySelectorAll(".tab-btn").forEach((b) => (b.onclick = () => switchTab(b.dataset.tab)));
   document.querySelectorAll("[data-close]").forEach((b) => (b.onclick = () => closeModal(b.dataset.close)));
+  bindHubNotifications();
   document.querySelectorAll(".modal").forEach((m) => {
     m.addEventListener("click", (e) => {
       if (e.target === m) closeModal(m.id);
@@ -11623,6 +11905,7 @@
         if (res.ok) {
           const data = await res.json().catch(() => null);
           if (data && data.rpm !== undefined) setMyRpm(data.rpm, data.rpm_limit);
+          if (data && data.hub_unread !== undefined) setHubUnread(data.hub_unread);
           return;
         }
         if (res.status === 404 && relay.connected && relay.userId) {

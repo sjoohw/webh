@@ -7282,6 +7282,8 @@ html, body {
 /* EDIT-style gray dialogs & menus (variables flipped inside) */
 [data-theme="dos"] .modal-card,
 [data-theme="dos"] .theme-popover {
+  --canvas: #aaaaaa;
+  --chat-bg: #aaaaaa;
   --ink: #000000;
   --ink-secondary: #000000;
   --ink-muted: #333333;
@@ -7890,3 +7892,14 @@ html, body {
 [data-theme="win98"] .required-mark,
 [data-theme="win98"] .hub-notif-item.is-admin-alert:not(.is-resolved) .hub-notif-skill { color: #800000; }
 [data-theme="win98"] .milestone-item[data-status="completed"] .milestone-ico { color: #006400; }
+/* DOS gray dialogs: active chip is black, so its text must be white */
+[data-theme="dos"] .modal-card .skill-cat-chip.active,
+[data-theme="dos"] .modal-card .skill-cat-chip.active .skill-cat-chip-cnt { color: #ffffff; }
+[data-theme="hitel"] .skill-cat-tag { color: #000000; }
+[data-theme="winxp"] .req-mark,
+[data-theme="buddy"] .req-mark { color: #9a3412; }
+[data-theme="win98"] .req-mark { color: #800000; }
+[data-theme="dos"] .modal-card .req-mark { color: #000000; }
+[data-theme="hitel"] .help-contact-badge { color: #000000; }
+[data-theme-tone="dark"] .btn-danger,
+[data-theme="dark"] .btn-danger { color: #1a0000; }

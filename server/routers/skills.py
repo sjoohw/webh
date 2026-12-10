@@ -265,6 +265,7 @@ class CommentRequest(BaseModel):
 
 class NotificationReadRequest(BaseModel):
     ids: Optional[List[int]] = None
+    admin_alert_ids: Optional[List[int]] = None
 
 
 COMMENT_RATE_LIMIT_PER_MIN = 10
@@ -756,10 +757,15 @@ def list_comment_notifications(
 ) -> Dict[str, Any]:
     os_user = _clean_optional_identity(x_agent_user)
     db = _get_db(request)
-    return {
+    out: Dict[str, Any] = {
         "unread": db.count_unread_notifications(os_user),
         "items": db.list_notifications(os_user),
     }
+    wd = getattr(request.app.state, "watchdog", None)
+    if wd is not None and wd.is_admin(os_user):
+        out["admin_alerts"] = wd.list_alerts()
+        out["unread"] += wd.count_unread()
+    return out
 
 
 @router.post("/notifications/read")
@@ -770,8 +776,18 @@ def read_comment_notifications(
 ) -> Dict[str, Any]:
     os_user = _clean_optional_identity(x_agent_user)
     db = _get_db(request)
-    marked = db.mark_notifications_read(os_user, ids=(payload.ids if payload else None))
-    return {"marked": marked, "unread": db.count_unread_notifications(os_user)}
+    alert_ids = payload.admin_alert_ids if payload else None
+    marked = 0
+    if not alert_ids or (payload and payload.ids):
+        marked = db.mark_notifications_read(os_user, ids=(payload.ids if payload else None))
+    unread = db.count_unread_notifications(os_user)
+    wd = getattr(request.app.state, "watchdog", None)
+    if wd is not None and wd.is_admin(os_user):
+        read_all = not payload or (not payload.ids and not alert_ids)
+        if read_all or alert_ids:
+            marked += wd.mark_read(None if read_all else alert_ids)
+        unread += wd.count_unread()
+    return {"marked": marked, "unread": unread}
 
 
 @router.get("/{skill_id}")

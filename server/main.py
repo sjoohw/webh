@@ -19,6 +19,7 @@ from server.db import SkillDB
 from server.llm import LLMClient
 from server.routers import chat, skills
 from server.security import SlidingWindowLimiter, verify_admin_password
+from server.watchdog import Watchdog
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "web" / "static"
@@ -80,6 +81,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     await asyncio.to_thread(_trim_oversized_server_log, BASE_DIR / "server.log")
                 except Exception:
                     pass
+                try:
+                    # AI server admin: silent unless the admin must act
+                    await app_inst.state.watchdog.tick()
+                except Exception:
+                    pass
                 await asyncio.sleep(300)
 
         maint_task = asyncio.create_task(_maintenance_loop())
@@ -102,6 +108,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     # Upload masking hides /user/<x> only when <x> is a known person (shared project dirs stay readable)
     skills.set_known_accounts_provider(app.state.db.known_os_accounts)
     app.state.llm = LLMClient(cfg)
+    app.state.watchdog = Watchdog(cfg, app.state.db, app.state.llm, BASE_DIR)
     app.state.rate_limiter = SlidingWindowLimiter()
     app.state.chat_runs = ChatRunManager()
 
@@ -154,7 +161,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     app.state.db.record_access_identity_pair(knox_hdr, agent_hdr)
                 except Exception:
                     pass
-        response: Response = await call_next(request)
+        try:
+            response: Response = await call_next(request)
+        except Exception as exc:
+            app.state.watchdog.record_exception(exc)
+            raise
         # Allow local WebSocket bridge (ws://127.0.0.1:*) while keeping strict 'self' policy
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
@@ -213,6 +224,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if agent_user:
             try:
                 resp["hub_unread"] = app.state.db.count_unread_notifications(agent_user)
+                if app.state.watchdog.is_admin(agent_user):
+                    resp["hub_unread"] += app.state.watchdog.count_unread()
             except Exception:
                 pass
         return resp
@@ -223,6 +236,33 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             return False
         admins = {a.strip().lower() for a in (cfg.skill_hub_admins or []) if a and a.strip()}
         return os_user in admins
+
+    def _require_admin_user(request: Request) -> None:
+        if not _is_admin_user(request):
+            raise HTTPException(status_code=403, detail="관리자(SKILL_HUB_ADMINS)만 사용할 수 있습니다.")
+
+    @app.get("/api/ops/watchdog")
+    def watchdog_status(request: Request):
+        _require_admin_user(request)
+        return app.state.watchdog.status()
+
+    @app.post("/api/ops/watchdog")
+    async def watchdog_update(request: Request):
+        _require_admin_user(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        body = body if isinstance(body, dict) else {}
+        changes = {k: bool(body[k]) for k in ("enabled", "llm_explain") if k in body}
+        await asyncio.to_thread(app.state.watchdog.set_settings, changes)
+        return app.state.watchdog.status()
+
+    @app.post("/api/ops/watchdog/check")
+    async def watchdog_check_now(request: Request):
+        _require_admin_user(request)
+        await app.state.watchdog.tick(force=True)
+        return app.state.watchdog.status()
 
     def _authorize_admin_access(request: Request, password: str) -> None:
         os_user = (request.headers.get("X-Agent-User") or "").strip()

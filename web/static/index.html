@@ -667,6 +667,22 @@ C:\&gt; SPICEMATE.EXE /HSPICE<span class="dos-cursor"></span></div>
             </div>
           </div>
         </div>
+        <div id="settingsWatchdogSection" class="install-step watchdog-section hidden">
+          <span class="step-num">🛡</span>
+          <div class="step-body">
+            <div class="step-title-row">
+              <div class="step-title">AI 서버 관리자 <span class="field-hint">(관리자 전용)</span></div>
+              <span id="wdStatusPill" class="disk-space-pill is-unknown">확인 중...</span>
+            </div>
+            <div class="field-hint">평소에는 조용히 서버를 지켜보다가, 관리자 조치가 필요할 때만 🔔 알림으로 할 일을 알려 줍니다. 서버 설정이나 데이터는 직접 바꾸지 않습니다.</div>
+            <label class="wd-toggle"><input id="wdEnabledCheck" type="checkbox" /> <span>서버 감시 켜기 <small>(5분마다 LLM 인증·응답, DB 백업, 디스크, 에이전트 설치 파일, 반복 오류 점검)</small></span></label>
+            <label class="wd-toggle"><input id="wdLlmCheck" type="checkbox" /> <span>반복 오류를 LLM이 쉬운 말로 풀어 쓰기 <small id="wdLlmHint"></small></span></label>
+            <div class="connect-actions">
+              <button id="wdCheckNowBtn" type="button" class="btn btn-xs">지금 점검</button>
+              <span id="wdMeta" class="field-hint"></span>
+            </div>
+          </div>
+        </div>
       </div>
       <div class="modal-footer">
         <button id="openAdminAccessBtn" type="button" class="btn btn-ghost btn-sm admin-access-trigger hidden" title="관리자 전용 접속 기록 조회">🔒 접속 ID 기록</button>
@@ -1053,6 +1069,22 @@ C:\&gt; SPICEMATE.EXE /HSPICE<span class="dos-cursor"></span></div>
       <div class="modal-body">
         <section id="hubCommentsBox" class="hub-comments" aria-label="댓글"></section>
       </div>
+    </div>
+  </div>
+
+  <!-- Modal: AI server admin alert detail -->
+  <div id="adminAlertModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="adminAlertTitle">
+    <div class="modal-card admin-alert-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="adminAlertTitle">서버 알림</h2>
+          <div id="adminAlertMeta" class="modal-sub"></div>
+        </div>
+        <button class="btn-icon modal-close" data-close="adminAlertModal" aria-label="닫기">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="adminAlertBody" class="modal-body admin-alert-body"></div>
     </div>
   </div>
 

@@ -70,6 +70,48 @@ def _extract_error_message(err_obj: Any) -> str:
 class LLMClientError(RuntimeError):
     """Raised when the upstream internal LLM endpoint returns an error."""
 
+    def __init__(self, message: str = "", *, status_code: Optional[int] = None, kind: str = "error"):
+        super().__init__(message)
+        self.status_code = status_code
+        self.kind = kind  # "connect" | "http" | "rate_limit" | "error"
+
+
+class LLMHealth:
+    """Tiny in-memory record of recent upstream outcomes for the admin watchdog (no persistence).
+    Rate limits (429) are normal pacing, so they are not counted as failures."""
+
+    def __init__(self, window_sec: float = 900.0, max_events: int = 500):
+        self.window_sec = window_sec
+        self.max_events = max_events
+        self._events: List[Tuple[float, bool, str, Optional[int], str]] = []  # (ts, ok, kind, status, msg)
+
+    def record(self, ok: bool, kind: str = "", status: Optional[int] = None, msg: str = "") -> None:
+        now = time.monotonic()
+        self._events.append((now, ok, kind, status, (msg or "")[:300]))
+        cutoff = now - self.window_sec
+        if len(self._events) > self.max_events or self._events[0][0] < cutoff:
+            self._events = [e for e in self._events if e[0] >= cutoff][-self.max_events :]
+
+    def snapshot(self) -> Dict[str, Any]:
+        cutoff = time.monotonic() - self.window_sec
+        ev = [e for e in self._events if e[0] >= cutoff]
+        fails = [e for e in ev if not e[1]]
+        streak = 0  # failures since the most recent success
+        for e in reversed(ev):
+            if e[1]:
+                break
+            streak += 1
+        last_fail = fails[-1] if fails else None
+        return {
+            "total": len(ev),
+            "failures": len(fails),
+            "auth_failures": sum(1 for e in fails if e[3] in (401, 403)),
+            "connect_failures": sum(1 for e in fails if e[2] == "connect"),
+            "fail_streak": streak,
+            "last_error": last_fail[4] if last_fail else "",
+            "last_status": last_fail[3] if last_fail else None,
+        }
+
 
 class LLMRateLimitError(LLMClientError):
     """Raised when the upstream LLM endpoint responds with a rate-limit error."""
@@ -81,9 +123,8 @@ class LLMRateLimitError(LLMClientError):
         retry_after: Optional[float] = None,
         status_code: Optional[int] = None,
     ):
-        super().__init__(message)
+        super().__init__(message, status_code=status_code, kind="rate_limit")
         self.retry_after = retry_after
-        self.status_code = status_code
 
 
 class AdaptiveRpmPacer:
@@ -200,6 +241,15 @@ class LLMClient:
         self.settings = settings
         self._client: Optional[httpx.AsyncClient] = None
         self._pacer = AdaptiveRpmPacer(window_sec=60.0)
+        self.health = LLMHealth()
+
+    def _record_failure(self, exc: BaseException) -> None:
+        if isinstance(exc, LLMRateLimitError):
+            return
+        if isinstance(exc, LLMClientError):
+            self.health.record(False, exc.kind, exc.status_code, str(exc))
+        elif isinstance(exc, httpx.HTTPError):
+            self.health.record(False, "connect", None, str(exc))
 
     def _compute_rate_limit_wait(self, attempt_idx: int, retry_after: Optional[float]) -> float:
         delays = self.rate_limit_retry_delays or (10.0, 20.0, 35.0, 50.0, 60.0)
@@ -331,7 +381,7 @@ class LLMClient:
                 json=payload,
             )
         except httpx.HTTPError as exc:
-            raise LLMClientError(f"LLM 서버 연결 실패 ({url}): {exc}") from exc
+            raise LLMClientError(f"LLM 서버 연결 실패 ({url}): {exc}", kind="connect") from exc
 
         if resp.status_code >= 400:
             body_text = resp.text[:500]
@@ -342,7 +392,7 @@ class LLMClient:
                     retry_after=parse_retry_after_seconds(resp.headers, body_text),
                     status_code=resp.status_code,
                 )
-            raise LLMClientError(msg)
+            raise LLMClientError(msg, status_code=resp.status_code, kind="http")
 
         data = resp.json()
         if isinstance(data, dict) and data.get("error"):
@@ -387,6 +437,7 @@ class LLMClient:
                     url=url, payload=payload, extra_headers=extra_headers
                 )
                 self._pacer.on_success(key)
+                self.health.record(True)
                 return msg
             except LLMRateLimitError as exc:
                 if attempt >= max_retries:
@@ -394,6 +445,9 @@ class LLMClient:
                 # Slow this user's pace down and hold until the backoff elapses; the next
                 # reserve() absorbs the wait.
                 self._pacer.on_rate_limited(key, self._compute_rate_limit_wait(attempt, exc.retry_after))
+            except (LLMClientError, httpx.HTTPError) as exc:
+                self._record_failure(exc)
+                raise
         raise LLMClientError("LLM 요청에 실패했습니다.")
 
     async def _chat_completion_stream_once(
@@ -422,7 +476,7 @@ class LLMClient:
                             retry_after=parse_retry_after_seconds(resp.headers, body_text),
                             status_code=resp.status_code,
                         )
-                    raise LLMClientError(msg)
+                    raise LLMClientError(msg, status_code=resp.status_code, kind="http")
 
                 content_type = (resp.headers.get("content-type") or "").lower()
                 # Graceful fallback if upstream ignores stream=True and replies with plain JSON
@@ -559,7 +613,7 @@ class LLMClient:
                     final_msg["content"] = ""
                 yield {"type": "message", "message": final_msg}
         except httpx.HTTPError as exc:
-            raise LLMClientError(f"LLM 서버 연결 실패 ({url}): {exc}") from exc
+            raise LLMClientError(f"LLM 서버 연결 실패 ({url}): {exc}", kind="connect") from exc
 
     async def chat_completion_stream(
         self,
@@ -591,9 +645,13 @@ class LLMClient:
                 ):
                     yield ev
                 self._pacer.on_success(key)
+                self.health.record(True)
                 return
             except LLMRateLimitError as exc:
                 if attempt >= max_retries:
                     raise
                 # Transparently slow down and retry; the next reserve() absorbs the backoff wait.
                 self._pacer.on_rate_limited(key, self._compute_rate_limit_wait(attempt, exc.retry_after))
+            except (LLMClientError, httpx.HTTPError) as exc:
+                self._record_failure(exc)
+                raise

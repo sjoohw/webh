@@ -1225,7 +1225,8 @@
       : "LLM API 본인 식별에 사용됩니다.";
     const adminBtn = $("openAdminAccessBtn");
     if (adminBtn) adminBtn.classList.toggle("hidden", !state.isAdmin);
-    refreshAdminVisibility();
+    refreshWatchdogSection();
+    refreshAdminVisibility().then(() => refreshWatchdogSection()).catch(() => {});
     renderSettingsDiskBadge(null, "");
     if (relay.connected) {
       checkSettingsSessionDiskSpace(state.userConfig.session_storage_dir || "");
@@ -11047,11 +11048,23 @@
       const data = await res.json();
       setHubUnread(data.unread);
       const items = Array.isArray(data.items) ? data.items : [];
-      if (!items.length) {
+      const alerts = Array.isArray(data.admin_alerts) ? data.admin_alerts : [];
+      state.adminAlerts = alerts;
+      if (!items.length && !alerts.length) {
         list.innerHTML = '<div class="empty-hint">새 알림이 없습니다.</div>';
         return;
       }
-      list.innerHTML = items
+      const alertHtml = alerts
+        .map(
+          (a) => `
+          <button type="button" class="hub-notif-item is-admin-alert${a.read ? "" : " is-unread"}${a.resolved ? " is-resolved" : ""}" data-alert-id="${a.id}">
+            <span class="hub-notif-line">🛡 ${escapeHtml(a.title)}</span>
+            <span class="hub-notif-skill">AI 서버 관리자 · ${a.resolved ? "해결됨" : "조치 필요"}</span>
+            <span class="hub-notif-time">${escapeHtml(formatCommentTime(a.updated_at))}</span>
+          </button>`
+        )
+        .join("");
+      list.innerHTML = alertHtml + items
         .map((it) => {
           const what = it.kind === "reply" ? "답글을 남겼습니다" : "내 스킬에 댓글을 남겼습니다";
           return `
@@ -11063,7 +11076,25 @@
           </button>`;
         })
         .join("");
-      list.querySelectorAll(".hub-notif-item").forEach((btn) => {
+      list.querySelectorAll(".hub-notif-item.is-admin-alert").forEach((btn) => {
+        btn.onclick = () => {
+          toggleHubNotifPopover(false);
+          const id = Number(btn.dataset.alertId);
+          if (btn.classList.contains("is-unread")) {
+            fetch("/api/skills/notifications/read", {
+              method: "POST",
+              headers: apiHeaders(),
+              body: JSON.stringify({ admin_alert_ids: [id] }),
+            })
+              .then((r) => r.json())
+              .then((d) => setHubUnread(d.unread))
+              .catch(() => {});
+          }
+          const a = (state.adminAlerts || []).find((x) => x.id === id);
+          if (a) openAdminAlertModal(a);
+        };
+      });
+      list.querySelectorAll(".hub-notif-item:not(.is-admin-alert)").forEach((btn) => {
         btn.onclick = async () => {
           toggleHubNotifPopover(false);
           const nid = Number(btn.dataset.nid);
@@ -11089,6 +11120,101 @@
     } catch (e) {
       list.innerHTML = `<div class="empty-hint">${escapeHtml(e.message)}</div>`;
     }
+  }
+
+  function openAdminAlertModal(a) {
+    $("adminAlertTitle").textContent = a.title || "서버 알림";
+    $("adminAlertMeta").innerHTML = `<span class="admin-alert-state${a.resolved ? " is-resolved" : ""}">${a.resolved ? "해결됨" : "조치 필요"}</span> 처음 발견 ${escapeHtml(formatCommentTime(a.created_at))} · 최근 확인 ${escapeHtml(formatCommentTime(a.updated_at))}`;
+    const cmds = Array.isArray(a.commands) ? a.commands : [];
+    $("adminAlertBody").innerHTML = `
+      <h3>무슨 일인가요?</h3><p>${escapeHtml(a.what || "")}</p>
+      <h3>그대로 두면?</h3><p>${escapeHtml(a.impact || "")}</p>
+      <h3>할 일</h3><p>${escapeHtml(a.todo || "")}</p>
+      ${cmds
+        .map(
+          (c, i) => `<div class="code-copy-box"><code>${escapeHtml(c)}</code><button type="button" class="btn btn-xs" data-cmd-idx="${i}">복사</button></div>`
+        )
+        .join("")}
+      ${a.resolved ? '<p class="field-hint" style="margin-top:12px">문제가 더 이상 보이지 않아 자동으로 해결됨 처리되었습니다.</p>' : ""}`;
+    $("adminAlertBody").querySelectorAll("[data-cmd-idx]").forEach((b) => {
+      b.onclick = () => {
+        copyToClipboard(cmds[Number(b.dataset.cmdIdx)] || "");
+        showToast("명령어를 복사했습니다.");
+      };
+    });
+    openModal("adminAlertModal");
+  }
+
+  // ---- AI server admin settings (admins only, in the settings modal) ----
+  function renderWatchdogStatus(st) {
+    const pill = $("wdStatusPill");
+    if (!st || !pill) return;
+    const s = st.settings || {};
+    $("wdEnabledCheck").checked = Boolean(s.enabled);
+    $("wdLlmCheck").checked = Boolean(s.llm_explain);
+    $("wdLlmCheck").disabled = !s.enabled;
+    if (!s.enabled) {
+      pill.className = "disk-space-pill is-unknown";
+      pill.textContent = "꺼짐";
+    } else if (st.open_alerts > 0) {
+      pill.className = "disk-space-pill is-low";
+      pill.textContent = `조치 필요 ${st.open_alerts}건`;
+    } else {
+      pill.className = "disk-space-pill is-ok";
+      pill.textContent = "정상";
+    }
+    $("wdLlmHint").textContent = st.admin_knox_id
+      ? `(관리자 KNOX ID ${st.admin_knox_id}로 호출 · 오늘 ${st.llm_calls_today}/${st.llm_daily_cap}회)`
+      : "(관리자 KNOX ID 접속 기록이 없어 사용할 수 없습니다)";
+    $("wdMeta").textContent = st.last_check_at ? `마지막 점검 ${st.last_check_at}` : "아직 점검 전";
+  }
+
+  async function watchdogRequest(path = "", body = null) {
+    const res = await fetch(`/api/ops/watchdog${path}`, {
+      method: body === null && !path ? "GET" : "POST",
+      headers: apiHeaders(),
+      body: body === null ? (path ? "{}" : undefined) : JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error("AI 서버 관리자 상태를 불러오지 못했습니다.");
+    return res.json();
+  }
+
+  async function refreshWatchdogSection() {
+    const sec = $("settingsWatchdogSection");
+    if (!sec) return;
+    sec.classList.toggle("hidden", !state.isAdmin);
+    if (!state.isAdmin) return;
+    try {
+      renderWatchdogStatus(await watchdogRequest());
+    } catch (e) {
+      $("wdMeta").textContent = e.message;
+    }
+  }
+
+  function bindWatchdogSettings() {
+    const save = async (changes) => {
+      try {
+        renderWatchdogStatus(await watchdogRequest("", changes));
+      } catch (e) {
+        showToast(e.message, true);
+      }
+    };
+    $("wdEnabledCheck")?.addEventListener("change", (ev) => save({ enabled: ev.target.checked }));
+    $("wdLlmCheck")?.addEventListener("change", (ev) => save({ llm_explain: ev.target.checked }));
+    $("wdCheckNowBtn")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      $("wdMeta").textContent = "점검 중...";
+      try {
+        const st = await watchdogRequest("/check");
+        renderWatchdogStatus(st);
+        showToast(st.open_alerts > 0 ? `조치가 필요한 항목 ${st.open_alerts}건 — 🔔 알림을 확인하세요.` : "점검 완료: 조치가 필요한 항목이 없습니다.");
+      } catch (e) {
+        showToast(e.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
   }
 
   function toggleHubNotifPopover(forceOpen = null) {
@@ -11171,6 +11297,7 @@
   document.querySelectorAll(".tab-btn").forEach((b) => (b.onclick = () => switchTab(b.dataset.tab)));
   document.querySelectorAll("[data-close]").forEach((b) => (b.onclick = () => closeModal(b.dataset.close)));
   bindHubNotifications();
+  bindWatchdogSettings();
   document.querySelectorAll(".modal").forEach((m) => {
     m.addEventListener("click", (e) => {
       if (e.target === m) closeModal(m.id);

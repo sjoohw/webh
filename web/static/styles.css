@@ -7724,6 +7724,20 @@ html, body {
   white-space: nowrap;
 }
 .hub-notif-time { font-size: 11px; color: var(--ink-muted); }
+.hub-notif-item.is-admin-alert .hub-notif-line { font-weight: 700; }
+.hub-notif-item.is-admin-alert .hub-notif-skill { color: var(--danger); }
+.hub-notif-item.is-admin-alert.is-resolved .hub-notif-skill { color: var(--ink-muted); }
+
+.wd-toggle { display: flex; align-items: flex-start; gap: 8px; margin: 8px 0 4px; font-size: 13px; cursor: pointer; }
+.wd-toggle input { margin-top: 3px; }
+.wd-toggle small { color: var(--ink-muted); font-size: 11.5px; }
+.admin-alert-card { max-width: 560px; }
+.admin-alert-body h3 { font-size: 13px; margin: 14px 0 4px; color: var(--ink-secondary); }
+.admin-alert-body h3:first-child { margin-top: 0; }
+.admin-alert-body p { margin: 0; font-size: 13.5px; line-height: 1.6; white-space: pre-wrap; }
+.admin-alert-body .code-copy-box { margin-top: 6px; }
+.admin-alert-state { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11.5px; font-weight: 700; background: var(--danger); color: #fff; }
+.admin-alert-state.is-resolved { background: var(--ink-muted); }
 
 .hub-comments { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 14px; }
 .hc-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }

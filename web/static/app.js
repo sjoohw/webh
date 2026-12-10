@@ -11234,19 +11234,20 @@
     $("wdEnabledCheck").checked = Boolean(s.enabled);
     $("wdLlmCheck").checked = Boolean(s.llm_explain);
     $("wdLlmCheck").disabled = !s.enabled;
+    pill.title = st.open_alerts > 0 && s.enabled ? "눌러서 할 일 보기" : "";
     if (!s.enabled) {
       pill.className = "disk-space-pill is-unknown";
       pill.textContent = "꺼짐";
     } else if (st.open_alerts > 0) {
-      pill.className = "disk-space-pill is-low";
-      pill.textContent = `조치 필요 ${st.open_alerts}건`;
+      pill.className = "disk-space-pill is-low is-clickable";
+      pill.textContent = `조치 필요 ${st.open_alerts}건 ›`;
     } else {
       pill.className = "disk-space-pill is-ok";
       pill.textContent = "정상";
     }
     $("wdLlmHint").textContent = st.admin_knox_id
-      ? `(관리자 KNOX ID ${st.admin_knox_id}로 호출 · 오늘 ${st.llm_calls_today}/${st.llm_daily_cap}회)`
-      : "(관리자 KNOX ID 접속 기록이 없어 사용할 수 없습니다)";
+      ? `KNOX ID ${st.admin_knox_id}로 호출 · 오늘 ${st.llm_calls_today}/${st.llm_daily_cap}회`
+      : "관리자 KNOX ID 접속 기록이 없어 사용할 수 없음";
     $("wdMeta").textContent = st.last_check_at ? `마지막 점검 ${st.last_check_at}` : "아직 점검 전";
   }
 
@@ -11272,7 +11273,45 @@
     }
   }
 
+  // "조치 필요 N건" → one alert: open its detail; several: open the bell list (alerts on top)
+  async function openOpenAdminAlerts() {
+    try {
+      const res = await fetch("/api/skills/notifications", { headers: apiHeaders() });
+      if (!res.ok) throw new Error("알림을 불러오지 못했습니다.");
+      const data = await res.json();
+      const open = (Array.isArray(data.admin_alerts) ? data.admin_alerts : []).filter((a) => !a.resolved);
+      if (!open.length) {
+        showToast("지금은 조치가 필요한 항목이 없습니다.");
+        refreshWatchdogSection();
+        return;
+      }
+      closeModal("settingsModal");
+      if (open.length === 1) {
+        const a = open[0];
+        state.adminAlerts = data.admin_alerts;
+        if (!a.read) {
+          fetch("/api/skills/notifications/read", {
+            method: "POST",
+            headers: apiHeaders(),
+            body: JSON.stringify({ admin_alert_ids: [a.id] }),
+          })
+            .then((r) => r.json())
+            .then((d) => setHubUnread(d.unread))
+            .catch(() => {});
+        }
+        openAdminAlertModal(a);
+      } else {
+        toggleHubNotifPopover(true);
+      }
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  }
+
   function bindWatchdogSettings() {
+    $("wdStatusPill")?.addEventListener("click", (ev) => {
+      if (ev.currentTarget.classList.contains("is-clickable")) openOpenAdminAlerts();
+    });
     const save = async (changes) => {
       try {
         renderWatchdogStatus(await watchdogRequest("", changes));

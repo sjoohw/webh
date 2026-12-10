@@ -7903,3 +7903,13 @@ html, body {
 [data-theme="hitel"] .help-contact-badge { color: #000000; }
 [data-theme-tone="dark"] .btn-danger,
 [data-theme="dark"] .btn-danger { color: #1a0000; }
+.disk-space-pill.is-clickable { cursor: pointer; }
+.disk-space-pill.is-clickable:hover { text-decoration: underline; }
+.watchdog-section .wd-sub {
+  margin: -2px 0 6px 22px;
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

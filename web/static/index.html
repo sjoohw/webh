@@ -674,9 +674,10 @@ C:\&gt; SPICEMATE.EXE /HSPICE<span class="dos-cursor"></span></div>
               <div class="step-title">AI 서버 관리자 <span class="field-hint">(관리자 전용)</span></div>
               <span id="wdStatusPill" class="disk-space-pill is-unknown">확인 중...</span>
             </div>
-            <div class="field-hint">평소에는 조용히 서버를 지켜보다가, 관리자 조치가 필요할 때만 🔔 알림으로 할 일을 알려 줍니다. 서버 설정이나 데이터는 직접 바꾸지 않습니다.</div>
-            <label class="wd-toggle"><input id="wdEnabledCheck" type="checkbox" /> <span>서버 감시 켜기 <small>(5분마다 LLM 인증·응답, DB 백업, 디스크, 에이전트 설치 파일, 반복 오류 점검)</small></span></label>
-            <label class="wd-toggle"><input id="wdLlmCheck" type="checkbox" /> <span>반복 오류를 LLM이 쉬운 말로 풀어 쓰기 <small id="wdLlmHint"></small></span></label>
+            <label class="wd-toggle"><input id="wdEnabledCheck" type="checkbox" /> <span>서버 감시 켜기</span></label>
+            <div class="wd-sub" title="LLM 인증·응답, DB 백업, 디스크, 에이전트 설치 파일, 반복 오류, KNOX ID 남용을 기록으로 확인합니다. 서버 설정·데이터는 바꾸지 않습니다.">5분마다 서버 기록만 확인(LLM 호출 없음) · 조치가 필요할 때만 🔔 알림</div>
+            <label class="wd-toggle"><input id="wdLlmCheck" type="checkbox" /> <span>반복 오류를 LLM이 쉬운 말로 풀어 쓰기</span></label>
+            <div id="wdLlmHint" class="wd-sub"></div>
             <div class="connect-actions">
               <button id="wdCheckNowBtn" type="button" class="btn btn-xs">지금 점검</button>
               <span id="wdMeta" class="field-hint"></span>

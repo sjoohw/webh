@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 from datetime import date, datetime
 import json
+import math
 import os
 import re
 import sqlite3
@@ -278,6 +279,26 @@ def extract_query_terms(text: str, max_terms: int = 12) -> List[str]:
     return terms
 
 
+_FRONTMATTER_RE = re.compile(r"\A\ufeff?---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+
+
+def strip_frontmatter(md: str) -> str:
+    """Drop a leading YAML frontmatter block (name/title/category/tags/author...). Every Hub skill
+    has the same keys there, so leaving it in makes unrelated skills look similar."""
+    return _FRONTMATTER_RE.sub("", md or "", count=1)
+
+
+# Skill-to-skill similarity (related skills / duplicate warning) = IDF-weighted Jaccard over each
+# skill's title + tags + description terms. Terms every skill shares ("hspice", "sram") weigh ~0, and
+# long tag lists / descriptions don't help because the score divides by the union of both sides.
+SIMILAR_MIN_RATIO = 0.15  # realistic data: clearly similar pairs ~20-30%, unrelated same-domain pairs <= 6%
+SIMILAR_MIN_SHARED = 2  # distinct shared terms that actually carry weight
+
+# Terms found in more than this share of Hub skills (e.g. "hspice") say nothing about similarity
+COMMON_TERM_MAX_DOC_RATIO = 0.4
+COMMON_TERM_MIN_SKILLS = 20  # on tiny Hubs every term looks "common"; the strict rules below suffice
+
+
 def score_text_against_terms(
     terms: List[str],
     *,
@@ -295,7 +316,7 @@ def score_text_against_terms(
     c_low = (category or "").lower()
     tag_list = [str(x).lower() for x in (tags or []) if str(x).strip()]
     tag_blob = " ".join(tag_list)
-    body_low = (content_md or "")[:8000].lower()
+    body_low = strip_frontmatter(content_md or "")[:8000].lower()
 
     score = 0.0
     matched: List[str] = []
@@ -364,6 +385,8 @@ class SkillDB:
         self._pair_last_write: Dict[Tuple[str, str], float] = {}
         self._blacklist_cache: set = set()
         self._knox_owner_cache: Dict[str, str] = {}
+        # (cache key, skill count, term -> #skills, skill id -> (category, title/tags/desc terms))
+        self._term_index_cache: Tuple[Any, int, Dict[str, int], Dict[int, Tuple[str, frozenset]]] = (None, 0, {}, {})
         self._init_schema()
 
     @contextmanager
@@ -1141,6 +1164,112 @@ class SkillDB:
             row = conn.execute("SELECT use_count FROM skills WHERE id = ?", (skill_id,)).fetchone()
             return int(row["use_count"]) if row else None
 
+    @staticmethod
+    def _profile_terms(title: str, description: str, tags: Any) -> frozenset:
+        tag_str = " ".join(str(t) for t in tags) if isinstance(tags, (list, tuple)) else str(tags or "")
+        return frozenset(extract_query_terms(f"{title or ''} {tag_str} {description or ''}", max_terms=400))
+
+    def _term_index(self, conn: sqlite3.Connection) -> Tuple[int, Dict[str, int], Dict[int, Tuple[str, frozenset]]]:
+        """Per-skill term sets (title/tags/description) + document frequency, rebuilt only when a skill is
+        added/updated/deleted. One tiny query per call on a quiet Hub."""
+        key = tuple(conn.execute("SELECT COUNT(*), MAX(updated_at), MAX(id) FROM skills").fetchone())
+        cached = self._term_index_cache
+        if cached[0] == key:
+            return cached[1], cached[2], cached[3]
+        df: Dict[str, int] = {}
+        profiles: Dict[int, Tuple[str, frozenset]] = {}
+        for r in conn.execute("SELECT id, category, title, description, tags FROM skills"):
+            try:
+                tags = json.loads(r["tags"] or "[]")
+            except (TypeError, ValueError):
+                tags = r["tags"] or ""
+            terms = self._profile_terms(r["title"], r["description"], tags)
+            profiles[int(r["id"])] = (str(r["category"] or "").lower(), terms)
+            for t in terms:
+                df[t] = df.get(t, 0) + 1
+        self._term_index_cache = (key, len(profiles), df, profiles)
+        return len(profiles), df, profiles
+
+    def _drop_common_terms(self, conn: sqlite3.Connection, terms: List[str]) -> List[str]:
+        n, df, _ = self._term_index(conn)
+        if n < COMMON_TERM_MIN_SKILLS:
+            return terms
+        return [t for t in terms if df.get(t, 0) / n <= COMMON_TERM_MAX_DOC_RATIO]
+
+    def _similar_by_profile(
+        self,
+        source_terms: frozenset,
+        *,
+        limit: int,
+        exclude_id: Optional[int] = None,
+        only_category: str = "",
+        prefer_category: str = "",
+    ) -> List[Dict[str, Any]]:
+        """Rank Hub skills by IDF-weighted Jaccard similarity of title/tags/description terms."""
+        if not source_terms:
+            return []
+        strict_cat = (only_category or "").strip().lower()
+        pref_cat = (prefer_category or "").strip().lower()
+        with self.connect() as conn:
+            n, df, profiles = self._term_index(conn)
+
+            def w(t: str) -> float:
+                # +1 counts the source skill itself when it isn't in the Hub yet (draft duplicate check)
+                return math.log((n + 2) / (df.get(t, 0) + 1))
+
+            src_w = {t: w(t) for t in source_terms}
+            hits: List[Tuple[float, int, List[str]]] = []
+            for sid, (cat, terms) in profiles.items():
+                if exclude_id is not None and sid == int(exclude_id):
+                    continue
+                if strict_cat and cat != strict_cat:
+                    continue
+                shared = [t for t in source_terms if t in terms and src_w[t] > 0.05]
+                if len(shared) < SIMILAR_MIN_SHARED:
+                    continue
+                inter = sum(src_w[t] for t in shared)
+                union = sum(src_w.values()) + sum(w(t) for t in terms if t not in source_terms)
+                ratio = inter / union if union > 0 else 0.0
+                if ratio < SIMILAR_MIN_RATIO:
+                    continue
+                shared.sort(key=lambda t: -src_w[t])
+                tie = 0.001 if (pref_cat and pref_cat != "default" and cat == pref_cat) else 0.0
+                hits.append((ratio + tie, sid, shared))
+            hits.sort(key=lambda h: (-h[0], -h[1]))
+            hits = hits[:limit]
+            if not hits:
+                return []
+            ids = [h[1] for h in hits]
+            rows = {
+                int(r["id"]): r
+                for r in conn.execute(f"SELECT * FROM skills WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall()
+            }
+        out: List[Dict[str, Any]] = []
+        for ratio, sid, shared in hits:
+            if sid not in rows:
+                continue
+            item = self._row_to_dict(rows[sid])
+            out.append(
+                {
+                    "id": item["id"],
+                    "slug": item["slug"],
+                    "title": item["title"],
+                    "category": item["category"],
+                    "version": item["version"],
+                    "description": item["description"],
+                    "tags": item["tags"],
+                    "author": item["author"],
+                    "author_os_user": item.get("author_os_user", ""),
+                    "co_authors": item.get("co_authors", []),
+                    "like_count": item["like_count"],
+                    "use_count": item["use_count"],
+                    "last_used_at": item["last_used_at"],
+                    "matched_terms": shared[:5],
+                    "score": round(min(ratio, 1.0) * 100, 1),  # similarity %
+                }
+            )
+        return out
+
     def recommend_skills(
         self,
         query_text: str,
@@ -1152,8 +1281,13 @@ class SkillDB:
         only_category: str = "",
         min_score: float = 2.0,
     ) -> List[Dict[str, Any]]:
-        """Fast Pre-turn / Similarity matcher using SQLite FTS5 BM25 + weighted keyword scoring."""
+        """Fast pre-turn matcher (user question -> Hub skills) using SQLite FTS5 BM25 + weighted keyword
+        scoring. Skill-to-skill similarity uses _similar_by_profile instead."""
         terms = extract_query_terms(query_text, max_terms=12)
+        if not terms:
+            return []
+        with self.connect() as conn:
+            terms = self._drop_common_terms(conn, terms)
         if not terms:
             return []
 
@@ -1266,18 +1400,12 @@ class SkillDB:
         exclude_id: Optional[int] = None,
         limit: int = 3,
     ) -> List[Dict[str, Any]]:
-        """Find existing Hub skills similar to a draft within the SAME category/Tech only."""
-        tag_str = " ".join(str(t) for t in (tags or []) if str(t).strip())
-        combined = "\n".join(
-            part for part in (title, title, tag_str, description, (content_md or "")[:1000]) if part and str(part).strip()
-        )
-        strict_cat = normalize_category(category)
-        return self.recommend_skills(
-            combined,
+        """Find existing Hub skills clearly similar to a draft within the SAME category/Tech only."""
+        return self._similar_by_profile(
+            self._profile_terms(title, description, tags or []),
             limit=limit,
             exclude_id=exclude_id,
-            only_category=strict_cat,
-            min_score=3.0,
+            only_category=normalize_category(category),
         )
 
     def find_related_skills(
@@ -1286,28 +1414,15 @@ class SkillDB:
         *,
         limit: int = 3,
     ) -> Optional[List[Dict[str, Any]]]:
-        """Find related/similar Hub skills for an existing skill (prefers same Tech, also shows cross-Tech)."""
+        """Find clearly similar Hub skills for an existing skill (same Tech first on ties, cross-Tech allowed)."""
         item = self.get_skill(skill_id)
         if not item:
             return None
-        tag_str = " ".join(str(t) for t in (item.get("tags") or []) if str(t).strip())
-        combined = "\n".join(
-            part
-            for part in (
-                item.get("title") or "",
-                item.get("title") or "",
-                tag_str,
-                item.get("description") or "",
-                (item.get("content_md") or "")[:1000],
-            )
-            if part and str(part).strip()
-        )
-        return self.recommend_skills(
-            combined,
+        return self._similar_by_profile(
+            self._profile_terms(item.get("title") or "", item.get("description") or "", item.get("tags") or []),
             limit=limit,
             exclude_id=skill_id,
             prefer_category=item.get("category") or "",
-            min_score=2.5,
         )
 
     def toggle_like(

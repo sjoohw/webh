@@ -1681,6 +1681,61 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual([(r["recipient_os"], r["read_at"]) for r in rows], [("OWNER", None)])
         self.assertEqual(db.count_unread_notifications("Owner"), 1)
 
+    def test_related_skills_require_strong_overlap_with_long_tags_and_descriptions(self):
+        """Realistic Hub: every skill has 8 tags and a long description sharing domain words
+        (hspice/sram/simulation/자동화/dvc). Only clearly similar pairs may be suggested."""
+        h = {"X-Agent-User": "owner"}
+        ids = {}
+
+        def mk(key, title, desc, tags):
+            r = self.client.post(
+                "/api/skills",
+                headers=h,
+                json={"title": title, "description": desc, "tags": tags, "category": "TECH_T", "content_md": f"# {title} body"},
+            )
+            self.assertEqual(r.status_code, 201, r.text)
+            ids[key] = r.json()["id"]
+
+        mk("lic_check", "HSPICE 라이선스 잔여 확인 후 실행 판단",
+           "HSPICE 시뮬레이션을 돌리기 전에 lmstat으로 license feature 잔여 수량을 확인하고, 여유가 없으면 실행을 보류하거나 "
+           "사용자에게 알려 주는 절차입니다. SRAM 셀 시뮬레이션 대량 실행 시 license 부족으로 job이 실패하는 것을 막습니다.",
+           ["hspice", "license", "lmstat", "flexlm", "sram", "simulation", "자동화", "dvc"])
+        mk("lic_queue", "License 부족 시 HSPICE job 대기열 관리",
+           "license 잔여가 부족할 때 HSPICE job을 대기열에 넣고 lmstat으로 주기적으로 확인해 여유가 생기면 순서대로 실행합니다. "
+           "SRAM 대량 시뮬레이션에서 flexlm license 경합을 줄입니다.",
+           ["hspice", "license", "lmstat", "flexlm", "queue", "job", "sram", "simulation"])
+        mk("schematic", "Netlist로 회로도 깔끔하게 그리기",
+           "HSPICE netlist(.sp)를 파싱해 MOS 연결 관계를 회로도 SVG로 그려 줍니다. SRAM 6T/8T 셀 회로도와 subckt 계층을 "
+           "보기 좋게 배치하는 규칙과 자동화 팁을 담았습니다.",
+           ["hspice", "netlist", "schematic", "svg", "회로도", "sram", "subckt", "자동화"])
+        mk("snm", "SRAM Read SNM butterfly 측정",
+           "SRAM 셀의 read SNM을 HSPICE DC sweep으로 butterfly curve를 그려 추출합니다. 코너별 SNM 비교와 VDD sweep 자동화 포함.",
+           ["hspice", "sram", "snm", "butterfly", "dc-sweep", "simulation", "corner", "자동화"])
+        mk("wm", "SRAM Write margin 측정",
+           "SRAM 셀의 write margin을 HSPICE로 측정합니다. WL sweep 방식과 butterfly 기반 방식 비교, 코너별 자동화 포함.",
+           ["hspice", "sram", "write-margin", "butterfly", "wl-sweep", "simulation", "corner", "자동화"])
+        mk("mc", "Monte Carlo 시뮬레이션 설정",
+           "HSPICE Monte Carlo 시뮬레이션으로 SRAM 셀 mismatch를 분석합니다. sample 수 설정, sigma 추출, 결과 요약 자동화.",
+           ["hspice", "monte-carlo", "mismatch", "sigma", "sram", "simulation", "자동화", "dvc"])
+        mk("corner", "PVT corner 자동 반복 실행",
+           "HSPICE .lib corner를 바꿔 가며 SRAM 시뮬레이션을 반복 실행하고 결과를 표로 정리합니다. TT/FF/SS 및 온도·전압 조합.",
+           ["hspice", "corner", "pvt", "sram", "simulation", "자동화", "dvc", "netlist"])
+        mk("calibre", "Calibre license 서버 환경 설정",
+           "Calibre DRC/LVS 실행 전 MGLS license 서버 주소와 환경변수를 설정하는 방법입니다. license 연결 오류 대처 포함.",
+           ["calibre", "license", "drc", "lvs", "mgls", "환경변수", "dvc", "자동화"])
+
+        def related(key):
+            res = self.client.get(f"/api/skills/{ids[key]}/related?limit=3")
+            self.assertEqual(res.status_code, 200)
+            return [it["id"] for it in res.json()["items"]]
+
+        self.assertEqual(related("lic_check"), [ids["lic_queue"]])
+        self.assertEqual(related("lic_queue"), [ids["lic_check"]])
+        self.assertEqual(related("snm"), [ids["wm"]])
+        # Same category, shared domain tags, one shared keyword ("license") -> nothing
+        for key in ("schematic", "mc", "corner", "calibre"):
+            self.assertEqual(related(key), [], key)
+
     def test_default_category_is_admin_only_on_skill_hub(self):
         from server.db import is_default_category_alias, normalize_category
 

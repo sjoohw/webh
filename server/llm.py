@@ -506,6 +506,8 @@ class LLMClient:
                         yield {"type": "delta", "content": msg["content"]}
                     if isinstance(data.get("usage"), dict):
                         yield {"type": "usage", "usage": data["usage"]}
+                    # Reasoning was already shown; keeping it would resend it every step and fill the context.
+                    msg = {k: v for k, v in msg.items() if k not in ("reasoning_content", "reasoning")}
                     yield {"type": "message", "message": msg}
                     return
 

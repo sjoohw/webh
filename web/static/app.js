@@ -5490,18 +5490,13 @@
     return Math.max(1, Math.round((s.length - nonAscii) / 3.6 + nonAscii / 1.4));
   }
 
+  // Only the step being streamed right now. Reasoning of finished steps is shown on screen but is
+  // never sent back to the LLM, so counting it made long runs look full and compact again and again.
   function estimateLiveRunTokens(sRun) {
     if (!sRun) return 0;
     let tok = 0;
     if (sRun.liveReasoning) tok += estimateTokensFast(sRun.liveReasoning);
     if (sRun.streamedText) tok += estimateTokensFast(sRun.streamedText);
-    if (Array.isArray(sRun.thoughts)) {
-      const startIdx = Number(sRun.compactedThoughtCount || 0);
-      for (let i = startIdx; i < sRun.thoughts.length; i++) {
-        const st = sRun.thoughts[i];
-        if (st && st.reasoning) tok += estimateTokensFast(st.reasoning);
-      }
-    }
     return tok;
   }
 
@@ -8336,10 +8331,9 @@
               },
               rpm: (p) => setMyRpm(p?.rpm, p?.limit),
               usage: (p) => {
-                const reported = Math.max(
-                  Number(p?.prompt_tokens || 0),
-                  Number(p?.total_tokens || 0)
-                );
+                // prompt_tokens = what was really sent. total_tokens also counts this step's reasoning,
+                // which is not sent again, so it overstated the context.
+                const reported = Number(p?.prompt_tokens || 0) || Number(p?.total_tokens || 0);
                 if (reported > 0) {
                   if (session) session.lastUsagePromptTokens = reported;
                   if (state.activeSessionId === sessionId) {

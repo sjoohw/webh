@@ -71,7 +71,7 @@
 <h2>4. 연결하면 쓸 수 있는 것</h2>
 <table>
   <tr><th>도구</th><th>하는 일</th></tr>
-  <tr><td><code>find_skills</code></td><td>요청에 맞는 스킬을 찾습니다 (서버 기본·Tech·내 PC 스킬 + Skill Hub 추천). 에이전트가 작업 전에 스스로 호출합니다.</td></tr>
+  <tr><td><code>find_skills</code></td><td>요청에 맞는 스킬을 찾습니다 (서버 기본·Tech·내 PC 스킬 + Skill Hub 추천). 요청의 Domain(HSPICE · TEG · TCAD)을 먼저 추정해 그 Domain과 공통 스킬만 고릅니다. 에이전트가 작업 전에 스스로 호출합니다.</td></tr>
   <tr><td><code>load_skill</code></td><td>스킬 본문과 부속 파일을 읽습니다. 같은 이름이면 내 PC 스킬이 우선입니다.</td></tr>
   <tr><td><code>search_skill_hub</code> · <code>get_hub_skill</code> · <code>get_hub_comments</code></td><td>Skill Hub 검색, 본문, 댓글</td></tr>
   <tr><td><code>install_hub_skill</code></td><td>Hub 스킬을 내 PC(<code>~/.agent-harness/skills</code>)에 설치</td></tr>

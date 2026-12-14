@@ -17,6 +17,7 @@
 | **컨텍스트 임계값** | `MAX_CONTEXT_TOKENS = 256000`, `AUTO_COMPACT_TOKENS = 200000` (`server/routers/chat.py`, `web/static/app.js`). |
 | **로컬 경로 보안** | 모든 로컬 파일/명령 RPC는 `resolveSafePath` (`realpath` + Dangling Symlink 추적)로 Workspace 탈출 차단. |
 | **멀티 세션 격리** | 프론트엔드는 전역 `sending` 대신 `state.sessionRuns` (`Map<sessionId, SessionRunState>`) 사용. `v1.6.0+` Go 에이전트는 요청별 `workspace_path`로 무락 병렬 실행, `v1.5.0`은 `relay.js` 뮤텍스로 자동 폴백. |
+| **스킬 Domain** | 값은 `hspice`·`teg`·`tcad`·`common` 4개(`server/db.py`의 `SKILL_DOMAINS`, 별칭은 `normalize_domain`). Hub 스킬은 DB `domain` 열(기본 `hspice`)과 frontmatter `domain:`에 저장. 서버 스킬은 frontmatter `domain:`, 없으면 `Default/`는 `common`, Tech 폴더는 `hspice`. 채팅·`/api/ext/find_skills`는 질문 키워드로 Domain을 추정(`server/skill_domains.py`)해 그 Domain과 `common` 스킬만 후보로 두며, Domain을 모르는(빈 값) 로컬 스킬은 거르지 않음. 키워드를 바꾸면 `tests/test_ext_api.py`의 `TestDomainDetection`도 함께 확인. |
 | **버전 동기화 위치** | Web UI 버전 변경 시 `server/config.py`, `web/static/index.html`, `web/static/app.js`, `tests/test_server.py` 4곳을 함께 갱신. |
 
 ---
@@ -45,6 +46,7 @@ webh/
 │   ├── llm.py                 # OpenAI 호환 SSE 스트리밍 클라이언트 (reasoning_content / tool_calls 지원)
 │   ├── db.py                  # SQLite (WAL + FTS5) Skill Hub 스키마, 버전·Co-Author 마이그레이션
 │   ├── default_skills.py      # SERVER_SKILLS_DIR (skills/Default/ + Tech 카테고리) 동적 로더
+│   ├── skill_domains.py       # 요청 Domain 추정(HSPICE/TEG/TCAD) · Domain 우선 스킬 거르기
 │   ├── security.py            # 개인 경로·IP·시크릿 자동 마스킹, ZIP 폭탄/경로탈출 검증
 │   ├── prompts/extract_skill.txt  # 대화 -> SKILL.md 추출 프롬프트
 │   └── routers/
@@ -84,7 +86,8 @@ webh/
 | **배포** | `GET /install.sh`, `GET /launcher.sh`, `GET /bin/agent` | 로컬 에이전트 1줄 설치 및 자동 업데이트 바이너리 |
 | **채팅** | `POST /api/chat/runs`, `GET /api/chat/runs/{run_id}/events`, `POST /api/chat/runs/{run_id}/cancel` | 재연결 가능한 백그라운드 SSE 스트림 생성/구독/취소 |
 | **채팅 보조** | `POST /api/chat/context`, `POST /api/chat/compact`, `POST /api/chat/btw` | 토큰 점유율 분석, 대화 요약 압축, 샛길 질문 |
-| **스킬** | `GET/POST /api/skills`, `GET/PUT/DELETE /api/skills/{id}`, `POST /api/skills/{id}/like` | Skill Hub CRUD, Co-Authors, 좋아요 |
+| **스킬** | `GET/POST /api/skills`, `GET/PUT/DELETE /api/skills/{id}`, `POST /api/skills/{id}/like` | Skill Hub CRUD, Co-Authors, 좋아요. 목록은 `?domain=hspice\|teg\|tcad\|common` 으로 거를 수 있음 |
+| **Domain** | `GET /api/skills/domains`, `GET /api/skills/categories?domain=` | Domain 4개와 스킬 수(고정 순서), Domain별 카테고리 |
 | **스킬 도구** | `GET /api/skills/defaults`, `POST /api/skills/extract`, `POST /api/skills/parse-md`, `POST /api/skills/parse-zip`, `GET /api/skills/{id}/download` | 서버 스킬 조회, 대화 Skill화, `.md`/`.zip` 파싱 및 다운로드 |
 | **에이전트 키** | `POST /api/agent-key/issue`, `POST /api/agent-key/challenge`, `POST /api/agent-key/verify`, `POST /api/admin/agent-keys/reset` | OS 계정별 키(최대 10개). 키가 없으면 에이전트가 자기 홈 `~/.agent-harness/verify/`(711)에 서버가 준 일회용 이름의 파일을 만들고 경로를 알려 주면, 서버가 **파일 소유자 = whoami**와 내용을 확인하고 발급(관리자 불필요). 서버가 POSIX가 아니면 최초 사용자 신뢰(TOFU). 서버 계정이 사용자 홈을 지나갈 수 있어야(o+x) 함. 키가 있는 계정은 모든 `/api/*` 요청에 `X-Agent-Key` 필수 (`server/agent_keys.py`, `harness/agentkey.go`) |
 | **외부 에이전트** | `GET /api/ext/bundle`, `POST /api/ext/find_skills`, `POST /api/ext/tool`, `GET /help/agents` (= `/api/help`) | opencode/Hermes용 지침·스킬 목록·자동 선택·서버 도구, 사용법 페이지. OS 계정(`X-Agent-User`)이 웹에서 KNOX ID를 1회 등록했어야 함 |

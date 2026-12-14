@@ -339,7 +339,7 @@ class Watchdog:
             try:
                 headers = self.llm.build_user_headers(self.admin_knox_id())
                 prompt = (
-                    "너는 사내 웹 서버(FastAPI + SQLite, SPICEmate)를 돌보는 서버 관리 도우미다. 관리자는 서버 지식이 거의 없다.\n"
+                    "너는 사내 웹 서버(FastAPI + SQLite, DVCmate)를 돌보는 서버 관리 도우미다. 관리자는 서버 지식이 거의 없다.\n"
                     "아래 반복 오류를 보고 JSON 한 개만 출력해라: "
                     '{"what": "무슨 일인지 쉬운 말 1~2문장", "impact": "방치하면 사용자에게 생기는 일 1문장", '
                     '"todo": "관리자가 할 일 1~3문장 (코드 수정이 필요하면 개발 담당자에게 전달하라고 안내)"}\n'

@@ -1,4 +1,4 @@
-# SPICEmate 개발·운영 문서
+# DVCmate 개발·운영 문서
 
 > 사용자용 소개는 [README](../README.md)를 보세요. 이 문서는 저장소에서 작업하는 개발자와 AI 코딩 에이전트, 서버 운영자를 위한 참고 자료입니다.
 >
@@ -131,7 +131,7 @@ cp .env.example .env
 
 | 변수명 | 기본값 / 형식 | 설명 |
 |---|---|---|
-| `APP_TITLE` | `SPICEmate for DVC/SRAM2` | 웹 페이지 `<title>` |
+| `APP_TITLE` | `DVCmate` | 웹 페이지 `<title>` |
 | `SERVER_SKILLS_DIR` | `./skills` | 서버 제공 스킬 루트 (`Default/` 기본 ON + Tech 폴더별 선택 ON) |
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 단일 모델 폴백 | `LLM_MODELS` 미설정 시 사용 |
 | `LLM_MODELS` | `'[{"id":...,"name":...,"base_url":...,"model":...}]'` | 다중 모델 레지스트리 (설정 시 웹 UI 모델 선택기 표시) |

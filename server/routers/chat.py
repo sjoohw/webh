@@ -14,7 +14,16 @@ from server.agents_md import load_server_agents_md, sanitize_user_agents_md
 from server.chat_runs import ChatRunManager
 from server.config import Settings
 from server.db import SkillDB, extract_query_terms, score_text_against_terms
+from server.db import normalize_domain
 from server.default_skills import list_default_skills, read_default_skill
+from server.skill_domains import (
+    DOMAIN_LABELS,
+    allowed_domains,
+    describe_detection,
+    detect_query_domains,
+    server_skill_domain,
+    split_by_domain,
+)
 from server.llm import LLMClient, LLMClientError
 from server.response_styles import (
     get_response_style_prompt,
@@ -264,6 +273,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                         "enum": ["popular", "recent"],
                         "description": "정렬 기준 (popular: 좋아요순, recent: 최신순)",
                     },
+                    "domain": {
+                        "type": "string",
+                        "enum": ["hspice", "teg", "tcad", "common"],
+                        "description": "Domain으로 좁히기 (HSPICE / TEG / TCAD / 공통). 생략하면 전체",
+                    },
                 },
                 "required": ["query"],
             },
@@ -407,6 +421,7 @@ class LocalSkillMeta(BaseModel):
     title: str = ""
     description: str = ""
     files: List[str] = Field(default_factory=list)
+    domain: str = ""  # from the skill's frontmatter (browser cache); empty = unknown, never filtered out
 
 
 class ExplicitSkillPayload(BaseModel):
@@ -744,15 +759,29 @@ def _build_system_prompt(
         "- 사용자에게 여러 선택지나 누락된 SPICE 조건(노드명·Version·코너·측정항목 등)을 확인해야 할 때는 `ask_user_question` 툴을 활용해 선택 버튼 + 직접 입력 카드로 빠르게 응답받을 수 있습니다.",
         "- 3단계 이상의 복합 작업(분석 → 수정 → 실행 → 검증/플롯 등)을 수행할 때는 `update_task_plan` 툴로 단계별 진행 체크리스트를 시작·중간·완료 시점에 갱신해 주세요.",
         "- Skill Hub 탐색 요청이 오면 search_skill_hub, get_hub_skill 툴을 사용해 정확한 ID·제목·작성자·좋아요 수를 안내하고, 사용자가 설치를 원하면 install_hub_skill(skill_id) 툴로 즉시 로컬에 설치해 주세요.",
-        "",
-        *SPICE_HARNESS_RULES,
     ]
 
     latest_user_query = _extract_latest_user_query(payload.messages)
     query_terms = extract_query_terms(latest_user_query, max_terms=12)
+    # Domain-first routing: guess the request's Domain, then offer only that Domain's skills + 공통
+    detected_domains, domain_hits = detect_query_domains(latest_user_query)
+    hidden_by_domain = 0
+    if active_defaults:
+        active_defaults, dropped = split_by_domain(active_defaults, detected_domains, server_skill_domain)
+        hidden_by_domain += dropped
     visible_skill_slugs: set = set()
     if payload.explicit_skill and payload.explicit_skill.slug:
         visible_skill_slugs.add(payload.explicit_skill.slug.strip().lower())
+
+    if detected_domains:
+        lines.append("\n## 요청 Domain (Domain 우선 스킬 선택)")
+        lines.append(
+            f"- 이번 요청은 키워드로 보아 {describe_detection(detected_domains, domain_hits)} Domain 작업으로 추정됩니다. "
+            "아래 스킬 목록과 Hub 추천은 이 Domain과 공통 스킬로 좁혀 두었습니다."
+        )
+    if not detected_domains or "hspice" in detected_domains:
+        lines.append("")
+        lines.extend(SPICE_HARNESS_RULES)
 
     if active_defaults:
         shown_defaults, omitted_defaults = _select_skills_with_cap(
@@ -773,7 +802,7 @@ def _build_system_prompt(
         for sk in shown_defaults:
             visible_skill_slugs.add(str(sk.get("slug") or "").strip().lower())
             desc = sk.get("description") or sk.get("title") or sk["slug"]
-            cat = sk.get("category") or "Default"
+            cat = f"{DOMAIN_LABELS.get(server_skill_domain(sk), 'HSPICE')}/{sk.get('category') or 'Default'}"
             fpaths = [f["path"] for f in (sk.get("files") or []) if isinstance(f, dict) and f.get("path")]
             if fpaths:
                 preview_files = ", ".join(fpaths[:6])
@@ -794,6 +823,10 @@ def _build_system_prompt(
             sk for sk in payload.local_skills
             if not should_suppress_default_skill_for_style(sk.slug, style)
         ]
+        filtered_locals, dropped = split_by_domain(
+            filtered_locals, detected_domains, lambda sk: sk.domain
+        )
+        hidden_by_domain += dropped
         shown_locals, omitted_locals = _select_skills_with_cap(
             filtered_locals,
             query_terms,
@@ -827,6 +860,7 @@ def _build_system_prompt(
                 latest_user_query,
                 limit=MAX_AUTO_ROUTED_HUB_SKILLS,
                 exclude_slugs=visible_skill_slugs,
+                domains=allowed_domains(detected_domains),
             )
         except Exception:
             recommended = []
@@ -844,8 +878,14 @@ def _build_system_prompt(
                 if r.get("matched_terms"):
                     meta_parts.append(f"매칭: {', '.join(r['matched_terms'][:4])}")
                 lines.append(
-                    f"- [id={r['id']}] `{r['slug']}` [{r.get('category', 'Default')}] {r['title']}: {r['description']} ({' · '.join(meta_parts)})"
+                    f"- [id={r['id']}] `{r['slug']}` [{DOMAIN_LABELS.get(r.get('domain') or 'hspice', 'HSPICE')}/{r.get('category', 'Default')}] {r['title']}: {r['description']} ({' · '.join(meta_parts)})"
                 )
+
+    if hidden_by_domain > 0:
+        lines.append(
+            f"*(다른 Domain 스킬 {hidden_by_domain}개는 목록에서 뺐습니다. 요청이 실제로 다른 Domain 작업이라면 "
+            "`search_skill_hub(query, domain)`로 찾아 쓰세요.)*"
+        )
 
     if payload.mcp_tools:
         servers = sorted({t.server for t in payload.mcp_tools if t.server})
@@ -929,12 +969,16 @@ def _execute_server_tool(
     if name == "search_skill_hub":
         query = str(args.get("query", "")).strip()
         sort = str(args.get("sort", "popular"))
-        items = db.list_skills(query=query, sort=sort, limit=10)
+        dom_arg = str(args.get("domain") or "").strip()
+        items = db.list_skills(
+            query=query, sort=sort, limit=10, domain=normalize_domain(dom_arg) if dom_arg else None
+        )
         summary = [
             {
                 "id": it["id"],
                 "slug": it["slug"],
                 "title": it["title"],
+                "domain": it.get("domain", "hspice"),
                 "category": it.get("category", "Default"),
                 "version": it.get("version", "1.0"),
                 "description": it["description"],
@@ -1200,7 +1244,7 @@ async def chat_btw(
     extra_headers = _user_llm_headers(llm, knox_id)
 
     btw_parts = [
-        "당신은 SPICEmate의 사이드 질문(/btw) 도우미입니다.\n"
+        "당신은 DVCmate의 사이드 질문(/btw) 도우미입니다.\n"
         "사용자가 메인 작업을 방해하지 않고 잠시 궁금한 점을 물었습니다.\n"
         "툴 실행 없이 현재까지의 대화 맥락과 전문 지식만으로 핵심만 간결하고 명확하게 답변하세요."
     ]

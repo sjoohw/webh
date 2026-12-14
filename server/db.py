@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS skills (
     description       TEXT NOT NULL,
     content_md        TEXT NOT NULL,
     category          TEXT NOT NULL DEFAULT 'Default',
+    domain            TEXT NOT NULL DEFAULT 'hspice',
     version           TEXT NOT NULL DEFAULT '1.0',
     tags              TEXT NOT NULL DEFAULT '[]',
     author            TEXT NOT NULL,
@@ -163,6 +164,23 @@ def normalize_category(raw: Optional[str]) -> str:
     if not cleaned or is_default_category_alias(cleaned):
         return "Default"
     return cleaned
+
+
+# Top-level grouping above the free-text Tech category. Values are fixed; existing skills are HSPICE.
+SKILL_DOMAINS = ("hspice", "teg", "tcad", "common")
+DEFAULT_SKILL_DOMAIN = "hspice"
+_DOMAIN_ALIASES = {
+    "hspice": "hspice", "spice": "hspice", "spicemate": "hspice",
+    "teg": "teg", "tegmate": "teg",
+    "tcad": "tcad", "tcadmate": "tcad",
+    "common": "common", "공통": "common", "general": "common",
+}
+
+
+def normalize_domain(raw: Optional[str], default: str = DEFAULT_SKILL_DOMAIN) -> str:
+    """Map any accepted spelling to one of SKILL_DOMAINS; unknown or empty -> ``default``."""
+    key = re.sub(r"[^0-9a-z가-힣]+", "", str(raw or "").strip().lower())
+    return _DOMAIN_ALIASES.get(key, default)
 
 
 class DuplicateSkillError(ValueError):
@@ -495,6 +513,7 @@ class SkillDB:
             skill_cols = {r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()}
             for col_name, col_def in (
                 ("category", "TEXT NOT NULL DEFAULT 'Default'"),
+                ("domain", "TEXT NOT NULL DEFAULT 'hspice'"),
                 ("version", "TEXT NOT NULL DEFAULT '1.0'"),
                 ("author_os_user", "TEXT NOT NULL DEFAULT ''"),
                 ("author_knox_id", "TEXT NOT NULL DEFAULT ''"),
@@ -573,6 +592,7 @@ class SkillDB:
             "description": row["description"],
             "content_md": row["content_md"],
             "category": category,
+            "domain": normalize_domain(row["domain"]) if "domain" in keys else DEFAULT_SKILL_DOMAIN,
             "version": version,
             "tags": tags,
             "author": row["author"],
@@ -664,6 +684,7 @@ class SkillDB:
         tags: List[str],
         author: str,
         category: str = "Default",
+        domain: str = DEFAULT_SKILL_DOMAIN,
         version: str = "1.0",
         author_os_user: str = "",
         author_knox_id: str = "",
@@ -673,6 +694,7 @@ class SkillDB:
     ) -> Dict[str, Any]:
         base_slug = slugify(slug or title)
         clean_category = normalize_category(category)
+        clean_domain = normalize_domain(domain)
         clean_version = normalize_version(version)
         clean_co_authors = normalize_co_authors(
             co_authors, primary_author=author, author_os_user=author_os_user
@@ -716,10 +738,10 @@ class SkillDB:
             cur = conn.execute(
                 """
                 INSERT INTO skills (
-                    slug, title, description, content_md, category, version, tags,
+                    slug, title, description, content_md, category, domain, version, tags,
                     author, author_os_user, author_knox_id, updated_by, co_authors, security_warnings
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     candidate,
@@ -727,6 +749,7 @@ class SkillDB:
                     description.strip(),
                     content_md,
                     clean_category,
+                    clean_domain,
                     clean_version,
                     tags_json,
                     author.strip(),
@@ -777,6 +800,7 @@ class SkillDB:
         content_md: str,
         tags: List[str],
         category: str = "Default",
+        domain: Optional[str] = None,
         version: Optional[str] = None,
         co_authors: Optional[List[str]] = None,
         security_warnings: Optional[List[str]] = None,
@@ -832,6 +856,10 @@ class SkillDB:
             else:
                 co_authors_json = existing["co_authors"] if "co_authors" in existing.keys() else "[]"
 
+            existing_domain = (
+                normalize_domain(existing["domain"]) if "domain" in existing.keys() else DEFAULT_SKILL_DOMAIN
+            )
+            clean_domain = normalize_domain(domain, default=existing_domain) if domain else existing_domain
             editor_id = (user_id or knox_id or existing["author"] or "").strip()
             conn.execute(
                 """
@@ -840,6 +868,7 @@ class SkillDB:
                     description = ?,
                     content_md = ?,
                     category = ?,
+                    domain = ?,
                     version = ?,
                     tags = ?,
                     updated_by = ?,
@@ -853,6 +882,7 @@ class SkillDB:
                     description.strip(),
                     content_md,
                     clean_category,
+                    clean_domain,
                     next_ver,
                     tags_json,
                     editor_id,
@@ -960,21 +990,49 @@ class SkillDB:
             ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
             return [{"tag": tag, "count": cnt} for tag, cnt in ordered]
 
-    def list_categories(self, limit: int = 50) -> List[Dict[str, Any]]:
+    def list_categories(self, limit: int = 50, domain: Optional[str] = None) -> List[Dict[str, Any]]:
+        clean_domain = normalize_domain(domain, default="") if domain else ""
         with self.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT category, COUNT(*) AS cnt
-                FROM skills
-                GROUP BY lower(category)
-                """
-            ).fetchall()
+            if clean_domain:
+                rows = conn.execute(
+                    """
+                    SELECT category, COUNT(*) AS cnt
+                    FROM skills
+                    WHERE domain = ?
+                    GROUP BY lower(category)
+                    """,
+                    (clean_domain,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT category, COUNT(*) AS cnt
+                    FROM skills
+                    GROUP BY lower(category)
+                    """
+                ).fetchall()
         items = [
             {"category": normalize_category(r["category"]), "count": int(r["cnt"])}
             for r in rows
         ]
         items.sort(key=lambda x: (0 if x["category"] == "Default" else 1, -x["count"], x["category"].lower()))
         return items[:limit]
+
+    def list_domains(self) -> List[Dict[str, Any]]:
+        """Skill count per Domain, always listing every Domain in fixed order (0 when empty)."""
+        with self.connect() as conn:
+            rows = conn.execute("SELECT domain, COUNT(*) AS cnt FROM skills GROUP BY domain").fetchall()
+        counts: Dict[str, int] = {d: 0 for d in SKILL_DOMAINS}
+        for r in rows:
+            counts[normalize_domain(r["domain"])] += int(r["cnt"])
+        return [{"domain": d, "count": counts[d]} for d in SKILL_DOMAINS]
+
+    @staticmethod
+    def _append_domain_filter(sql: str, params: List[Any], clean_domain: str) -> str:
+        if not clean_domain:
+            return sql
+        params.append(clean_domain)
+        return sql + " AND s.domain = ?"
 
     @staticmethod
     def _append_category_filter(sql: str, params: List[Any], clean_category: str) -> str:
@@ -1014,6 +1072,7 @@ class SkillDB:
         query: Optional[str] = None,
         tag: Optional[str] = None,
         category: Optional[str] = None,
+        domain: Optional[str] = None,
         sort: str = "recent",
         limit: int = 50,
         user_id: Optional[str] = None,
@@ -1027,6 +1086,7 @@ class SkillDB:
             order_clause = "s.created_at DESC, s.id DESC"
         clean_tag = (tag or "").strip()
         clean_category = (category or "").strip()
+        clean_domain = normalize_domain(domain, default="") if domain else ""
         sql_limit = limit if (not clean_tag or self._has_json1) else max(limit * 3, 200)
 
         with self.connect() as conn:
@@ -1047,6 +1107,7 @@ class SkillDB:
                             """
                             params = [fts_expr]
                             sql = self._append_category_filter(sql, params, clean_category)
+                            sql = self._append_domain_filter(sql, params, clean_domain)
                             sql = self._append_tag_filter(sql, params, clean_tag)
                             sql += f" ORDER BY {order_clause} LIMIT ?"
                             params.append(sql_limit)
@@ -1071,6 +1132,7 @@ class SkillDB:
                 """
                 params = [like_pat, like_pat, like_pat, like_pat, like_pat]
                 sql = self._append_category_filter(sql, params, clean_category)
+                sql = self._append_domain_filter(sql, params, clean_domain)
                 sql = self._append_tag_filter(sql, params, clean_tag)
                 sql += f" ORDER BY {order_clause} LIMIT ?"
                 params.append(sql_limit)
@@ -1079,6 +1141,7 @@ class SkillDB:
 
             sql = "SELECT s.* FROM skills s WHERE 1=1"
             sql = self._append_category_filter(sql, params, clean_category)
+            sql = self._append_domain_filter(sql, params, clean_domain)
             sql = self._append_tag_filter(sql, params, clean_tag)
             sql += f" ORDER BY {order_clause} LIMIT ?"
             params.append(sql_limit)
@@ -1307,6 +1370,7 @@ class SkillDB:
         prefer_category: str = "",
         only_category: str = "",
         min_score: float = 2.0,
+        domains: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Fast pre-turn matcher (user question -> Hub skills) using SQLite FTS5 BM25 + weighted keyword
         scoring. Skill-to-skill similarity uses _similar_by_profile instead."""
@@ -1321,6 +1385,9 @@ class SkillDB:
         excluded = {str(s).strip().lower() for s in (exclude_slugs or set()) if str(s).strip()}
         pref_cat = (prefer_category or "").strip().lower()
         strict_cat = (only_category or "").strip().lower()
+        # Domain-first routing: keep only these Domains (None = all)
+        dom_set = sorted({normalize_domain(d) for d in domains}) if domains else []
+        dom_sql = f" AND s.domain IN ({','.join('?' * len(dom_set))})" if dom_set else ""
         cand_rows: List[sqlite3.Row] = []
 
         with self.connect() as conn:
@@ -1339,6 +1406,8 @@ class SkillDB:
                         if strict_cat:
                             sql += " AND lower(s.category) = ?"
                             params.append(strict_cat)
+                        sql += dom_sql
+                        params.extend(dom_set)
                         sql += " ORDER BY bm25(skills_fts, 4.0, 2.5, 3.0, 1.0) ASC LIMIT 30"
                         cand_rows = conn.execute(sql, params).fetchall()
                     except sqlite3.OperationalError:
@@ -1363,6 +1432,8 @@ class SkillDB:
                     if strict_cat:
                         sql += " AND lower(s.category) = ?"
                         params.append(strict_cat)
+                    sql += dom_sql
+                    params.extend(dom_set)
                     sql += " LIMIT 40"
                     cand_rows = conn.execute(sql, params).fetchall()
 
@@ -1375,6 +1446,8 @@ class SkillDB:
                 continue
             item = self._row_to_dict(row)
             if strict_cat and item["category"].lower() != strict_cat:
+                continue
+            if dom_set and item["domain"] not in dom_set:
                 continue
             text_score, matched = score_text_against_terms(
                 terms,
@@ -1398,6 +1471,7 @@ class SkillDB:
                         "slug": item["slug"],
                         "title": item["title"],
                         "category": item["category"],
+                        "domain": item["domain"],
                         "version": item["version"],
                         "description": item["description"],
                         "tags": item["tags"],

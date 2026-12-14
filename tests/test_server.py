@@ -740,7 +740,7 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual(body["status"], "done")
         self.assertIn("TECH_A cell", body["server_tool_logs"][0]["result"])
         sys_with_tech = self.fake_llm.calls[-2]["messages"][0]["content"]
-        self.assertIn("`TECH_A/corner-guide` [TECH_A]", sys_with_tech)
+        self.assertIn("`TECH_A/corner-guide` [HSPICE/TECH_A]", sys_with_tech)
         self.assertNotIn("TECH_B/corner-guide", sys_with_tech)
 
     def test_spice_intake_harness_in_system_prompt(self):
@@ -884,6 +884,72 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["slug"], "old-skill")
         self.assertEqual(rows[0]["category"], "Default")
+
+    def test_skill_hub_domain_create_filter_update(self):
+        def post(title, user, **extra):
+            body = {"title": title, "description": "d", "category": "TECH_A", "tags": [], "content_md": "본문"}
+            body.update(extra)
+            r = self.client.post("/api/skills", headers={"X-Agent-User": user}, json=body)
+            self.assertEqual(r.status_code, 201, r.text)
+            return r.json()
+
+        # Default is HSPICE; aliases normalize; frontmatter domain is honored when the payload has none
+        hs = post("HSPICE 스킬", "alice")
+        self.assertEqual(hs["domain"], "hspice")
+        self.assertIn("domain: hspice", hs["content_md"])
+        teg = post("TEG 스킬", "alice", domain="TEGmate")
+        self.assertEqual(teg["domain"], "teg")
+        tcad = post("TCAD 스킬", "bob", content_md="---\nname: tcad-x\ndomain: tcad\n---\n본문")
+        self.assertEqual(tcad["domain"], "tcad")
+        common = post("공통 스킬", "bob", domain="공통", category="TECH_B")
+        self.assertEqual(common["domain"], "common")
+
+        # Domain counts always list all four in fixed order
+        doms = self.client.get("/api/skills/domains").json()["items"]
+        self.assertEqual(
+            doms,
+            [
+                {"domain": "hspice", "count": 1},
+                {"domain": "teg", "count": 1},
+                {"domain": "tcad", "count": 1},
+                {"domain": "common", "count": 1},
+            ],
+        )
+
+        # List filter, alone and with category/query; categories narrow to the Domain
+        only_teg = self.client.get("/api/skills", params={"domain": "teg"}).json()["items"]
+        self.assertEqual([it["title"] for it in only_teg], ["TEG 스킬"])
+        self.assertEqual(
+            self.client.get("/api/skills", params={"domain": "common", "category": "TECH_A"}).json()["items"], []
+        )
+        self.assertEqual(
+            len(self.client.get("/api/skills", params={"domain": "tcad", "q": "TCAD"}).json()["items"]), 1
+        )
+        cats = self.client.get("/api/skills/categories", params={"domain": "common"}).json()["items"]
+        self.assertEqual(cats, [{"category": "TECH_B", "count": 1}])
+
+        # Update keeps the Domain unless one is given; changing it bumps the version
+        kept = self.client.put(
+            f"/api/skills/{teg['id']}",
+            headers={"X-Agent-User": "alice"},
+            json={"title": "TEG 스킬", "description": "d", "category": "TECH_A", "tags": [], "content_md": "본문"},
+        ).json()
+        self.assertEqual(kept["domain"], "teg")
+        moved = self.client.put(
+            f"/api/skills/{teg['id']}",
+            headers={"X-Agent-User": "alice"},
+            json={
+                "title": "TEG 스킬",
+                "description": "d",
+                "category": "TECH_A",
+                "domain": "common",
+                "tags": [],
+                "content_md": "본문",
+            },
+        ).json()
+        self.assertEqual(moved["domain"], "common")
+        self.assertNotEqual(moved["version"], kept["version"])
+        self.assertIn("domain: common", moved["content_md"])
 
     def test_skill_hub_security_hardening_and_dual_identity_like_dedup(self):
         # Configure tight test limits & an admin

@@ -182,6 +182,45 @@ html, body {
   font-weight: 600;
   color: var(--accent);
 }
+/* Links to the specialist UIs (TEGmate / TCADmate). Disabled until integration lands. */
+.module-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 4px;
+}
+.module-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: inherit;
+  background: transparent;
+  border: 1px dashed currentColor;
+  border-radius: 6px;
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.module-link-btn:not(:disabled) {
+  border-style: solid;
+  opacity: 1;
+  cursor: pointer;
+}
+.module-link-badge {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 5px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  line-height: 1.3;
+}
+.module-link-btn:not(:disabled) .module-link-badge {
+  display: none;
+}
 .sidebar-toggle-btn {
   width: 26px;
   height: 26px;
@@ -3937,6 +3976,19 @@ html, body {
 .cat-badge.is-default {
   color: var(--ink-secondary);
 }
+/* Domain (HSPICE / TEG / TCAD / 공통): top-level grouping shown before the Tech category */
+.domain-badge {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--ink);
+  color: var(--surface);
+  white-space: nowrap;
+}
 .cat-badge:hover {
   border-color: var(--accent);
   color: var(--accent);
@@ -4346,6 +4398,7 @@ html, body {
 }
 .modal-body input[type="text"],
 .modal-body input[type="number"],
+.modal-body select,
 .modal-body textarea {
   background: var(--canvas);
   color: var(--ink);
@@ -4357,6 +4410,7 @@ html, body {
   outline: none;
 }
 .modal-body input:focus,
+.modal-body select:focus,
 .modal-body textarea:focus {
   border-color: var(--accent);
   background: var(--surface);
@@ -6926,7 +6980,7 @@ html, body {
   box-shadow: 3px 3px 10px rgba(0, 0, 0, 0.3);
 }
 [data-theme="winxp"] .chat-welcome::before {
-  content: "SPICEmate 시작하기";
+  content: "DVCmate 시작하기";
   display: block;
   padding: 6px 12px;
   margin-bottom: 14px;
@@ -7264,6 +7318,7 @@ html, body {
   color: #ffffff;
   margin: 0 0 4px;
 }
+[data-theme="dos"] .welcome-title br { display: none; }
 [data-theme="dos"] .welcome-title::before { content: "C:\\> TYPE README.TXT\A"; white-space: pre; color: #aaaaaa; }
 [data-theme="dos"] .welcome-desc { color: #aaaaaa; font-size: 13px; }
 [data-theme="dos"] .starter-grid { gap: 6px; }
@@ -7483,7 +7538,7 @@ html, body {
   box-shadow: var(--w98-raised), 2px 2px 0 rgba(0, 0, 0, 0.25);
 }
 [data-theme="win98"] .chat-welcome::before {
-  content: "SPICEmate - 시작하기";
+  content: "DVCmate - 시작하기";
   display: block;
   margin: 3px 3px 14px;
   padding: 3px 8px;
@@ -7956,4 +8011,13 @@ html, body {
 }
 @media (prefers-reduced-motion: reduce) {
   .chat-welcome.is-closing, .chat-welcome.is-reopening { animation: none; }
+}
+
+/* Skill popup: Domain chips sit above the category chips */
+.skill-domain-bar {
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--border);
+}
+.skill-domain-bar .skill-domain-chip {
+  font-weight: 700;
 }

@@ -21,8 +21,10 @@ from server.db import (
     DuplicateSkillError,
     SkillDB,
     bump_version,
+    SKILL_DOMAINS,
     normalize_category,
     normalize_co_authors,
+    normalize_domain,
     normalize_version,
     slugify,
 )
@@ -132,6 +134,7 @@ def build_skill_md(
     category: str = "Default",
     version: str = "1.0",
     co_authors: Optional[List[str]] = None,
+    domain: str = "hspice",
 ) -> str:
     tags_str = ", ".join(_yaml_scalar(t) for t in tags if t.strip())
     cat_clean = normalize_category(category)
@@ -147,6 +150,7 @@ def build_skill_md(
         f"name: {_yaml_scalar(slug)}\n"
         f"title: {_yaml_scalar(title)}\n"
         f"description: {_yaml_scalar(description)}\n"
+        f"domain: {normalize_domain(domain)}\n"
         f"category: {_yaml_scalar(cat_clean)}\n"
         f"tags: [{tags_str}]\n"
         f"author: {_yaml_scalar(author)}\n"
@@ -223,6 +227,7 @@ class SkillCreateRequest(BaseModel):
     description: str = Field(..., min_length=1, max_length=1000)
     content_md: str = Field(..., min_length=1)
     category: Optional[str] = "Default"
+    domain: Optional[str] = None
     version: Optional[str] = None
     tags: List[str] = Field(default_factory=list)
     author: Optional[str] = None
@@ -235,6 +240,7 @@ class SkillUpdateRequest(BaseModel):
     description: str = Field(..., min_length=1, max_length=1000)
     content_md: str = Field(..., min_length=1)
     category: Optional[str] = "Default"
+    domain: Optional[str] = None
     version: Optional[str] = None
     base_version: Optional[str] = Field(default=None, max_length=24)
     force_overwrite: bool = False
@@ -276,6 +282,7 @@ class ExtractRequest(BaseModel):
     user_id: Optional[str] = None
     title: Optional[str] = None
     category: Optional[str] = None
+    domain: Optional[str] = None
     purpose: Optional[str] = None
     model: Optional[str] = None
 
@@ -505,6 +512,7 @@ def list_skills(
     q: Optional[str] = Query(default=None),
     tag: Optional[str] = Query(default=None),
     category: Optional[str] = Query(default=None),
+    domain: Optional[str] = Query(default=None),
     sort: str = Query(default="recent"),
     limit: int = Query(default=50, ge=1, le=200),
     x_agent_user: Optional[str] = Header(default=None),
@@ -517,6 +525,7 @@ def list_skills(
         query=q,
         tag=tag,
         category=category,
+        domain=domain,
         sort=sort_mode,
         limit=limit,
         user_id=x_agent_user,
@@ -553,9 +562,17 @@ def get_popular_tags(
 def get_skill_categories(
     request: Request,
     limit: int = Query(default=50, ge=1, le=100),
+    domain: Optional[str] = Query(default=None),
 ) -> Dict[str, Any]:
     db = _get_db(request)
-    return {"items": db.list_categories(limit=limit)}
+    return {"items": db.list_categories(limit=limit, domain=domain)}
+
+
+@router.get("/domains")
+def get_skill_domains(request: Request) -> Dict[str, Any]:
+    """Skill count per Domain (HSPICE / TEG / TCAD / 공통), always all four in fixed order."""
+    db = _get_db(request)
+    return {"items": db.list_domains(), "domains": list(SKILL_DOMAINS)}
 
 
 @router.post("/similar")
@@ -686,6 +703,7 @@ def create_skill(
     raw_tags = payload.tags or meta.get("tags") or []
     tags = [str(t).strip()[:32] for t in raw_tags if str(t).strip()][: settings.skill_max_tags]
     category = normalize_category(payload.category or meta.get("category") or "Default")
+    domain = normalize_domain(payload.domain or meta.get("domain"))
     version = normalize_version(payload.version or meta.get("version") or "1.0")
     co_authors = normalize_co_authors(
         payload.co_authors if payload.co_authors else meta.get("co_authors"),
@@ -703,6 +721,7 @@ def create_skill(
         co_authors=co_authors,
         body=masked_body,
         version=version,
+        domain=domain,
     )
     validated_files = _prepare_validated_files(payload.files, settings)
 
@@ -722,6 +741,7 @@ def create_skill(
             description=payload.description.strip(),
             content_md=full_md,
             category=category,
+            domain=domain,
             version=version,
             tags=tags,
             author=author,
@@ -850,6 +870,8 @@ def update_skill(
     tags = [str(t).strip()[:32] for t in raw_tags if str(t).strip()][: settings.skill_max_tags]
     category = normalize_category(payload.category or meta.get("category") or existing.get("category") or "Default")
     _enforce_default_category_admin_only(settings, os_user, category, existing.get("category"))
+    existing_domain = normalize_domain(existing.get("domain"))
+    domain = normalize_domain(payload.domain or meta.get("domain"), default=existing_domain)
     existing_ver = normalize_version(existing.get("version") or "1.0")
     if not payload.force_overwrite and payload.base_version and payload.base_version.strip():
         base_ver = normalize_version(payload.base_version)
@@ -912,6 +934,7 @@ def update_skill(
         clean_title != (existing.get("title") or "").strip()
         or clean_desc != (existing.get("description") or "").strip()
         or category.lower() != existing_cat.lower()
+        or domain != existing_domain
         or [t.lower() for t in tags] != existing_tags
         or masked_body.strip() != existing_body.strip()
         or files_changed
@@ -933,6 +956,7 @@ def update_skill(
         co_authors=next_co_authors,
         body=masked_body,
         version=next_version,
+        domain=domain,
     )
 
     block_reasons, security_warnings = scan_skill_content(full_md, scan_files)
@@ -949,6 +973,7 @@ def update_skill(
             description=payload.description.strip(),
             content_md=full_md,
             category=category,
+            domain=domain,
             version=next_version,
             tags=tags,
             co_authors=co_authors_to_save,
@@ -1204,6 +1229,7 @@ async def merge_conflicting_skill_versions(
         co_authors=co_authors,
         body=merged_body,
         version=next_ver,
+        domain=normalize_domain(existing.get("domain")),
     )
     return {
         "skill_id": skill_id,
@@ -1215,6 +1241,7 @@ async def merge_conflicting_skill_versions(
         "title": merged_title,
         "description": merged_desc,
         "category": merged_category,
+        "domain": normalize_domain(existing.get("domain")),
         "tags": merged_tags,
         "co_authors": co_authors,
         "content_md": full_md,
@@ -1556,6 +1583,7 @@ async def extract_skill_from_chat(
     tags = meta.get("tags") or []
     if category != "Default" and not any(t.lower() == category.lower() for t in tags):
         tags = [category] + list(tags)
+    domain = normalize_domain(payload.domain or meta.get("domain"))
     full_md = build_skill_md(
         slug=slug,
         title=title,
@@ -1565,12 +1593,14 @@ async def extract_skill_from_chat(
         author=author,
         body=body if meta else raw_md,
         version=meta.get("version") or "1.0",
+        domain=domain,
     )
     return {
         "slug": slug,
         "title": title,
         "description": description,
         "category": category,
+        "domain": domain,
         "tags": tags,
         "author": author,
         "content_md": full_md,
@@ -1640,6 +1670,7 @@ async def parse_uploaded_markdown(
         "title": title,
         "description": description,
         "category": normalize_category(meta.get("category") or "Default"),
+        "domain": normalize_domain(meta.get("domain")),
         "version": normalize_version(meta.get("version") or "1.0"),
         "co_authors": normalize_co_authors(meta.get("co_authors")),
         "tags": tags,

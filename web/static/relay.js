@@ -442,7 +442,7 @@ class HarnessRelay {
       return await this.call(
         "desktop.notify",
         {
-          title: String(title || "SPICEmate").slice(0, 120),
+          title: String(title || "DVCmate").slice(0, 120),
           body: String(body || "").slice(0, 280),
           urgent: Boolean(urgent),
         },

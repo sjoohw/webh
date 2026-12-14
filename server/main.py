@@ -50,7 +50,7 @@ def _trim_oversized_server_log(log_path: Path, max_bytes: int = 20 * 1024 * 1024
             tail = f.read()
         with log_path.open("r+b") as f:
             f.seek(0)
-            f.write(b"[SPICEmate] --- auto-trimmed server.log (>20MB) ---\n")
+            f.write(b"[DVCmate] --- auto-trimmed server.log (>20MB) ---\n")
             f.write(tail)
             f.truncate()
     except OSError:
@@ -612,7 +612,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/help/agents", response_class=HTMLResponse)
     @app.get("/api/help", response_class=HTMLResponse)
     def serve_external_agent_help(request: Request):
-        """How to use SPICEmate from opencode / Hermes (agent mcp, agent sync), with this server's URL filled in."""
+        """How to use DVCmate from opencode / Hermes (agent mcp, agent sync), with this server's URL filled in."""
         page = STATIC_DIR / "help_agents.html"
         if not page.exists():
             raise HTTPException(status_code=404, detail="help page not found")

@@ -19,6 +19,7 @@
   const STORAGE_SCHEDULER_JOBS = "spicemate_scheduler_jobs_v1";
   const STORAGE_HSPICE_AUTO_PRUNE = "spicemate_hspice_auto_prune_v1";
   const STORAGE_LOCAL_SKILL_CATS = "spicemate_local_skill_cats_v1";
+  const STORAGE_LOCAL_SKILL_DOMAINS = "dvcmate_local_skill_domains_v1";
   const STORAGE_LOCAL_SKILL_VERS = "spicemate_local_skill_vers_v1";
   const STORAGE_LOCAL_SKILL_BASE_VERS = "spicemate_local_skill_base_vers_v1";
   const STORAGE_THOUGHT_MODE = "spicemate_thought_mode_v1";
@@ -52,7 +53,7 @@
   ];
 
   const state = {
-    config: { app_title: "SPICEmate for DVC/SRAM2", agent_scheme: "myagent", server_url: location.origin, llm_model: "" },
+    config: { app_title: "DVCmate", agent_scheme: "myagent", server_url: location.origin, llm_model: "" },
     userConfig: { knox_id: "", default_workspace: "", session_storage_dir: "", python_venv: "", onboarded: false },
     workspaces: [],
     activeWorkspaceId: null,
@@ -62,16 +63,20 @@
     defaultSkills: [],
     defaultSkillCategories: [],
     defaultSkillCategoryFilter: "ALL",
+    defaultSkillDomainFilter: "ALL",
     defaultSkillSearch: "",
     serverSkillPrefs: { enabledCategories: [], disabledCategories: [], skillOverrides: {}, collapsedCategories: [] },
     hubSkills: [],
     top5Skills: [],
     hubCategories: [],
     hubCategoryFilter: "",
+    hubDomains: [],
+    hubDomainFilter: "",
     hubTags: [],
     hubSort: "popular",
     hubTagFilter: "",
     localSkillCategories: {},
+    localSkillDomains: {},
     localSkillVersions: {},
     localSkillBaseVersions: {},
     editingHubSkillId: null,
@@ -128,7 +133,7 @@
     sessionDiskSaveFailed: false,
     storageAlertDismissed: false,
     notifyEnabled: false,
-    baseDocumentTitle: "SPICEmate for DVC/SRAM2",
+    baseDocumentTitle: "DVCmate",
     editingQueueItem: null,
     nightRun: null,
     lastUsagePromptTokens: 0,
@@ -404,8 +409,9 @@
     return m ? m[1] : text;
   }
 
-  function buildSkillMdClient({ slug, title, description, category, tags, author, version, content_md }) {
+  function buildSkillMdClient({ slug, title, description, category, domain, tags, author, version, content_md }) {
     const body = stripFrontmatter(content_md).trim();
+    const domainLine = `domain: ${normalizeDomainClient(domain)}\n`;
     const tagsStr = (tags || []).map((t) => yamlScalar(t)).filter(Boolean).join(", ");
     const catLine = category && String(category).trim() ? `category: ${yamlScalar(String(category).trim())}\n` : "";
     const verStr = normalizeVersionClient(version || "1.0");
@@ -414,6 +420,7 @@
       `name: ${yamlScalar(slug)}\n` +
       `title: ${yamlScalar(title)}\n` +
       `description: ${yamlScalar(description)}\n` +
+      domainLine +
       catLine +
       `tags: [${tagsStr}]\n` +
       `author: ${yamlScalar(author || "local")}\n` +
@@ -3945,7 +3952,7 @@
   async function loadConfig() {
     const res = await fetch("/api/config");
     state.config = await res.json();
-    const title = state.config.app_title || "SPICEmate for DVC/SRAM2";
+    const title = state.config.app_title || "DVCmate";
     state.baseDocumentTitle = title;
     document.title = title;
     relay.setLaunchContext(state.config.agent_scheme, state.config.server_url);
@@ -4356,6 +4363,42 @@
     return "Default";
   }
 
+  // Local skill Domain comes from its SKILL.md frontmatter (`domain:`), cached in localStorage
+  // like the category. No `domain:` line = HSPICE, the same default as Hub skills.
+  function loadLocalSkillDomains() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(STORAGE_LOCAL_SKILL_DOMAINS) || "{}");
+      if (parsed && typeof parsed === "object") state.localSkillDomains = parsed;
+    } catch (_) {}
+  }
+
+  function setLocalSkillDomain(slug, domain) {
+    const s = String(slug || "").trim();
+    if (!s) return;
+    state.localSkillDomains[s] = normalizeDomainClient(domain);
+    try {
+      localStorage.setItem(STORAGE_LOCAL_SKILL_DOMAINS, JSON.stringify(state.localSkillDomains || {}));
+    } catch (_) {}
+  }
+
+  function getLocalSkillDomain(sk) {
+    if (!sk) return DEFAULT_HUB_DOMAIN;
+    return normalizeDomainClient(state.localSkillDomains[sk.slug] || sk.domain);
+  }
+
+  // Server skills carry `domain` from the API; older servers: Default -> 공통, Tech -> HSPICE
+  function getServerSkillDomain(sk) {
+    if (sk && sk.domain) return normalizeDomainClient(sk.domain);
+    return String(sk?.category || "Default").toLowerCase() === "default" ? "common" : DEFAULT_HUB_DOMAIN;
+  }
+
+  // Local skills sent with each chat turn, with their Domain so the server can route Domain-first
+  function localSkillsPayload() {
+    const locals = Array.isArray(relay.localSkills) ? relay.localSkills : [];
+    // Not read yet -> "" (unknown): the server never filters those out
+    return locals.map((sk) => (sk && sk.slug ? { ...sk, domain: state.localSkillDomains[sk.slug] || sk.domain || "" } : sk));
+  }
+
   function loadLocalSkillVersions() {
     try {
       const raw = localStorage.getItem(STORAGE_LOCAL_SKILL_VERS);
@@ -4439,7 +4482,10 @@
     const targets = force
       ? locals.filter((sk) => sk && sk.slug)
       : locals.filter(
-          (sk) => sk && sk.slug && (!state.localSkillCategories[sk.slug] || !state.localSkillVersions[sk.slug])
+          (sk) =>
+            sk &&
+            sk.slug &&
+            (!state.localSkillCategories[sk.slug] || !state.localSkillVersions[sk.slug] || !state.localSkillDomains[sk.slug])
         );
     if (!targets.length) return;
     hydratingLocalCats = true;
@@ -4451,6 +4497,11 @@
           const fm = parseLocalSkillFrontmatter(res?.content_md || "");
           const nextCat = fm.category || "Default";
           const nextVer = normalizeVersionClient(fm.version || "1.0");
+          const nextDom = normalizeDomainClient(fm.domain);
+          if (state.localSkillDomains[sk.slug] !== nextDom) {
+            setLocalSkillDomain(sk.slug, nextDom);
+            changed = true;
+          }
           if (state.localSkillCategories[sk.slug] !== nextCat) {
             setLocalSkillCategory(sk.slug, nextCat);
             changed = true;
@@ -4489,6 +4540,32 @@
     return hay.includes(q);
   }
 
+  function renderSkillPopupDomainBar(allLocalSkills) {
+    const bar = $("defaultSkillDomainBar");
+    if (!bar) return;
+    const counts = {};
+    HUB_DOMAINS.forEach((d) => (counts[d.id] = 0));
+    state.defaultSkills.forEach((s) => (counts[getServerSkillDomain(s)] = (counts[getServerSkillDomain(s)] || 0) + 1));
+    allLocalSkills.forEach((s) => (counts[getLocalSkillDomain(s)] = (counts[getLocalSkillDomain(s)] || 0) + 1));
+    const totalAll = state.defaultSkills.length + allLocalSkills.length;
+    bar.classList.toggle("hidden", totalAll === 0);
+    bar.innerHTML = "";
+    const cur = state.defaultSkillDomainFilter || "ALL";
+    const chips = [{ id: "ALL", label: "전체 Domain", n: totalAll }, ...HUB_DOMAINS.map((d) => ({ id: d.id, label: d.label, n: counts[d.id] || 0 }))];
+    chips.forEach((c) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `skill-cat-chip skill-domain-chip ${cur === c.id ? "active" : ""}`;
+      btn.innerHTML = `${escapeHtml(c.label)} <span class="skill-cat-chip-cnt">${c.n}</span>`;
+      btn.onclick = () => {
+        state.defaultSkillDomainFilter = c.id;
+        state.defaultSkillCategoryFilter = "ALL";
+        renderDefaultSkills();
+      };
+      bar.appendChild(btn);
+    });
+  }
+
   function renderDefaultSkills() {
     const container = $("defaultSkillsList");
     const catBar = $("defaultSkillCategoryBar");
@@ -4496,12 +4573,20 @@
     const toggleAllBtn = $("toggleAllSkillCatsBtn");
     const total = state.defaultSkills.length;
     const enabledTotal = getEnabledDefaultSkills().length;
-    const localSkills = relay.connected && Array.isArray(relay.localSkills) ? relay.localSkills : [];
+    const allLocalSkills = relay.connected && Array.isArray(relay.localSkills) ? relay.localSkills : [];
     const query = (state.defaultSkillSearch || "").trim().toLowerCase();
 
+    // Domain filter first (HSPICE / TEG / TCAD / 공통), then categories inside it
+    const domFilter = state.defaultSkillDomainFilter || "ALL";
+    renderSkillPopupDomainBar(allLocalSkills);
+    const serverSkills =
+      domFilter === "ALL" ? state.defaultSkills : state.defaultSkills.filter((s) => getServerSkillDomain(s) === domFilter);
+    const localSkills =
+      domFilter === "ALL" ? allLocalSkills : allLocalSkills.filter((s) => getLocalSkillDomain(s) === domFilter);
+
     if (countEl) {
-      countEl.textContent = localSkills.length
-        ? `서버 ${enabledTotal}/${total} · 로컬 ${localSkills.length}`
+      countEl.textContent = allLocalSkills.length
+        ? `서버 ${enabledTotal}/${total} · 로컬 ${allLocalSkills.length}`
         : `${enabledTotal}/${total}`;
     }
     updateSkillBtnCount();
@@ -4517,8 +4602,10 @@
       }
       return catMap.get(key);
     };
-    (state.defaultSkillCategories || []).forEach((c) => ensureCat(c.name, Boolean(c.default_enabled)));
-    state.defaultSkills.forEach((s) => ensureCat(s.category || "Default", (s.category || "Default").toLowerCase() === "default"));
+    if (domFilter === "ALL") {
+      (state.defaultSkillCategories || []).forEach((c) => ensureCat(c.name, Boolean(c.default_enabled)));
+    }
+    serverSkills.forEach((s) => ensureCat(s.category || "Default", (s.category || "Default").toLowerCase() === "default"));
     localSkills.forEach((s) => ensureCat(getLocalSkillCategory(s), false));
 
     const categories = [...catMap.values()].sort((a, b) => {
@@ -4539,6 +4626,15 @@
       const allCollapsed = categories.length > 0 && categories.every((c) => isCategoryCollapsed(c.name));
       toggleAllBtn.textContent = allCollapsed ? "모두 펼치기" : "모두 접기";
       toggleAllBtn.classList.toggle("hidden", categories.length === 0);
+    }
+
+    if (domFilter !== "ALL" && !serverSkills.length && !localSkills.length) {
+      if (catBar) {
+        catBar.classList.add("hidden");
+        catBar.innerHTML = "";
+      }
+      container.innerHTML = `<div class="empty-hint">${escapeHtml(domainLabel(domFilter))} Domain 스킬이 아직 없습니다. 스킬 frontmatter에 <code>domain: ${escapeHtml(domFilter)}</code>를 적으면 여기에 모입니다.</div>`;
+      return;
     }
 
     if (!categories.length && !total && !localSkills.length) {
@@ -4565,9 +4661,9 @@
         };
         return btn;
       };
-      catBar.appendChild(makeChip("ALL", "전체", String(total + localSkills.length)));
+      catBar.appendChild(makeChip("ALL", "전체", String(serverSkills.length + localSkills.length)));
       categories.forEach((cat) => {
-        const srvInCat = state.defaultSkills.filter((s) => (s.category || "Default").toLowerCase() === cat.name.toLowerCase());
+        const srvInCat = serverSkills.filter((s) => (s.category || "Default").toLowerCase() === cat.name.toLowerCase());
         const locInCat = localSkills.filter((s) => getLocalSkillCategory(s).toLowerCase() === cat.name.toLowerCase());
         const srvEnabled = srvInCat.filter((s) => isServerSkillEnabled(s)).length;
         const cntLabel = srvInCat.length
@@ -4586,7 +4682,7 @@
     let renderedGroups = 0;
 
     visibleCats.forEach((cat) => {
-      const allSrvSkills = state.defaultSkills.filter((s) => (s.category || "Default").toLowerCase() === cat.name.toLowerCase());
+      const allSrvSkills = serverSkills.filter((s) => (s.category || "Default").toLowerCase() === cat.name.toLowerCase());
       const allLocSkills = localSkills.filter((s) => getLocalSkillCategory(s).toLowerCase() === cat.name.toLowerCase());
       const catNameMatched = Boolean(query) && cat.name.toLowerCase().includes(query);
       const srvSkills = query
@@ -4665,6 +4761,7 @@
                   <input type="checkbox" class="default-skill-toggle" ${isEnabled ? "checked" : ""} />
                   <span class="toggle-slider"></span>
                 </label>
+                <span class="domain-badge">${escapeHtml(domainLabel(getServerSkillDomain(sk)))}</span>
                 <span class="compact-title mono-slug" title="${escapeHtml(sk.description || sk.title)}">/${escapeHtml(displayName)}</span>
                 ${fileBadge}
               </div>
@@ -4696,6 +4793,7 @@
             <div class="compact-item-top">
               <div class="compact-title-wrap">
                 <span class="local-origin-pill">로컬</span>
+                <span class="domain-badge">${escapeHtml(domainLabel(getLocalSkillDomain(sk)))}</span>
                 <span class="compact-title mono-slug" title="${escapeHtml(sk.description || sk.title)}">/${escapeHtml(sk.slug)}</span>
                 ${verBadge}
                 ${fileBadge}
@@ -4784,7 +4882,7 @@
       const fCount = Array.isArray(sk.files) ? sk.files.length : 0;
       const fileBadge = fCount > 0 ? `<span class="file-badge">+${fCount} 파일</span>` : "";
       const cat = getLocalSkillCategory(sk);
-      const catBadge = `<span class="cat-badge${cat === "Default" ? " is-default" : ""}">${escapeHtml(cat)}</span>`;
+      const catBadge = `<span class="domain-badge">${escapeHtml(domainLabel(getLocalSkillDomain(sk)))}</span><span class="cat-badge${cat === "Default" ? " is-default" : ""}">${escapeHtml(cat)}</span>`;
       const localVer = getLocalSkillVersion(sk);
       const verBadge = `<span class="ver-badge">v${escapeHtml(localVer)}</span>`;
       li.innerHTML = `
@@ -4863,6 +4961,7 @@
       const nextCat = fm.category || getLocalSkillCategory({ slug });
       const localVer = normalizeVersionClient(fm.version || getLocalSkillVersion({ slug }));
       setLocalSkillCategory(slug, nextCat);
+      setLocalSkillDomain(slug, fm.domain);
       setLocalSkillVersion(slug, localVer);
       if (!state.localSkillBaseVersions[slug]) {
         setLocalSkillBaseVersion(slug, localVer);
@@ -4999,9 +5098,98 @@
     } catch (_) {}
   }
 
-  async function loadHubCategories() {
+  // Top-level Skill Hub grouping above the free-text Tech category (fixed list, server-validated).
+  const HUB_DOMAINS = [
+    { id: "hspice", label: "HSPICE" },
+    { id: "teg", label: "TEG" },
+    { id: "tcad", label: "TCAD" },
+    { id: "common", label: "공통" },
+  ];
+  const DEFAULT_HUB_DOMAIN = "hspice";
+
+  function normalizeDomainClient(raw, fallback = DEFAULT_HUB_DOMAIN) {
+    const key = String(raw || "").toLowerCase().replace(/[^0-9a-z가-힣]+/g, "");
+    const aliases = {
+      hspice: "hspice", spice: "hspice", spicemate: "hspice",
+      teg: "teg", tegmate: "teg",
+      tcad: "tcad", tcadmate: "tcad",
+      common: "common", 공통: "common", general: "common",
+    };
+    return aliases[key] || fallback;
+  }
+
+  function domainLabel(id) {
+    const hit = HUB_DOMAINS.find((d) => d.id === id);
+    return hit ? hit.label : "HSPICE";
+  }
+
+  // Domain to preselect in upload/edit forms: the skill's own, else the active Hub filter, else HSPICE.
+  function initialFormDomain(...candidates) {
+    for (const c of candidates) {
+      if (c && String(c).trim()) return normalizeDomainClient(c);
+    }
+    return state.hubDomainFilter || DEFAULT_HUB_DOMAIN;
+  }
+
+  async function loadHubDomains() {
     try {
-      const res = await fetch("/api/skills/categories");
+      const res = await fetch("/api/skills/domains");
+      const data = await res.json();
+      state.hubDomains = data.items || [];
+      renderHubDomains();
+    } catch (_) {}
+  }
+
+  function renderHubDomains() {
+    const bar = $("hubDomainBar");
+    if (!bar) return;
+    bar.classList.remove("hidden");
+    bar.innerHTML = "";
+
+    const label = document.createElement("span");
+    label.className = "cat-filter-label";
+    label.textContent = "Domain";
+    bar.appendChild(label);
+
+    const counts = {};
+    (state.hubDomains || []).forEach((d) => {
+      counts[d.domain] = d.count;
+    });
+    const total = Object.values(counts).reduce((a, b) => a + Number(b || 0), 0);
+
+    const select = (id) => {
+      state.hubDomainFilter = id;
+      // Tech categories differ per Domain, so a category picked under another Domain no longer applies
+      state.hubCategoryFilter = "";
+      renderHubDomains();
+      loadHubCategories();
+      loadHubSkills();
+    };
+
+    const allBtn = document.createElement("button");
+    allBtn.type = "button";
+    allBtn.className = `cat-pill ${state.hubDomainFilter === "" ? "active" : ""}`;
+    allBtn.innerHTML = `전체 <span class="tag-pill-count">${total}</span>`;
+    allBtn.onclick = () => select("");
+    bar.appendChild(allBtn);
+
+    HUB_DOMAINS.forEach((d) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const active = state.hubDomainFilter === d.id;
+      btn.className = `cat-pill domain-pill ${active ? "active" : ""}`;
+      btn.dataset.domain = d.id;
+      btn.innerHTML = `${escapeHtml(d.label)} <span class="tag-pill-count">${Number(counts[d.id] || 0)}</span>`;
+      btn.onclick = () => select(active ? "" : d.id);
+      bar.appendChild(btn);
+    });
+  }
+
+  async function loadHubCategories() {
+    loadHubDomains();
+    try {
+      const catParams = state.hubDomainFilter ? `?domain=${encodeURIComponent(state.hubDomainFilter)}` : "";
+      const res = await fetch(`/api/skills/categories${catParams}`);
       const data = await res.json();
       state.hubCategories = data.items || [];
       renderHubCategories();
@@ -5133,6 +5321,7 @@
     const q = $("hubSearchInput").value.trim();
     const params = new URLSearchParams({ sort: state.hubSort });
     if (q) params.set("q", q);
+    if (state.hubDomainFilter) params.set("domain", state.hubDomainFilter);
     if (state.hubCategoryFilter) params.set("category", state.hubCategoryFilter);
     if (state.hubTagFilter) params.set("tag", state.hubTagFilter);
     const res = await fetch(`/api/skills?${params.toString()}`, { headers: apiHeaders() });
@@ -5157,7 +5346,10 @@
         .map((t) => `<span class="tag" data-tag="${escapeHtml(t)}">#${escapeHtml(t)}</span>`)
         .join("");
       const catName = sk.category || "Default";
-      const catBadge = `<button type="button" class="cat-badge${catName === "Default" ? " is-default" : ""}" data-cat="${escapeHtml(catName)}" title="카테고리 필터">${escapeHtml(catName)}</button>`;
+      const domId = normalizeDomainClient(sk.domain);
+      const catBadge =
+        `<span class="domain-badge" data-domain="${escapeHtml(domId)}" title="Domain">${escapeHtml(domainLabel(domId))}</span>` +
+        `<button type="button" class="cat-badge${catName === "Default" ? " is-default" : ""}" data-cat="${escapeHtml(catName)}" title="카테고리 필터">${escapeHtml(catName)}</button>`;
       const hubVer = normalizeVersionClient(sk.version || "1.0");
       const verBadge = `<span class="ver-badge">v${escapeHtml(hubVer)}</span>`;
       const useCount = Number(sk.use_count || 0);
@@ -5417,6 +5609,7 @@
             .filter((f) => typeof f.content_b64 === "string")
             .map((f) => ({ path: f.path, content_b64: f.content_b64 }));
           setLocalSkillCategory(targetSlug, full.category || sk.category || "Default");
+          setLocalSkillDomain(targetSlug, full.domain || sk.domain);
           setLocalSkillVersion(targetSlug, finalVer);
           setLocalSkillBaseVersion(targetSlug, finalVer);
           await relay.saveLocalSkill(targetSlug, full.content_md, filesPayload);
@@ -5435,6 +5628,7 @@
           return;
         }
         setLocalSkillCategory(targetSlug, sk.category || "Default");
+        setLocalSkillDomain(targetSlug, sk.domain);
         setLocalSkillVersion(targetSlug, hubVer);
         setLocalSkillBaseVersion(targetSlug, hubVer);
         await relay.saveLocalSkill(targetSlug, sk.content_md);
@@ -5614,7 +5808,7 @@
           workspace_path: getActiveWorkspacePath(),
           user_id: relay.userId,
           knox_id: state.userConfig.knox_id || "",
-          local_skills: relay.localSkills,
+          local_skills: localSkillsPayload(),
           enabled_default_skills: getEnabledDefaultSkillSlugs(),
           mcp_tools: relay.mcpTools,
           harness_connected: relay.connected,
@@ -6008,7 +6202,7 @@
     { urgent = false, force = false, sound = null, wsId = "", sessionId = "", onClick = null, actionLabel = "" } = {}
   ) {
     if (!state.notifyEnabled && !force) return;
-    const shortTitle = String(title || "SPICEmate 알림");
+    const shortTitle = String(title || "DVCmate 알림");
     const shortBody = String(body || "").slice(0, 160);
     const navAction =
       typeof onClick === "function"
@@ -6026,7 +6220,7 @@
     let browserNotified = false;
     if (typeof Notification !== "undefined" && Notification.permission === "granted" && (document.hidden || urgent || force)) {
       try {
-        const n = new Notification(`SPICEmate · ${shortTitle}`, { body: shortBody });
+        const n = new Notification(`DVCmate · ${shortTitle}`, { body: shortBody });
         n.onclick = () => {
           try { window.focus(); } catch (_) {}
           if (navAction) {
@@ -6040,10 +6234,10 @@
 
     // Native Linux desktop toast via local Go agent (works on plain HTTP, other browser tabs, and minimized Firefox!)
     if (!browserNotified && relay.connected && relay.supportsDesktopNotify() && (document.hidden || urgent || force)) {
-      relay.sendDesktopNotify(`SPICEmate · ${shortTitle}`, shortBody, { urgent });
+      relay.sendDesktopNotify(`DVCmate · ${shortTitle}`, shortBody, { urgent });
     }
 
-    // Always show in-page toast so switching tabs (within SPICEmate or returning from another tab) surfaces it cleanly
+    // Always show in-page toast so switching tabs (within DVCmate or returning from another tab) surfaces it cleanly
     showToast(
       `🔔 ${shortTitle}${shortBody ? ` — ${shortBody}` : ""}`,
       false,
@@ -6564,7 +6758,7 @@
     wrap.className = "msg msg-assistant";
     wrap.innerHTML = `
       <div class="msg-meta">
-        <span>SPICEMATE</span>
+        <span>DVCMATE</span>
         <button type="button" class="btn-msg-act copy-msg-btn hidden" title="응답 마크다운 복사">복사</button>
       </div>
       <div class="milestone-wrap"></div>
@@ -8190,7 +8384,7 @@
                 user_id: relay.userId,
                 knox_id: state.userConfig.knox_id || "",
                 model: $("modelSelect") ? $("modelSelect").value : "",
-                local_skills: relay.localSkills,
+                local_skills: localSkillsPayload(),
                 enabled_default_skills: getEnabledDefaultSkillSlugs(),
                 mcp_tools: relay.mcpTools,
                 explicit_skill: activeExplicit,
@@ -8675,6 +8869,7 @@
                       const savedVer = normalizeVersionClient(fm.version || "1.0");
                       if (savedSlug) {
                         setLocalSkillCategory(savedSlug, savedCat);
+                        setLocalSkillDomain(savedSlug, fm.domain);
                         setLocalSkillVersion(savedSlug, savedVer);
                         renderDefaultSkills();
                         renderLocalSkills(relay.localSkills || []);
@@ -9608,6 +9803,7 @@
     $("skSlug").classList.toggle("readonly-input", isHubEdit);
     $("skDesc").value = data.description || "";
     state.editingHubSkillOrigCategory = isHubEdit ? (data.category || "Default") : null;
+    if ($("skDomain")) $("skDomain").value = initialFormDomain(data.domain, parseLocalSkillFrontmatter(data.content_md || "").domain);
     {
       const initCat = data.category || state.hubCategoryFilter || "Default";
       // Non-admins start with an empty category instead of the admin-only Default (unless editing an existing Default skill)
@@ -9764,6 +9960,7 @@
     }
     if (submitBtn) submitBtn.textContent = "Skill Hub에 올리기";
     if ($("hubUploadCategory")) $("hubUploadCategory").value = "";
+    if ($("hubUploadDomain")) $("hubUploadDomain").value = initialFormDomain();
     refreshCategoryDatalist();
     if (!slug || !relay.connected) {
       metaBox.classList.add("hidden");
@@ -9778,6 +9975,7 @@
       const title = fm.title || res.title || localMeta.title || slug;
       const description = fm.description || localMeta.description || `${title} 작업 가이드`;
       const category = fm.category || getLocalSkillCategory({ slug }) || detectActiveTechForExtraction() || "Default";
+      const domain = initialFormDomain(fm.domain);
       const version = normalizeVersionClient(fm.version || getLocalSkillVersion({ slug }));
       const baseVersion = getLocalSkillBaseVersion(slug, version);
       const tags = Array.isArray(fm.tags) ? fm.tags : [];
@@ -9789,6 +9987,7 @@
         title,
         description,
         category,
+        domain,
         version,
         base_version: baseVersion,
         tags,
@@ -9801,6 +10000,7 @@
       matchedHubSkillForUpload = matched;
 
       $("hubUploadTitle").value = matched ? matched.title || title : title;
+      if ($("hubUploadDomain")) $("hubUploadDomain").value = initialFormDomain(matched?.domain, domain);
       {
         const initCat = matched ? matched.category || category : category;
         const keepDefault = Boolean(matched) && isDefaultCategoryClient(matched.category);
@@ -9867,6 +10067,7 @@
     sel.innerHTML = "";
     $("hubUploadTitle").value = "";
     $("hubUploadTags").value = "";
+    if ($("hubUploadDomain")) $("hubUploadDomain").value = initialFormDomain();
     if ($("hubUploadCoAuthors")) {
       $("hubUploadCoAuthors").value = "";
       $("hubUploadCoAuthors").readOnly = false;
@@ -9956,6 +10157,7 @@
       }
     }
     selectedUploadLocalSkill.category = uploadCategoryRaw || "Default";
+    selectedUploadLocalSkill.domain = normalizeDomainClient($("hubUploadDomain")?.value);
     if (!relay.userId) {
       setHubUploadError("Skill Hub 업로드는 로컬 에이전트 연결(OS 계정 확인)이 필요합니다.");
       return;
@@ -9988,6 +10190,7 @@
           title,
           description: selectedUploadLocalSkill.description || `${title} 작업 가이드`,
           category: selectedUploadLocalSkill.category || matchedHubSkillForUpload.category || "Default",
+          domain: selectedUploadLocalSkill.domain,
           base_version: localBaseVer,
           tags,
           content_md: selectedUploadLocalSkill.content_md,
@@ -10034,6 +10237,7 @@
           title,
           description: selectedUploadLocalSkill.description || `${title} 작업 가이드`,
           category: selectedUploadLocalSkill.category || "Default",
+          domain: selectedUploadLocalSkill.domain,
           version: selectedUploadLocalSkill.version || "1.0",
           tags,
           co_authors: coAuthors,
@@ -10070,6 +10274,7 @@
     setLocalSkillVersion(localSlug, finalVer);
     setLocalSkillBaseVersion(localSlug, finalVer);
     setLocalSkillCategory(localSlug, updatedSkill.category || "Default");
+    setLocalSkillDomain(localSlug, updatedSkill.domain);
     if (!relay.connected || !updatedSkill.content_md) return;
     try {
       let b64Files = [];
@@ -10520,6 +10725,7 @@
     const description = $("skDesc").value.trim();
     const categoryRaw = $("skCategory").value.trim();
     const category = categoryRaw || "Default";
+    const domain = normalizeDomainClient($("skDomain")?.value);
     const version = $("skVersion").value.trim();
     const tags = $("skTags").value.split(",").map((s) => s.trim()).filter(Boolean);
     const coAuthors = parseCoAuthorsInput($("skCoAuthors") ? $("skCoAuthors").value : "");
@@ -10552,6 +10758,7 @@
         title,
         description,
         category,
+        domain,
         version: explicitVer,
         base_version: prevVer,
         tags,
@@ -10620,6 +10827,7 @@
           title,
           description,
           category,
+          domain,
           version: normalizeVersionClient(version || "1.0"),
           tags,
           co_authors: coAuthors,
@@ -10648,6 +10856,7 @@
             }
           }
           setLocalSkillCategory(created.slug, created.category || category || "Default");
+          setLocalSkillDomain(created.slug, created.domain || domain);
           setLocalSkillVersion(created.slug, createdVer);
           setLocalSkillBaseVersion(created.slug, createdVer);
           await relay.saveLocalSkill(created.slug, created.content_md, localFilesPayload);
@@ -10669,6 +10878,7 @@
         title,
         description,
         category,
+        domain,
         version: localVer,
         tags,
         author: relay.userId || state.userConfig.knox_id || "local",
@@ -10684,6 +10894,7 @@
       } else {
         try {
           setLocalSkillCategory(safeSlug, category || "Default");
+          setLocalSkillDomain(safeSlug, domain);
           setLocalSkillVersion(safeSlug, localVer);
           setLocalSkillBaseVersion(safeSlug, localVer);
           await relay.saveLocalSkill(safeSlug, fullLocalMd, filesPayload);
@@ -12421,6 +12632,7 @@
     loadWorkspacesState();
     loadTrackedSchedulerJobs();
     loadLocalSkillCategories();
+    loadLocalSkillDomains();
     loadLocalSkillVersions();
     loadLocalSkillBaseVersions();
     const activeWs = getActiveWorkspace();

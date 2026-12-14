@@ -1,4 +1,4 @@
-"""Cross-platform launcher for SPICEmate central FastAPI server (.env aware).
+"""Cross-platform launcher for DVCmate central FastAPI server (.env aware).
 
 Supports:
   python -m server.run             # run uvicorn directly
@@ -89,7 +89,7 @@ def _spawn_server(root_dir: Path, sock: Optional[socket.socket]) -> tuple:
         cmd += ["--fd", str(sock.fileno())]
         env["SPICEMATE_READY_FD"] = str(ready_w)
         pass_fds = (sock.fileno(), ready_w)
-    print(f"[SPICEmate Watchdog] Starting server process: {' '.join(cmd)}", flush=True)
+    print(f"[DVCmate Watchdog] Starting server process: {' '.join(cmd)}", flush=True)
     proc = subprocess.Popen(cmd, cwd=str(root_dir), env=env, pass_fds=pass_fds)
     if sock is not None:
         os.close(ready_w)  # parent keeps only the read end
@@ -123,7 +123,7 @@ def _run_watchdog(root_dir: Path) -> None:
     def _handle_stop(signum, _frame):
         nonlocal stopping
         stopping = True
-        print(f"[SPICEmate Watchdog] Received signal {signum}, stopping server...", flush=True)
+        print(f"[DVCmate Watchdog] Received signal {signum}, stopping server...", flush=True)
         for p in [child, *draining]:
             if p is not None and p.poll() is None:
                 try:
@@ -143,7 +143,7 @@ def _run_watchdog(root_dir: Path) -> None:
     try:
         sock = _open_shared_socket()
     except OSError as exc:
-        print(f"[SPICEmate Watchdog] Could not open the listening socket ({exc}); restart will not be seamless.", flush=True)
+        print(f"[DVCmate Watchdog] Could not open the listening socket ({exc}); restart will not be seamless.", flush=True)
         sock = None
 
     backoff_steps = (3, 10, 30, 60)
@@ -165,10 +165,10 @@ def _run_watchdog(root_dir: Path) -> None:
             if restart_requested:
                 restart_requested = False
                 if sock is None:
-                    print("[SPICEmate Watchdog] Seamless restart needs Linux; restarting the plain way.", flush=True)
+                    print("[DVCmate Watchdog] Seamless restart needs Linux; restarting the plain way.", flush=True)
                     child.terminate()
                     continue
-                print("[SPICEmate Watchdog] Restart requested: starting a new server process...", flush=True)
+                print("[DVCmate Watchdog] Restart requested: starting a new server process...", flush=True)
                 new_child, new_ready = _spawn_server(root_dir, sock)
                 if _wait_ready(new_child, new_ready):
                     old = child
@@ -177,12 +177,12 @@ def _run_watchdog(root_dir: Path) -> None:
                     old.terminate()  # stops accepting; finishes in-flight answers, then exits
                     draining.append(old)
                     print(
-                        f"[SPICEmate Watchdog] New server (PID {child.pid}) is serving. "
+                        f"[DVCmate Watchdog] New server (PID {child.pid}) is serving. "
                         f"Old server (PID {old.pid}) finishes running answers and exits.",
                         flush=True,
                     )
                 else:
-                    print("[SPICEmate Watchdog] New server failed to start; keeping the current one.", flush=True)
+                    print("[DVCmate Watchdog] New server failed to start; keeping the current one.", flush=True)
                     if new_child.poll() is None:
                         new_child.kill()
                     new_child.wait()
@@ -194,7 +194,7 @@ def _run_watchdog(root_dir: Path) -> None:
                 try:
                     p.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    print(f"[SPICEmate Watchdog] Server PID {p.pid} did not exit in 10s, killing...", flush=True)
+                    print(f"[DVCmate Watchdog] Server PID {p.pid} did not exit in 10s, killing...", flush=True)
                     p.kill()
                     p.wait()
             break
@@ -206,7 +206,7 @@ def _run_watchdog(root_dir: Path) -> None:
             rapid_crash_count += 1
         delay = backoff_steps[min(rapid_crash_count, len(backoff_steps) - 1)]
         print(
-            f"[SPICEmate Watchdog] Server exited unexpectedly (rc={rc}, uptime={uptime:.1f}s). "
+            f"[DVCmate Watchdog] Server exited unexpectedly (rc={rc}, uptime={uptime:.1f}s). "
             f"Restarting in {delay}s...",
             flush=True,
         )
@@ -217,7 +217,7 @@ def _run_watchdog(root_dir: Path) -> None:
 
     if sock is not None:
         sock.close()
-    print("[SPICEmate Watchdog] Stopped cleanly.", flush=True)
+    print("[DVCmate Watchdog] Stopped cleanly.", flush=True)
 
 
 def signal_ready() -> None:
@@ -256,10 +256,10 @@ def main() -> None:
     args = sys.argv[1:]
     if "--fd" in args:
         fd = int(args[args.index("--fd") + 1])
-        print(f"[SPICEmate] Starting central server (PID {os.getpid()}) on shared socket :{port}", flush=True)
+        print(f"[DVCmate] Starting central server (PID {os.getpid()}) on shared socket :{port}", flush=True)
         uvicorn.run("server.main:app", fd=fd, **kwargs)
         return
-    print(f"[SPICEmate] Starting central server on http://127.0.0.1:{port} (bind {host}:{port})", flush=True)
+    print(f"[DVCmate] Starting central server on http://127.0.0.1:{port} (bind {host}:{port})", flush=True)
     uvicorn.run("server.main:app", host=host, port=port, **kwargs)
 
 

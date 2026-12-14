@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from server.response_styles import is_response_style_managed_slug
+from server.skill_domains import server_skill_domain
 
 _CATALOG_CACHE_LOCK = threading.Lock()
 # resolved_dir -> {"day": "YYYY-MM-DD", "scanned_at": monotonic, "skills": [...], "categories": [...]}
@@ -171,6 +172,7 @@ def _build_skill_entry(
         "slug": _make_skill_key(category, name),
         "name": name,
         "category": DEFAULT_CATEGORY if default_on else category,
+        "domain": server_skill_domain({"domain": meta.get("domain"), "category": category}),
         "default_enabled": default_on,
         "title": title,
         "description": desc,

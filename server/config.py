@@ -193,7 +193,7 @@ class Settings:
 
     # Storage & server metadata
     app_title: str = field(
-        default_factory=lambda: os.getenv("APP_TITLE", "SPICEmate for DVC/SRAM2")
+        default_factory=lambda: os.getenv("APP_TITLE", "DVCmate")
     )
     db_path: Path = field(
         default_factory=lambda: Path(

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>SPICEmate · opencode / Hermes 연결 안내</title>
+<title>DVCmate · opencode / Hermes 연결 안내</title>
 <style>
   body { margin: 0; background: #f6f5f1; color: #23211d; font: 15px/1.65 -apple-system, "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
   main { max-width: 860px; margin: 0 auto; padding: 32px 22px 64px; }
@@ -24,9 +24,9 @@
 </head>
 <body>
 <main>
-<h1>opencode / Hermes로 SPICEmate 쓰기</h1>
-<p class="sub">opencode나 Hermes 같은 코딩 에이전트가 SPICEmate 웹 채팅 대신 일하게 하는 방법입니다.
-에이전트는 자기 LLM으로 생각하고 자기 도구로 파일을 읽고 명령을 실행하며, SPICEmate에서는 HSPICE 작업 지침, 스킬 자동 선택, Skill Hub, 팀 MCP 도구를 받아 씁니다.</p>
+<h1>opencode / Hermes로 DVCmate 쓰기</h1>
+<p class="sub">opencode나 Hermes 같은 코딩 에이전트가 DVCmate 웹 채팅 대신 일하게 하는 방법입니다.
+에이전트는 자기 LLM으로 생각하고 자기 도구로 파일을 읽고 명령을 실행하며, DVCmate에서는 HSPICE 작업 지침, 스킬 자동 선택, Skill Hub, 팀 MCP 도구를 받아 씁니다.</p>
 
 <h2>1. 처음 한 번만 할 일</h2>
 <ol>
@@ -64,7 +64,7 @@
     args: ["mcp"]</code></pre>
 <h3>지침·스킬 파일 쓰기 (권장)</h3>
 <pre><code>~/.agent-harness/bin/agent-linux-amd64 sync --target hermes</code></pre>
-<p>스킬을 <code>~/.hermes/skills/spicemate/</code> 에, 작업 지침을 <code>~/.hermes/SOUL.md</code> 의 SPICEmate 구역에 씁니다. 기존 SOUL.md 내용은 그대로 둡니다.</p>
+<p>스킬을 <code>~/.hermes/skills/spicemate/</code> 에, 작업 지침을 <code>~/.hermes/SOUL.md</code> 의 DVCmate 구역에 씁니다. 기존 SOUL.md 내용은 그대로 둡니다.</p>
 
 <div class="note">스킬이나 개인 AGENTS.md를 바꿨다면 <code>sync</code>를 다시 실행하세요. MCP 연결 쪽은 에이전트를 새로 시작할 때마다 최신 내용을 받아 옵니다.</div>
 
@@ -91,7 +91,7 @@
 <h2>6. 문제 해결</h2>
 <table>
   <tr><th>메시지</th><th>해결</th></tr>
-  <tr><td>아직 SPICEmate에 등록되지 않았습니다</td><td>브라우저로 웹 화면에 한 번 접속해 KNOX ID를 등록하세요.</td></tr>
+  <tr><td>아직 DVCmate에 등록되지 않았습니다</td><td>브라우저로 웹 화면에 한 번 접속해 KNOX ID를 등록하세요.</td></tr>
   <tr><td>서버 주소를 알 수 없습니다</td><td>명령 뒤에 <code>--server-url __SERVER_URL__</code> 를 붙이세요.</td></tr>
   <tr><td>로컬 에이전트 확인에 실패했습니다</td><td>이 PC의 에이전트 키(<code>~/.agent-harness/agent_key</code>)가 없거나 다릅니다. 에이전트가 다시 시작될 때 OS 계정을 확인하고 새 키를 자동으로 받습니다. 계속되면 서버가 내 홈의 <code>~/.agent-harness/verify/</code> 파일을 읽지 못하는 경우입니다(홈 폴더가 다른 계정에 완전히 닫혀 있음). <code>chmod o+x ~</code> 후 에이전트를 다시 시작하거나 관리자에게 알려 주세요.</td></tr>
   <tr><td>지원하지 않는 서브커맨드 / 도구가 안 보임</td><td>로컬 에이전트가 v1.7.0 미만입니다. 1번의 설치 명령을 다시 실행하세요.</td></tr>

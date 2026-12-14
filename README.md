@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="web/static/logo.svg" width="84" alt="SPICEmate logo" />
+<img src="web/static/logo.svg" width="84" alt="DVCmate logo" />
 
-# SPICEmate
+# DVCmate
 
 **여러분의 HSPICE 노하우를 LLM에게 알려주고, 맘껏 시켜 보세요.**
 
@@ -16,7 +16,7 @@ LLM과 대화하면 내 계정, 내 작업 폴더에서 HSPICE를 실행하고 �
 
 <br/>
 
-<img src="docs/images/chat.png" alt="SPICEmate 채팅 화면: 코너별 inverter delay를 측정해 표로 정리" width="900" />
+<img src="docs/images/chat.png" alt="DVCmate 채팅 화면: 코너별 inverter delay를 측정해 표로 정리" width="900" />
 
 </div>
 

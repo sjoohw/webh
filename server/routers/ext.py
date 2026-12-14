@@ -1,6 +1,6 @@
 """External agent bridge API (/api/ext).
 
-Lets coding agents such as opencode / Hermes use SPICEmate's know-how instead of the web chat:
+Lets coding agents such as opencode / Hermes use DVCmate's know-how instead of the web chat:
 the local Go agent runs as a stdio MCP server (`agent mcp`) and calls these endpoints.
 
 Identity is the OS account only (X-Agent-User, filled in by the local agent from whoami), and the
@@ -17,6 +17,13 @@ from pydantic import BaseModel, Field
 
 from server.agents_md import load_server_agents_md
 from server.db import SkillDB, extract_query_terms, score_text_against_terms
+from server.skill_domains import (
+    allowed_domains,
+    describe_detection,
+    detect_query_domains,
+    domain_allowed,
+    server_skill_domain,
+)
 from server.default_skills import list_default_skills
 from server.response_styles import get_response_style_prompt, should_suppress_default_skill_for_style
 from server.routers.chat import SPICE_HARNESS_RULES, _execute_server_tool
@@ -29,8 +36,8 @@ FIND_SKILLS_LIMIT = 6
 FIND_HUB_LIMIT = 4
 
 NOT_REGISTERED_MSG = (
-    "이 OS 계정({user})은 아직 SPICEmate에 등록되지 않았습니다. "
-    "브라우저로 SPICEmate 웹 화면에 한 번 접속해 KNOX ID를 등록한 뒤 다시 시도하세요."
+    "이 OS 계정({user})은 아직 DVCmate에 등록되지 않았습니다. "
+    "브라우저로 DVCmate 웹 화면에 한 번 접속해 KNOX ID를 등록한 뒤 다시 시도하세요."
 )
 
 
@@ -64,6 +71,7 @@ def _skill_meta(sk: Dict[str, Any]) -> Dict[str, Any]:
         "title": sk.get("title") or sk["slug"],
         "description": sk.get("description") or "",
         "category": sk.get("category") or "Default",
+        "domain": server_skill_domain(sk),
         "default_enabled": bool(sk.get("default_enabled", True)),
         "tags": sk.get("tags") or [],
         "files": [f["path"] for f in (sk.get("files") or []) if isinstance(f, dict) and f.get("path")],
@@ -81,8 +89,8 @@ def _server_skills(settings: Any) -> List[Dict[str, Any]]:
 def build_external_rules(settings: Any, os_user: str) -> str:
     """Same working rules the web chat gives its LLM, worded for an external agent's own tools."""
     lines = [
-        "# SPICEmate 작업 지침 (DVC/SRAM2 HSPICE)",
-        "당신은 SPICEmate(사내 HSPICE Skill Hub)에 연결된 엔지니어링 에이전트입니다.",
+        "# DVCmate 작업 지침 (DVC/SRAM2 HSPICE)",
+        "당신은 DVCmate(사내 HSPICE Skill Hub)에 연결된 엔지니어링 에이전트입니다.",
         f"- 사용자 OS 계정: {os_user}",
         "",
         "## 스킬 활용 (가장 중요)",
@@ -139,6 +147,7 @@ class LocalSkillIn(BaseModel):
     title: Optional[str] = ""
     description: Optional[str] = ""
     tags: Optional[List[str]] = None  # the Go agent sends null when a skill has no tags
+    domain: Optional[str] = ""  # empty = unknown (the Go agent does not send it yet): never filtered out
 
 
 class FindSkillsRequest(BaseModel):
@@ -160,11 +169,15 @@ def ext_find_skills(
     if not terms:
         return {"query": query, "skills": [], "hub": [], "hint": "검색어에서 키워드를 찾지 못했습니다. 핵심 단어로 다시 호출하세요."}
 
+    # Domain-first: guess the request's Domain and keep only that Domain's skills + 공통
+    detected, hits = detect_query_domains(query)
     local_slugs = {(s.slug or "").strip() for s in (payload.local_skills or []) if (s.slug or "").strip()}
     scored: List[Tuple[float, Dict[str, Any]]] = []
     for s in payload.local_skills or []:
         slug = (s.slug or "").strip()
         if not slug:
+            continue
+        if not domain_allowed(s.domain, detected):
             continue
         title, desc = s.title or slug, s.description or ""
         sc, _ = score_text_against_terms(terms, title=title, description=desc, category="", tags=s.tags or [])
@@ -172,6 +185,8 @@ def ext_find_skills(
             scored.append((sc + 0.5, {"slug": slug, "title": title, "description": desc, "source": "local"}))
     for sk in _server_skills(settings):
         if sk["slug"] in local_slugs:
+            continue
+        if not domain_allowed(server_skill_domain(sk), detected):
             continue
         sc, _ = score_text_against_terms(
             terms,
@@ -188,7 +203,12 @@ def ext_find_skills(
     skills = [m for _, m in scored[:FIND_SKILLS_LIMIT]]
 
     try:
-        hub = db.recommend_skills(query, limit=FIND_HUB_LIMIT, exclude_slugs={m["slug"].lower() for m in skills})
+        hub = db.recommend_skills(
+            query,
+            limit=FIND_HUB_LIMIT,
+            exclude_slugs={m["slug"].lower() for m in skills},
+            domains=allowed_domains(detected),
+        )
     except Exception:
         hub = []
     hub_out = [
@@ -196,6 +216,7 @@ def ext_find_skills(
             "skill_id": r["id"],
             "slug": r["slug"],
             "title": r["title"],
+            "domain": r.get("domain", "hspice"),
             "description": r["description"],
             "like_count": r.get("like_count", 0),
             "use_count": r.get("use_count", 0),
@@ -204,6 +225,12 @@ def ext_find_skills(
     ]
     return {
         "query": query,
+        "domains": detected,
+        "domain_note": (
+            f"{describe_detection(detected, hits)} Domain으로 추정해 이 Domain과 공통 스킬만 골랐습니다."
+            if detected
+            else "Domain을 특정할 키워드가 없어 전체 Domain에서 골랐습니다."
+        ),
         "skills": skills,
         "hub": hub_out,
         "hint": "skills는 load_skill(slug)로, hub는 get_hub_skill(skill_id)로 읽으세요. 관련이 약하면 무시해도 됩니다.",

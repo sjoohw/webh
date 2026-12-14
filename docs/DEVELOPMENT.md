@@ -19,6 +19,7 @@
 | **멀티 세션 격리** | 프론트엔드는 전역 `sending` 대신 `state.sessionRuns` (`Map<sessionId, SessionRunState>`) 사용. `v1.6.0+` Go 에이전트는 요청별 `workspace_path`로 무락 병렬 실행, `v1.5.0`은 `relay.js` 뮤텍스로 자동 폴백. |
 | **제품 범위** | DVCmate는 HSPICE · TEG · TCAD 세 Domain의 통합 워크벤치. 이 저장소(webh)는 HSPICE 전문 UI이자 통합 화면이며, TEGmate·TCADmate 전문 UI는 별도 프로젝트로 상단 링크 버튼(`.module-link-btn`, 현재 `disabled`)으로 연결 예정. 채팅 지침과 기본 하네스는 Domain에 맞게 붙임(SPICE 하네스는 HSPICE 요청이거나 Domain 미확정일 때만). |
 | **스킬 Domain** | 값은 `hspice`·`teg`·`tcad`·`common` 4개(`server/db.py`의 `SKILL_DOMAINS`, 별칭은 `normalize_domain`). Hub 스킬은 DB `domain` 열(기본 `hspice`)과 frontmatter `domain:`에 저장. 서버 스킬은 frontmatter `domain:`, 없으면 `Default/`는 `common`, Tech 폴더는 `hspice`. 채팅·`/api/ext/find_skills`는 질문 키워드로 Domain을 추정(`server/skill_domains.py`)해 그 Domain과 `common` 스킬만 후보로 두며, Domain을 모르는(빈 값) 로컬 스킬은 거르지 않음. 키워드를 바꾸면 `tests/test_ext_api.py`의 `TestDomainDetection`도 함께 확인. |
+| **스킬 사용 집계 · LLM 별점** | 요청 하나당 SQLite 한 줄 UPSERT 수준으로 유지. 사용 기록은 일별 합산 테이블에만 쓰고, LLM 별점은 본 대화가 아니라 턴이 끝난 뒤 브라우저가 한가할 때 따로 요청(샘플링·동시 실행 제한). 자세한 내용은 아래 [Skill 사용 집계와 LLM 별점](#skill-사용-집계와-llm-별점). |
 | **버전 동기화 위치** | Web UI 버전 변경 시 `server/config.py`, `web/static/index.html`, `web/static/app.js`, `tests/test_server.py` 4곳을 함께 갱신. |
 
 ---
@@ -45,15 +46,15 @@ webh/
 │   ├── config.py              # .env 로더, WEB_UI_VERSION, 다중 LLM/MCP/Skill Hub/Hop 상한 설정
 │   ├── chat_runs.py           # 사용자별 동시 백그라운드 LLM Run 관리 (F5 새로고침 SSE 재연결)
 │   ├── llm.py                 # OpenAI 호환 SSE 스트리밍 클라이언트 (reasoning_content / tool_calls 지원)
-│   ├── db.py                  # SQLite (WAL + FTS5) Skill Hub 스키마, 버전·Co-Author 마이그레이션
+│   ├── db.py                  # SQLite (WAL + FTS5) Skill Hub 스키마·마이그레이션, 사용 집계, LLM 별점·의견
 │   ├── default_skills.py      # SERVER_SKILLS_DIR (skills/Default/ + Tech 카테고리) 동적 로더
 │   ├── skill_domains.py       # 요청 Domain 추정(HSPICE/TEG/TCAD) · Domain 우선 스킬 거르기
 │   ├── security.py            # 개인 경로·IP·시크릿 자동 마스킹, ZIP 폭탄/경로탈출 검증
 │   ├── prompts/extract_skill.txt  # 대화 -> SKILL.md 추출 프롬프트
 │   └── routers/
-│       ├── chat.py            # /api/chat/* (runs, stream, compact, context, btw), 서버/브라우저/로컬 툴 스키마
+│       ├── chat.py            # /api/chat/* (runs, stream, compact, context, btw, rate_skills), 서버/브라우저/로컬 툴 스키마
 │       ├── ext.py             # /api/ext/* 외부 에이전트(opencode/Hermes)용: 지침 번들, 스킬 자동 선택, 서버 도구
-│       └── skills.py          # /api/skills/* (CRUD, 버전, Co-Author, ZIP 업로드/다운로드, 좋아요, 추출)
+│       └── skills.py          # /api/skills/* (CRUD, 버전, Co-Author, ZIP 업로드/다운로드, 좋아요, 사용 집계, 추출)
 ├── web/static/
 │   ├── index.html             # 단일 페이지 UI 마크업 (좌측 Workspace 트리, 채팅, 우측 파일/Jobs, 모달)
 │   ├── styles.css             # 14종 테마(순수 CSS) 및 컴포넌트 스타일
@@ -71,7 +72,7 @@ webh/
 │   └── scripts/               # install.sh, launcher.sh
 ├── skills/Default/            # 서버 기본 제공 스킬 (large-log-triage.md 등)
 ├── scripts/                   # run_server.sh, run_hspice_mcp.sh.example
-├── tests/test_server.py       # 중앙 서버 통합 테스트
+├── tests/                     # 서버 통합(test_server), 외부 에이전트 API(test_ext_api), 에이전트 키, watchdog 테스트
 └── run_server.csh             # csh/tcsh 환경 실행/백그라운드/중지 스크립트
 ```
 
@@ -89,11 +90,31 @@ webh/
 | **채팅 보조** | `POST /api/chat/context`, `POST /api/chat/compact`, `POST /api/chat/btw` | 토큰 점유율 분석, 대화 요약 압축, 샛길 질문 |
 | **스킬** | `GET/POST /api/skills`, `GET/PUT/DELETE /api/skills/{id}`, `POST /api/skills/{id}/like` | Skill Hub CRUD, Co-Authors, 좋아요. 목록은 `?domain=hspice\|teg\|tcad\|common` 으로 거를 수 있음 |
 | **Domain** | `GET /api/skills/domains`, `GET /api/skills/categories?domain=` | Domain 4개와 스킬 수(고정 순서), Domain별 카테고리 |
-| **사용 집계** | `POST /api/skills/{id}/use` (`{action, actor, channel}`), `GET /api/skills/{id}/usage?days=`, `GET /api/skills/usage/top?days=&action=&actor=` | Hub 스킬 사용을 `skill_use_daily`에 일별 합산(스킬·날짜·action·actor·channel당 한 행, UPSERT). action = `install`(로컬 설치) / `read`(LLM이 Hub 본문 읽기) / `load`(설치본 실제 적용), actor = `user` / `llm`, channel = `web` / `ext`(MCP). `load`는 브라우저가 스킬·actor별 하루 1회만 보냄. Hub 출처는 브라우저 localStorage(`dvcmate_local_skill_hub_ids_v1`)에 slug→Hub id로 기록. 400일 지난 행은 서버 시작 시 삭제. |
-| **LLM 별점** | `POST /api/chat/rate_skills` (`{skill_ids, messages}`), 결과는 `GET /api/skills/{id}/usage`의 `llm_rating` | 본 대화에는 아무것도 붙이지 않음. 턴이 끝나고 브라우저가 한가할 때(다른 채팅 실행 없음, `requestIdleCallback`) 그 턴에 쓴 Hub 스킬(설치본 `load_skill`, `get_hub_skill`, `install_hub_skill`, `/slug`)과 줄인 대화 기록을 보냄. 서버는 먼저 샘플링(평가 `SKILL_RATING_WARMUP`=10건 미만이면 항상, 그 뒤 `SKILL_RATING_SAMPLE_RATE`=0.2, 0이면 끔)하고, 뽑힌 경우만 BackgroundTasks로 도구 없는 LLM 호출 1회(기록 8KB·스킬 본문 1.5KB로 제한, JSON 응답)를 함. 동시 실행은 서버 전체 `SKILL_RATING_MAX_CONCURRENCY`=2, 넘치면 대기 없이 건너뜀. 사용자의 최근 1분 LLM 호출이 RPM 한도 절반 이상이면 건너뜀. 의견은 스킬당 서로 다른 것 20개만 `skill_llm_rating_notes`에 남기고, 같은 의견은 `count`를 올림(평가 LLM이 `same_as`로 지목하거나, 글자 bigram 유사도 0.55 이상이면서 별점 평균 차이 1 이하). 20개를 넘으면 가장 적게 나온 의견부터 지움. 미리보기에 많이 나온 순 Top 3. ★ 배지에 마우스를 올리면 "LLM이 남긴 별점" 안내. |
+| **사용 집계** | `POST /api/skills/{id}/use` (`{action, actor, channel}`), `GET /api/skills/{id}/usage?days=`, `GET /api/skills/usage/top?days=&action=&actor=` | 스킬별 사용 기록(일별 합산)과 기간별 Top. `usage` 응답에 LLM 별점(`llm_rating`)도 포함 |
+| **LLM 별점** | `POST /api/chat/rate_skills` (`{skill_ids, messages, model, knox_id}`) | 턴이 끝난 뒤 브라우저가 보내는 평가 요청. 표본에 뽑히면 백그라운드에서 평가하고 즉시 응답 |
 | **스킬 도구** | `GET /api/skills/defaults`, `POST /api/skills/extract`, `POST /api/skills/parse-md`, `POST /api/skills/parse-zip`, `GET /api/skills/{id}/download` | 서버 스킬 조회, 대화 Skill화, `.md`/`.zip` 파싱 및 다운로드 |
 | **에이전트 키** | `POST /api/agent-key/issue`, `POST /api/agent-key/challenge`, `POST /api/agent-key/verify`, `POST /api/admin/agent-keys/reset` | OS 계정별 키(최대 10개). 키가 없으면 에이전트가 자기 홈 `~/.agent-harness/verify/`(711)에 서버가 준 일회용 이름의 파일을 만들고 경로를 알려 주면, 서버가 **파일 소유자 = whoami**와 내용을 확인하고 발급(관리자 불필요). 서버가 POSIX가 아니면 최초 사용자 신뢰(TOFU). 서버 계정이 사용자 홈을 지나갈 수 있어야(o+x) 함. 키가 있는 계정은 모든 `/api/*` 요청에 `X-Agent-Key` 필수 (`server/agent_keys.py`, `harness/agentkey.go`) |
 | **외부 에이전트** | `GET /api/ext/bundle`, `POST /api/ext/find_skills`, `POST /api/ext/tool`, `GET /help/agents` (= `/api/help`) | opencode/Hermes용 지침·스킬 목록·자동 선택·서버 도구, 사용법 페이지. OS 계정(`X-Agent-User`)이 웹에서 KNOX ID를 1회 등록했어야 함 |
+
+### Skill 사용 집계와 LLM 별점
+
+**사용 집계** (`skill_use_daily`)
+- 스킬·날짜·action·actor·channel 조합마다 한 행을 두고 UPSERT로 횟수만 올립니다. 400일 지난 행은 서버 시작 시 지웁니다.
+- action: `install`(로컬 설치) · `read`(LLM이 `get_hub_skill`로 Hub 본문 읽기) · `load`(설치본을 실제로 적용). actor: `user` · `llm`. channel: `web` · `ext`(MCP).
+- 설치본이 어느 Hub 스킬에서 왔는지는 브라우저 localStorage(`dvcmate_local_skill_hub_ids_v1`, slug → Hub id)에 기억합니다. 그 전에 설치한 스킬은 같은 slug의 Hub 스킬로 봅니다.
+- `load`는 브라우저가 스킬·actor별 하루 1회만 보냅니다. `/use`는 사용자당 분당 60회로 제한합니다.
+- 기존 `skills.use_count`(Hub의 "사용 N", 사용순 정렬)는 모든 action의 합계입니다.
+- MCP 모드(Go 에이전트)에서 로컬 스킬을 읽거나 Hub 스킬을 설치하는 것은 아직 집계하지 않습니다. MCP에서는 `get_hub_skill`만 집계합니다.
+
+**LLM 별점 (1~5)**
+- 본 대화에는 도구나 지침을 붙이지 않습니다. 턴이 끝나면 3초 뒤, 다른 채팅이 돌지 않고 브라우저가 한가할 때(`requestIdleCallback`) 그 턴에 쓴 Hub 스킬과 줄인 대화 기록을 `POST /api/chat/rate_skills`로 보냅니다. 새 요청이 실행 중이면 최대 1분 미루고, 그래도 바쁘면 버립니다.
+- 대상 스킬: 설치본 `load_skill`(SKILL.md 본문), `get_hub_skill`, `install_hub_skill`, 사용자의 `/slug`.
+- 서버는 먼저 표본을 뽑습니다. 평가가 `SKILL_RATING_WARMUP`건 미만이면 항상, 그 뒤로는 `SKILL_RATING_SAMPLE_RATE` 확률입니다. 뽑히지 않으면 LLM 호출 없이 끝납니다.
+- 뽑히면 BackgroundTasks로 도구 없는 LLM 호출을 1번 합니다. 대화 기록은 8KB, 스킬 본문은 1.5KB로 줄이고, 결과는 JSON(`{"ratings":[{"skill_id","stars","reason","same_as"}]}`)으로 받습니다.
+- 건너뛰는 경우: 서버 전체에서 평가가 `SKILL_RATING_MAX_CONCURRENCY`개 돌고 있을 때(대기하지 않음), 그 사용자의 최근 1분 LLM 호출이 RPM 한도의 절반 이상일 때, 사용자당 분당 10회를 넘을 때.
+- 저장: 합계는 `skills.llm_rating_count/sum`, 분포는 `skill_llm_rating_hist`, 의견은 `skill_llm_rating_notes`에 둡니다.
+- 의견은 스킬당 서로 다른 것 20개만 남기고, 같은 의견이 다시 나오면 `count`를 올립니다. 같은 의견으로 보는 경우는 평가 LLM이 기존 의견 번호를 `same_as`로 지목했을 때, 또는 글자 bigram 유사도 0.55 이상이면서 별점 평균 차이가 1 이하일 때입니다. 20개를 넘으면 가장 적게 나온 의견부터 지웁니다.
+- 화면: Hub 카드의 ★ 배지(마우스를 올리면 "LLM이 남긴 별점" 안내), 미리보기의 점수 분포와 많이 나온 순 의견 Top 3. 평가가 5건 이상이면 추천 순위에 조금 반영합니다.
 
 - **SSE 이벤트 종류** (`/api/chat/runs/{run_id}/events`): `status`, `reasoning`, `delta`, `step_end`, `usage`, `server_tool_result`, `tool_calls`, `done`, `error`.
 
@@ -113,7 +134,7 @@ webh/
 
 ## 배포 및 운영 가이드
 
-### 1. Go 로컬 에이전트 정적 바이너리 빌드 (`v1.6.0`)
+### 1. Go 로컬 에이전트 정적 바이너리 빌드
 
 GitHub Actions(`.github/workflows/build-agent.yml`) 또는 Linux 서버에서 직접 빌드해 `harness/agent-linux-amd64`에 배치합니다(Go 1.22+, 외부 모듈 0%):
 
@@ -123,7 +144,7 @@ go test -v ./...
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o agent-linux-amd64 .
 ```
 
-> 빌드 완료 후 `.env`에 `AGENT_VERSION=1.6.0`을 설정하고 서버를 재시작하면 기존 사용자 PC의 로컬 에이전트가 백그라운드에서 자동 업데이트됩니다. (구버전 `v1.5.0` 바이너리에서도 Web UI 멀티 세션은 뮤텍스 폴백으로 정상 호환됩니다.)
+> 빌드 후 `.env`의 `AGENT_VERSION`을 새 버전(`harness/main.go:agentVersion`)으로 바꾸고 서버를 재시작하면, 사용자 PC의 로컬 에이전트가 백그라운드에서 자동 업데이트됩니다.
 
 ### 2. 중앙 서버 `.env` 설정 (커밋 금지)
 
@@ -144,13 +165,14 @@ cp .env.example .env
 | `LLM_DEFAULT_MODEL` | 첫 번째 모델 `id` | 기본 선택 모델 `id` |
 | `LLM_CUSTOM_HEADERS` | `'{"X-Custom-Auth":"{knox_id}"}'` | 커스텀 헤더 (`{knox_id}` 자동 치환) |
 | `LLM_KNOX_ID_HEADER` | 빈 값 또는 헤더명 | 별도 KNOX ID 헤더명 |
-| `AGENT_SCHEME` / `AGENT_VERSION` | `myagent` / `1.5.0` (`1.6.0` 권장) | 로컬 에이전트 URL 스킴 및 자동업데이트 기준 버전 |
+| `AGENT_SCHEME` / `AGENT_VERSION` | `myagent` / `1.7.0` | 로컬 에이전트 URL 스킴 및 자동업데이트 기준 버전 |
 | `MAX_LOCAL_TOOL_HOPS` / `MAX_SERVER_TOOL_HOPS` | `40` / `10` | 턴당 로컬/서버 툴 연속 호출 상한 (최대 500 / 200) |
 | `JOB_MONITOR_FILTERS` | 빈 값 (전체) | 우측 Jobs 패널 모니터링 대상 큐/프로세스 필터 (쉼표·공백 구분) |
 | `LOCAL_ENV_SCRIPT` | 빈 값 (자동 탐색) | 비로그인 로컬 에이전트·Jobs 폴링 시 `source`할 LSF/EDA 환경 스크립트 경로 (예: `/.../profile.lsf`) |
 | `SKILL_HUB_ADMINS` | 빈 값 | Skill Hub 관리자 OS `whoami` 계정명 목록 (쉼표 구분) |
 | `SKILL_ZIP_MAX_BYTES` / `UNCOMPRESSED` / `FILE` / `FILES` | `2MB` / `5MB` / `1MB` / `50` | ZIP 스킬 업로드 용량·개수 제한 |
 | `SKILL_CONTENT_MAX_BYTES` / `MAX_TOTAL` / `MAX_DB_MB` / `UPLOAD_RATE_LIMIT` | `200KB` / `2000` / `500MB` / `10건(600s)` | Skill Hub 오용 방지 및 용량 상한 |
+| `SKILL_RATING_SAMPLE_RATE` / `SKILL_RATING_WARMUP` / `SKILL_RATING_MAX_CONCURRENCY` | `0.2` / `10` / `2` | LLM 별점 표본 비율(0이면 끔), 항상 평가할 초기 건수, 서버 전체 동시 평가 수 |
 | `LOCAL_MCP_SERVERS` | `'[]'` | Go 로컬 에이전트가 사용자 계정으로 `stdio` 실행할 로컬 MCP 목록 |
 
 ### 3. 공용 NFS HSPICE MCP 연동 (`LOCAL_MCP_SERVERS`)
@@ -194,8 +216,8 @@ curl -s http://<중앙서버>:8080/install.sh | bash
 ## 검증 및 테스트
 
 ```bash
-# 1. 중앙 서버 통합 테스트
-python -m unittest discover -s tests -v
+# 1. 중앙 서버 테스트
+python -m pytest -q tests
 
 # 2. 프론트엔드 JS 문법 검사
 node --check web/static/relay.js && node --check web/static/app.js

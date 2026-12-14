@@ -283,6 +283,19 @@ class Settings:
     skill_like_rate_limit: int = field(
         default_factory=lambda: int(os.getenv("SKILL_LIKE_RATE_LIMIT", "30"))
     )
+    # LLM self-rating (1-5) of Hub skills a chat turn used, run in the background after the turn while
+    # the browser is idle: always until a skill has SKILL_RATING_WARMUP ratings, then on
+    # SKILL_RATING_SAMPLE_RATE of turns (0 = off). At most SKILL_RATING_MAX_CONCURRENCY rating calls
+    # run at once server-wide; extra requests are dropped, never queued.
+    skill_rating_sample_rate: float = field(
+        default_factory=lambda: min(1.0, max(0.0, float(os.getenv("SKILL_RATING_SAMPLE_RATE", "0.2") or 0)))
+    )
+    skill_rating_warmup: int = field(
+        default_factory=lambda: max(0, int(os.getenv("SKILL_RATING_WARMUP", "10") or 0))
+    )
+    skill_rating_max_concurrency: int = field(
+        default_factory=lambda: max(1, int(os.getenv("SKILL_RATING_MAX_CONCURRENCY", "2") or 1))
+    )
 
     # Jobs panel filter (comma or space-separated queue/process names; empty = monitor all)
     job_monitor_filters: List[str] = field(

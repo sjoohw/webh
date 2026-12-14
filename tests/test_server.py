@@ -2317,6 +2317,35 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual(used_list[1]["id"], s_conv["id"])
         self.assertEqual(used_list[1]["use_count"], 1)
 
+        # 5b) Per-day breakdown: install/read/load x user/llm x web/ext, one aggregate row per combo
+        u3 = self.client.post(
+            f"/api/skills/{s_snm['id']}/use", json={"action": "load", "actor": "llm"}
+        )
+        self.assertEqual(u3.json()["use_count"], 3)
+        self.client.post(f"/api/skills/{s_snm['id']}/use", json={"action": "load", "actor": "user"})
+        self.client.post(f"/api/skills/{s_snm['id']}/use", json={"action": "bogus", "actor": "x"})  # -> install/user
+        st = self.client.get(f"/api/skills/{s_snm['id']}/usage?days=7").json()
+        self.assertEqual(st["use_count"], 5)
+        self.assertEqual(st["recent"]["total"], 5)
+        self.assertEqual(st["recent"]["by_action"], {"install": 3, "read": 0, "load": 2})
+        self.assertEqual(st["recent"]["by_actor"], {"user": 4, "llm": 1})
+        self.assertEqual(len(st["daily"]), 1)
+        self.assertEqual(st["daily"][0]["count"], 5)
+        conv_st = self.client.get(f"/api/skills/{s_conv['id']}/usage").json()
+        self.assertEqual(conv_st["recent"]["by_action"]["read"], 1)
+        self.assertEqual(conv_st["recent"]["by_actor"]["llm"], 1)
+        with self.app.state.db.connect() as conn:
+            n_rows = conn.execute(
+                "SELECT COUNT(*) FROM skill_use_daily WHERE skill_id = ?", (s_snm["id"],)
+            ).fetchone()[0]
+        self.assertEqual(n_rows, 3)  # install/user, load/llm, load/user — not one row per hit
+        top = self.client.get("/api/skills/usage/top?days=30").json()["items"]
+        self.assertEqual(top[0]["id"], s_snm["id"])
+        self.assertEqual((top[0]["uses"], top[0]["loads"], top[0]["by_llm"]), (5, 2, 1))
+        top_llm_read = self.client.get("/api/skills/usage/top?action=read&actor=llm").json()["items"]
+        self.assertEqual([t["id"] for t in top_llm_read], [s_conv["id"]])
+        self.assertEqual(self.client.get("/api/skills/999999/usage").status_code, 404)
+
         # 6) Similarity / duplicate guard endpoint (POST /api/skills/similar)
         sim_res = self.client.post(
             "/api/skills/similar",
@@ -3273,3 +3302,108 @@ class TestWebHarnessPlatform(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLlmSkillRating(unittest.TestCase):
+    """Background LLM rating (1-5) of the Hub skills a finished turn used; distinct opinions with counts."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg = Settings(db_path=Path(self.tmpdir.name) / "hub.db")
+        self.app = create_app(self.cfg)
+        self.fake_llm = FakeLLMClient()
+        self.app.state.llm = self.fake_llm
+        self.client = TestClient(self.app)
+        self.db = self.app.state.db
+        item = self.db.create_skill(
+            slug="teg-pad-check", title="TEG pad 검사", description="pad 배치 규칙", content_md="# pad 검사 절차",
+            tags=[], author="lee", category="TEG", domain="teg",
+        )
+        self.sid = item["id"] if isinstance(item, dict) else int(item)
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _rate(self, ratings, skill_ids=None):
+        self.fake_llm.scripted_responses = [{"role": "assistant", "content": json.dumps({"ratings": ratings}, ensure_ascii=False)}]
+        return self.client.post(
+            "/api/chat/rate_skills",
+            json={
+                "skill_ids": skill_ids or [self.sid],
+                "messages": [
+                    {"role": "user", "content": "pad 배치 검사해줘"},
+                    {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "load_skill", "arguments": "{\"slug\": \"teg-pad-check\"}"}}]},
+                    {"role": "tool", "content": "{\"content_md\": \"# pad 검사 절차\"}"},
+                    {"role": "assistant", "content": "검사 완료: 위반 2건"},
+                ],
+            },
+        ).json()
+
+    def test_rates_in_background_with_compact_prompt(self):
+        r = self._rate([{"skill_id": self.sid, "stars": 2, "reason": "pad 간격 기준이 구버전이라 수정 필요", "same_as": None}])
+        self.assertEqual(r["queued"], [self.sid])
+        call = self.fake_llm.calls[-1]
+        self.assertIsNone(call["tools"])
+        prompt = call["messages"][1]["content"]
+        self.assertIn(f"skill_id={self.sid}", prompt)
+        self.assertIn("[도구 호출] load_skill", prompt)
+        self.assertIn("검사 완료: 위반 2건", prompt)
+        st = self.client.get(f"/api/skills/{self.sid}/usage").json()["llm_rating"]
+        self.assertEqual((st["count"], st["avg"], st["hist"]["2"]), (1, 2.0, 1))
+        self.assertEqual(st["top"][0]["reason"], "pad 간격 기준이 구버전이라 수정 필요")
+        self.assertEqual(self.client.get(f"/api/skills/{self.sid}").json()["llm_rating_avg"], 2.0)
+        # existing opinions are shown to the rater so it can point at a duplicate
+        self._rate([{"skill_id": self.sid, "stars": 4, "reason": "klayout 스크립트가 바로 동작", "same_as": None}])
+        self.assertIn("pad 간격 기준이 구버전이라 수정 필요", self.fake_llm.calls[-1]["messages"][1]["content"])
+
+    def test_similar_opinions_merge_and_top3_by_count(self):
+        self._rate([{"skill_id": self.sid, "stars": 2, "reason": "pad 간격 기준이 구버전이라 수정 필요"}])
+        self._rate([{"skill_id": self.sid, "stars": 3, "reason": "pad 간격 기준이 구버전이라 일부 수정 필요"}])  # text-similar
+        self._rate([{"skill_id": self.sid, "stars": 5, "reason": "절차대로 바로 성공"}])
+        first = self.db.llm_opinions(self.sid)
+        target = next(o for o in first if o["reason"].startswith("절차대로"))
+        self._rate([{"skill_id": self.sid, "stars": 5, "reason": "문제 없이 그대로 됨", "same_as": target["id"]}])  # rater-marked
+        self._rate([{"skill_id": self.sid, "stars": 5, "reason": "그대로 성공", "same_as": target["id"]}])
+        ops = self.db.llm_opinions(self.sid)
+        self.assertEqual([(o["reason"], o["count"]) for o in ops], [("절차대로 바로 성공", 3), ("pad 간격 기준이 구버전이라 수정 필요", 2)])
+        self.assertEqual(ops[1]["stars"], 2.5)
+        top = self.client.get(f"/api/skills/{self.sid}/usage").json()["llm_rating"]["top"]
+        self.assertEqual(top[0]["count"], 3)
+        self.assertEqual(self.db.llm_rating_counts([self.sid])[self.sid], 5)
+        # similar words, opposite verdict -> kept apart
+        self.db.record_llm_rating(self.sid, 5, "klayout 스크립트가 바로 동작")
+        self.db.record_llm_rating(self.sid, 2, "klayout 스크립트 경로 수정 필요")
+        self.assertEqual(len(self.db.llm_opinions(self.sid)), 4)
+
+    def test_keeps_20_distinct_and_drops_least_repeated(self):
+        self.db.record_llm_rating(self.sid, 4, "자주 나오는 의견")
+        self.db.record_llm_rating(self.sid, 4, "자주 나오는 의견")
+        for i in range(25):
+            distinct = "".join(chr(0xAC00 + (i * 389 + k * 1013) % 11172) for k in range(8))
+            self.db.record_llm_rating(self.sid, 3, distinct)
+        ops = self.db.llm_opinions(self.sid, limit=50)
+        self.assertEqual(len(ops), 20)
+        self.assertEqual(ops[0]["reason"], "자주 나오는 의견")
+
+    def test_skips_without_llm_call(self):
+        n = len(self.fake_llm.calls)
+        self.cfg.skill_rating_sample_rate = 0.0
+        self.assertEqual(self._rate([])["skipped"], "off_or_empty")
+        self.cfg.skill_rating_sample_rate = 1e-9
+        self.cfg.skill_rating_warmup = 0
+        self.assertEqual(self._rate([])["skipped"], "not_sampled")
+        self.cfg.skill_rating_sample_rate = 1.0
+        self.assertEqual(self._rate([], skill_ids=[999999])["skipped"], "not_sampled")  # not a Hub skill
+        import asyncio as _asyncio
+
+        sem = _asyncio.Semaphore(1)
+        sem._value = 0  # all rating slots taken
+        self.app.state.skill_rating_sem = sem
+        self.assertEqual(self._rate([])["skipped"], "busy")
+        self.assertEqual(len(self.fake_llm.calls), n)
+
+    def test_bad_rater_output_is_ignored(self):
+        self.fake_llm.scripted_responses = [{"role": "assistant", "content": "평가 불가"}]
+        self.client.post("/api/chat/rate_skills", json={"skill_ids": [self.sid], "messages": [{"role": "user", "content": "x"}]})
+        self._rate([{"skill_id": 999, "stars": 5, "reason": "다른 스킬"}, {"skill_id": self.sid, "stars": 9, "reason": "범위 밖"}])
+        self.assertEqual(self.db.llm_rating_counts([self.sid])[self.sid], 0)

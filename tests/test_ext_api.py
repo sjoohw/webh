@@ -107,6 +107,19 @@ class TestExtApi(unittest.TestCase):
         r = self.client.post("/api/ext/tool", headers=self.user, json={"name": "run_cmd", "args": {}})
         self.assertEqual(r.status_code, 400)
 
+    def test_hub_read_via_mcp_is_counted_as_ext(self):
+        item = self.app.state.db.create_skill(
+            slug="tcad-mesh", title="TCAD mesh", description="mesh 간격", content_md="body",
+            tags=[], author="lee", category="TCAD", domain="tcad",
+        )
+        sid = item["id"] if isinstance(item, dict) else int(item)
+        r = self.client.post("/api/ext/tool", headers=self.user, json={"name": "get_hub_skill", "args": {"skill_id": sid}})
+        self.assertEqual(r.json()["result"]["use_count"], 1)
+        st = self.client.get(f"/api/skills/{sid}/usage").json()["recent"]
+        self.assertEqual(st["by_channel"], {"web": 0, "ext": 1})
+        self.assertEqual(st["by_action"]["read"], 1)
+        self.assertEqual(st["by_actor"]["llm"], 1)
+
     def test_help_page_has_server_url(self):
         for path in ("/help/agents", "/api/help"):
             r = self.client.get(path)

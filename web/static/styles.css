@@ -8021,3 +8021,70 @@ html, body {
 .skill-domain-bar .skill-domain-chip {
   font-weight: 700;
 }
+
+/* LLM self-rating stars: badge with a hover/focus tooltip saying the stars come from the LLM */
+.llm-star-badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: #b7791f;
+  white-space: nowrap;
+  cursor: help;
+}
+.llm-star-badge small { font-size: 9px; color: var(--ink-muted); font-weight: 500; }
+.llm-star-badge[data-tip]:hover::after,
+.llm-star-badge[data-tip]:focus-visible::after {
+  content: attr(data-tip);
+  position: absolute;
+  /* open to the right of the badge: the Hub list clips anything left of the card */
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 50;
+  width: max-content;
+  max-width: 230px;
+  white-space: normal;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--ink, #222);
+  color: var(--surface, #fff);
+  font-family: var(--sans, inherit);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
+}
+.preview-llm-rating {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  font-size: 12px;
+}
+.preview-llm-rating .llm-rating-head { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.preview-llm-rating .llm-rating-head .llm-star-badge { font-size: 12px; }
+.preview-llm-rating .llm-rating-caption { color: var(--ink-muted); }
+.llm-rating-hist { display: grid; gap: 2px; max-width: 260px; }
+.llm-rating-row { display: grid; grid-template-columns: 26px 1fr 28px; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10px; color: var(--ink-muted); }
+.llm-rating-bar { height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; }
+.llm-rating-bar i { display: block; height: 100%; background: #d69e2e; }
+.llm-rating-notes-title { margin-top: 8px; color: var(--ink-muted); font-size: 11px; }
+.llm-rating-notes { margin: 4px 0 0; padding-left: 16px; }
+.llm-rating-notes li { margin: 2px 0; }
+.llm-rating-count { font-family: var(--mono); font-size: 10px; color: var(--ink-muted); }
+.llm-rating-notes b { color: #b7791f; font-weight: 600; letter-spacing: -1px; margin-right: 4px; }
+/* inside the preview the modal body clips above the panel: open the tooltip downward */
+.preview-llm-rating .llm-star-badge[data-tip]:hover::after,
+.preview-llm-rating .llm-star-badge[data-tip]:focus-visible::after {
+  bottom: auto;
+  top: calc(100% + 6px);
+}

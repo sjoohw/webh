@@ -251,7 +251,9 @@ def ext_tool(
     _require_user(request, x_agent_user)
     if payload.name not in EXT_SERVER_TOOLS:
         raise HTTPException(status_code=400, detail=f"지원하지 않는 도구입니다: {payload.name}")
-    raw = _execute_server_tool(request.app.state.db, request.app.state.settings, payload.name, payload.args)
+    raw = _execute_server_tool(
+        request.app.state.db, request.app.state.settings, payload.name, payload.args, channel="ext"
+    )
     try:
         return {"result": json.loads(raw)}
     except (TypeError, ValueError):

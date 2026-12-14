@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import random
 import re
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -945,6 +947,7 @@ def _build_system_prompt(
     return "\n".join(lines)
 
 
+
 def _parse_tool_args(raw_args: Any) -> Dict[str, Any]:
     if isinstance(raw_args, dict):
         return raw_args
@@ -956,7 +959,11 @@ def _parse_tool_args(raw_args: Any) -> Dict[str, Any]:
 
 
 def _execute_server_tool(
-    db: SkillDB, settings: Settings, name: str, args: Dict[str, Any]
+    db: SkillDB,
+    settings: Settings,
+    name: str,
+    args: Dict[str, Any],
+    channel: str = "web",
 ) -> str:
     if name == "load_skill":
         slug = str(args.get("slug", "")).strip()
@@ -1000,7 +1007,7 @@ def _execute_server_tool(
         if not item:
             return json.dumps({"error": f"skill_id={skill_id} 스킬을 찾을 수 없습니다."}, ensure_ascii=False)
         try:
-            new_use = db.record_skill_use(skill_id)
+            new_use = db.record_skill_use(skill_id, action="read", actor="llm", channel=channel)
             if new_use is not None:
                 item["use_count"] = new_use
         except Exception:
@@ -1090,7 +1097,7 @@ def _partition_tool_calls(
                 )
                 continue
             try:
-                db.record_skill_use(skill_id)
+                db.record_skill_use(skill_id, action="install", actor="llm", channel="web")
             except Exception:
                 pass
             # Forward resolved skill payload (including companion files) to browser so harness saves via skill.save
@@ -1230,6 +1237,184 @@ async def chat_compact(
         "after_tokens": after_tokens,
         "compacted_messages": compacted_messages,
     }
+
+
+# --- Background LLM rating of the Hub skills a turn used ---------------------------------------
+# The browser calls this after a turn has finished and the page is idle, so the user never waits:
+# sampling decides first (no LLM call for most turns), then one small non-streaming LLM call runs as
+# a background task with a compact transcript. Busy server or user near their RPM quota = skipped.
+
+class RateSkillsRequest(BaseModel):
+    skill_ids: List[int] = Field(default_factory=list)
+    messages: List[Dict[str, Any]] = Field(default_factory=list)  # the finished turn, trimmed by the browser
+    model: str = ""
+    knox_id: str = ""
+
+
+RATING_TRANSCRIPT_MAX = 8000
+RATING_SKILL_BODY_MAX = 1500
+
+
+def _clip(text: Any, limit: int) -> str:
+    t = text if isinstance(text, str) else json.dumps(text, ensure_ascii=False)
+    t = t.strip()
+    return t if len(t) <= limit else t[: limit - 20] + " …(생략)… " + t[-10:]
+
+
+def _rating_transcript(messages: List[Dict[str, Any]]) -> str:
+    """Compact view of a turn: request, tool calls with short results, final answer (head+tail kept)."""
+    parts: List[str] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "user":
+            parts.append(f"[사용자 요청] {_clip(m.get('content') or '', 1500)}")
+        elif role == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = (tc or {}).get("function") or {}
+                parts.append(f"[도구 호출] {fn.get('name', '')}({_clip(fn.get('arguments') or '', 200)})")
+            if m.get("content"):
+                parts.append(f"[어시스턴트] {_clip(m.get('content'), 1500)}")
+        elif role == "tool":
+            parts.append(f"[도구 결과] {_clip(m.get('content') or '', 300)}")
+    text = "\n".join(parts)
+    if len(text) > RATING_TRANSCRIPT_MAX:
+        half = RATING_TRANSCRIPT_MAX // 2
+        text = text[:half] + "\n…(중간 생략)…\n" + text[-half:]
+    return text
+
+
+def _rating_prompt(skills: List[Dict[str, Any]], opinions: Dict[int, List[Dict[str, Any]]], transcript: str) -> List[Dict[str, str]]:
+    blocks = []
+    for sk in skills:
+        ops = opinions.get(sk["id"]) or []
+        op_lines = "\n".join(f"  - #{o['id']} ({o['count']}회) {o['reason']}" for o in ops) or "  - (없음)"
+        blocks.append(
+            f"### skill_id={sk['id']} · {sk['title']}\n설명: {sk.get('description', '')}\n"
+            f"본문(앞부분):\n{_clip(sk.get('content_md') or '', RATING_SKILL_BODY_MAX)}\n"
+            f"기존 LLM 의견:\n{op_lines}"
+        )
+    system = (
+        "당신은 사내 Skill Hub 스킬의 품질 평가자입니다. 아래 작업 기록에서 각 스킬이 실제로 얼마나 도움이 됐는지 "
+        "실행 결과를 근거로 냉정하게 1~5점으로 평가하세요.\n"
+        "5=절차대로 해서 그대로 성공, 4=조금 고쳐서 성공, 3=일부만 쓸모 있음, 2=대부분 맞지 않음, 1=관련 없거나 틀림.\n"
+        "reason은 스킬 작성자가 개선에 쓸 수 있는 한 문장(100자 이내)으로, 사용자 경로·이름·수치 같은 개인 작업 정보는 빼세요.\n"
+        "기존 의견과 같은 취지면 그 의견 번호를 same_as에 넣으세요 (새 의견이면 null).\n"
+        "판단할 근거가 없는 스킬은 결과에서 빼세요. 아래 JSON만 출력하세요:\n"
+        '{"ratings":[{"skill_id":1,"stars":4,"reason":"...","same_as":null}]}'
+    )
+    user = "## 평가할 스킬\n" + "\n\n".join(blocks) + "\n\n## 작업 기록\n" + transcript
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def _parse_ratings(content: str) -> List[Dict[str, Any]]:
+    text = str(content or "")
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return []
+    try:
+        data = json.loads(text[start : end + 1])
+    except (TypeError, ValueError):
+        return []
+    items = data.get("ratings") if isinstance(data, dict) else None
+    return items if isinstance(items, list) else []
+
+
+def _rating_semaphore(app: Any, settings: Settings) -> asyncio.Semaphore:
+    sem = getattr(app.state, "skill_rating_sem", None)
+    if sem is None:
+        sem = asyncio.Semaphore(int(getattr(settings, "skill_rating_max_concurrency", 2) or 1))
+        app.state.skill_rating_sem = sem
+    return sem
+
+
+async def _run_skill_rating(
+    app: Any, skill_ids: List[int], messages: List[Dict[str, Any]], model: str, knox_id: str
+) -> None:
+    db: SkillDB = app.state.db
+    llm = app.state.llm
+    settings = app.state.settings
+    sem = _rating_semaphore(app, settings)
+    if sem.locked():
+        return
+    async with sem:
+        skills = [sk for sk in (db.get_skill(i) for i in skill_ids) if sk]
+        if not skills:
+            return
+        opinions = {sk["id"]: db.llm_opinions(sk["id"], limit=LLM_OPINIONS_IN_PROMPT) for sk in skills}
+        prompt = _rating_prompt(skills, opinions, _rating_transcript(messages))
+        try:
+            msg = await asyncio.wait_for(
+                llm.chat_completion(
+                    messages=prompt, tools=None, temperature=0.0,
+                    extra_headers=_user_llm_headers(llm, knox_id), model_id=model,
+                ),
+                timeout=90,
+            )
+        except Exception:  # noqa: BLE001 - a lost rating is fine; never surface it to the user
+            return
+        allowed = {sk["id"] for sk in skills}
+        done: set = set()
+        for it in _parse_ratings((msg or {}).get("content") or ""):
+            try:
+                sid = int(it.get("skill_id"))
+                stars = int(it.get("stars"))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if sid not in allowed or sid in done or not 1 <= stars <= 5:
+                continue
+            same_as = it.get("same_as")
+            try:
+                same_as = int(same_as) if same_as is not None else None
+            except (TypeError, ValueError):
+                same_as = None
+            db.record_llm_rating(sid, stars, str(it.get("reason") or ""), model=model, same_as=same_as)
+            done.add(sid)
+
+
+LLM_OPINIONS_IN_PROMPT = 20
+
+
+@router.post("/rate_skills")
+async def rate_skills(
+    request: Request,
+    payload: RateSkillsRequest,
+    background: BackgroundTasks,
+    x_knox_id: Optional[str] = Header(default=None),
+    x_agent_user: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Sample the Hub skills a finished turn used and, if any were picked, rate them in the background."""
+    settings = request.app.state.settings
+    db: SkillDB = request.app.state.db
+    rate = float(getattr(settings, "skill_rating_sample_rate", 0.2) or 0.0)
+    ids = list(dict.fromkeys(int(i) for i in payload.skill_ids if int(i) > 0))[:5]
+    if rate <= 0 or not ids or not payload.messages:
+        return {"queued": [], "skipped": "off_or_empty"}
+    who = (x_agent_user or payload.knox_id or x_knox_id or "").strip().lower() or "anon"
+    limiter = getattr(request.app.state, "rate_limiter", None)
+    if limiter is not None:
+        ok, _ = limiter.check_and_record(f"skill_rating:{who}", limit=10, window_sec=60)
+        if not ok:
+            return {"queued": [], "skipped": "rate_limited"}
+    counts = db.llm_rating_counts(ids)
+    warmup = int(getattr(settings, "skill_rating_warmup", 10) or 0)
+    picked = [i for i in ids if i in counts and (counts[i] < warmup or random.random() < rate)]
+    if not picked:
+        return {"queued": [], "skipped": "not_sampled"}
+    if _rating_semaphore(request.app, settings).locked():
+        return {"queued": [], "skipped": "busy"}
+    knox_id = (payload.knox_id or x_knox_id or "").strip()
+    llm = request.app.state.llm
+    if hasattr(llm, "rpm_snapshot"):
+        try:
+            snap = llm.rpm_snapshot(knox_id)
+            if snap.get("limit") and snap.get("rpm", 0) >= snap["limit"] * 0.5:
+                return {"queued": [], "skipped": "user_busy"}  # leave the user's LLM quota for real work
+        except Exception:  # noqa: BLE001
+            pass
+    background.add_task(_run_skill_rating, request.app, picked, payload.messages[-80:], payload.model, knox_id)
+    return {"queued": picked}
 
 
 @router.post("/btw")

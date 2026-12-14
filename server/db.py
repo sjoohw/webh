@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS skills (
     like_count        INTEGER NOT NULL DEFAULT 0,
     use_count         INTEGER NOT NULL DEFAULT 0,
     last_used_at      DATETIME DEFAULT NULL,
+    llm_rating_count  INTEGER NOT NULL DEFAULT 0,
+    llm_rating_sum    INTEGER NOT NULL DEFAULT 0,
     created_at        DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at        DATETIME DEFAULT CURRENT_TIMESTAMP
 );
@@ -100,6 +102,41 @@ CREATE TABLE IF NOT EXISTS skill_notifications (
 );
 CREATE INDEX IF NOT EXISTS idx_skill_notif_os ON skill_notifications(recipient_os, read_at);
 CREATE INDEX IF NOT EXISTS idx_skill_notif_knox ON skill_notifications(recipient_knox, read_at);
+
+-- Skill usage, aggregated per day (one row per skill/day/action/actor/channel, UPSERTed):
+-- a usage hit is a single-row write, and the table stays small no matter how often skills run.
+CREATE TABLE IF NOT EXISTS skill_use_daily (
+    skill_id  INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+    day       TEXT NOT NULL,
+    action    TEXT NOT NULL,
+    actor     TEXT NOT NULL,
+    channel   TEXT NOT NULL DEFAULT 'web',
+    count     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (skill_id, day, action, actor, channel)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_skill_use_daily_day ON skill_use_daily(day);
+
+-- LLM self-ratings (1-5) after using a Hub skill: star histogram + up to 20 distinct opinions per
+-- skill (a repeated opinion bumps `count` instead of adding a row)
+CREATE TABLE IF NOT EXISTS skill_llm_rating_hist (
+    skill_id  INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+    stars     INTEGER NOT NULL,
+    count     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (skill_id, stars)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS skill_llm_rating_notes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    skill_id    INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+    stars       INTEGER NOT NULL,
+    reason      TEXT NOT NULL DEFAULT '',
+    model       TEXT NOT NULL DEFAULT '',
+    count       INTEGER NOT NULL DEFAULT 1,
+    stars_sum   INTEGER NOT NULL DEFAULT 0,
+    created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+    last_at     DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_skill_llm_rating_notes ON skill_llm_rating_notes(skill_id, id);
 
 CREATE TABLE IF NOT EXISTS blacklisted_users (
     os_user    TEXT PRIMARY KEY COLLATE NOCASE,
@@ -509,6 +546,8 @@ class SkillDB:
                 "DELETE FROM skill_notifications WHERE recipient_os = '' "
                 "OR (read_at IS NOT NULL AND read_at < datetime('now', '-90 days'))"
             )
+            # Usage stats older than ~13 months are not shown anywhere; keep the table bounded
+            conn.execute("DELETE FROM skill_use_daily WHERE day < date('now', 'localtime', '-400 days')")
             # Auto-migrate older SQLite DBs cleanly
             skill_cols = {r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()}
             for col_name, col_def in (
@@ -522,9 +561,20 @@ class SkillDB:
                 ("security_warnings", "TEXT NOT NULL DEFAULT '[]'"),
                 ("use_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("last_used_at", "DATETIME DEFAULT NULL"),
+                ("llm_rating_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("llm_rating_sum", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in skill_cols:
                     conn.execute(f"ALTER TABLE skills ADD COLUMN {col_name} {col_def}")
+
+            note_cols = {r["name"] for r in conn.execute("PRAGMA table_info(skill_llm_rating_notes)").fetchall()}
+            for col_name, col_def in (
+                ("count", "INTEGER NOT NULL DEFAULT 1"),
+                ("stars_sum", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_at", "DATETIME DEFAULT NULL"),
+            ):
+                if col_name not in note_cols:
+                    conn.execute(f"ALTER TABLE skill_llm_rating_notes ADD COLUMN {col_name} {col_def}")
 
             like_cols = {r["name"] for r in conn.execute("PRAGMA table_info(skill_likes)").fetchall()}
             for col_name, col_def in (
@@ -577,6 +627,12 @@ class SkillDB:
             pass
         return []
 
+    @staticmethod
+    def _llm_rating_fields(row: sqlite3.Row, keys: Any) -> Dict[str, Any]:
+        n = int(row["llm_rating_count"] or 0) if "llm_rating_count" in keys else 0
+        total = int(row["llm_rating_sum"] or 0) if "llm_rating_sum" in keys else 0
+        return {"llm_rating_count": n, "llm_rating_avg": round(total / n, 2) if n else None}
+
     @classmethod
     def _row_to_dict(cls, row: sqlite3.Row, liked_ids: Optional[set] = None) -> Dict[str, Any]:
         tags = cls._parse_tags(row["tags"])
@@ -604,6 +660,7 @@ class SkillDB:
             "like_count": row["like_count"],
             "use_count": int(row["use_count"] or 0) if "use_count" in keys else 0,
             "last_used_at": row["last_used_at"] if "last_used_at" in keys else None,
+            **cls._llm_rating_fields(row, keys),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -1211,8 +1268,23 @@ class SkillDB:
         )
         return ranked[: max(1, int(limit))]
 
-    def record_skill_use(self, skill_id: int) -> Optional[int]:
-        """Increment use_count and touch last_used_at when a Hub skill is actually loaded or installed."""
+    USE_ACTIONS = ("install", "read", "load")
+    USE_ACTORS = ("user", "llm")
+    USE_CHANNELS = ("web", "ext")
+
+    def record_skill_use(
+        self, skill_id: int, action: str = "install", actor: str = "user", channel: str = "web"
+    ) -> Optional[int]:
+        """Count one use of a Hub skill.
+
+        action: install (copied to a local PC) | read (LLM read the Hub body) | load (an installed
+        copy was actually applied). actor: user | llm. channel: web | ext (MCP agent).
+        Bumps the skills.use_count total (used for ranking) and the per-day aggregate row in the
+        same transaction: two single-row writes, no per-event rows.
+        """
+        action = action if action in self.USE_ACTIONS else "install"
+        actor = actor if actor in self.USE_ACTORS else "user"
+        channel = channel if channel in self.USE_CHANNELS else "web"
         with self.connect(immediate=True) as conn:
             cur = conn.execute(
                 """
@@ -1225,8 +1297,241 @@ class SkillDB:
             )
             if cur.rowcount <= 0:
                 return None
+            conn.execute(
+                """
+                INSERT INTO skill_use_daily (skill_id, day, action, actor, channel, count)
+                VALUES (?, date('now', 'localtime'), ?, ?, ?, 1)
+                ON CONFLICT(skill_id, day, action, actor, channel) DO UPDATE SET count = count + 1
+                """,
+                (skill_id, action, actor, channel),
+            )
             row = conn.execute("SELECT use_count FROM skills WHERE id = ?", (skill_id,)).fetchone()
             return int(row["use_count"]) if row else None
+
+    LLM_RATING_NOTES_KEEP = 20
+    LLM_OPINION_SIMILAR = 0.55
+
+    @staticmethod
+    def _opinion_grams(text: str) -> frozenset:
+        """Character bigrams of an opinion with spaces/punctuation removed (works for Korean too)."""
+        t = re.sub(r"[^0-9a-z가-힣]+", "", str(text or "").lower())
+        if len(t) < 2:
+            return frozenset([t]) if t else frozenset()
+        return frozenset(t[i : i + 2] for i in range(len(t) - 1))
+
+    @classmethod
+    def opinion_similarity(cls, a: str, b: str) -> float:
+        ga, gb = cls._opinion_grams(a), cls._opinion_grams(b)
+        if not ga or not gb:
+            return 0.0
+        return 2.0 * len(ga & gb) / (len(ga) + len(gb))
+
+    def llm_opinions(self, skill_id: int, limit: int = 20) -> List[Dict[str, Any]]:
+        """Distinct LLM opinions of a skill, most repeated first."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, stars, reason, count, stars_sum, COALESCE(last_at, created_at) AS last_at "
+                "FROM skill_llm_rating_notes WHERE skill_id = ? AND reason != '' "
+                "ORDER BY count DESC, last_at DESC, id DESC LIMIT ?",
+                (skill_id, max(1, int(limit))),
+            ).fetchall()
+        out = []
+        for r in rows:
+            n = int(r["count"] or 1)
+            total = int(r["stars_sum"] or 0) or int(r["stars"]) * n
+            out.append({"id": int(r["id"]), "reason": r["reason"], "count": n, "stars": round(total / n, 1), "last_at": r["last_at"]})
+        return out
+
+    def record_llm_rating(
+        self, skill_id: int, stars: int, reason: str = "", model: str = "", same_as: Optional[int] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Store one LLM self-rating (1-5) of a Hub skill.
+
+        Totals and the star histogram always move. The reason is merged into an existing opinion
+        when the rater named it (`same_as`) or the text is similar enough with a star average within 1
+        point; otherwise it becomes a new
+        opinion, and past LLM_RATING_NOTES_KEEP opinions the least repeated (then oldest) is dropped.
+        At most 20 short rows are compared per rating, so this stays a few cheap single-row writes.
+        """
+        stars = max(1, min(5, int(stars)))
+        reason = re.sub(r"\s+", " ", str(reason or "")).strip()[:300]
+        with self.connect(immediate=True) as conn:
+            cur = conn.execute(
+                "UPDATE skills SET llm_rating_count = COALESCE(llm_rating_count, 0) + 1, "
+                "llm_rating_sum = COALESCE(llm_rating_sum, 0) + ? WHERE id = ?",
+                (stars, skill_id),
+            )
+            if cur.rowcount <= 0:
+                return None
+            conn.execute(
+                "INSERT INTO skill_llm_rating_hist (skill_id, stars, count) VALUES (?, ?, 1) "
+                "ON CONFLICT(skill_id, stars) DO UPDATE SET count = count + 1",
+                (skill_id, stars),
+            )
+            merged_id: Optional[int] = None
+            if reason:
+                notes = conn.execute(
+                    "SELECT id, reason, stars, count, stars_sum FROM skill_llm_rating_notes WHERE skill_id = ?",
+                    (skill_id,),
+                ).fetchall()
+                ids = {int(n["id"]) for n in notes}
+                if same_as is not None and int(same_as) in ids:
+                    merged_id = int(same_as)
+                else:
+                    best, best_id = 0.0, None
+                    for n in notes:
+                        # similar wording with an opposite verdict ("works" vs "needs fixing") stays apart
+                        cnt = int(n["count"] or 1)
+                        avg = (int(n["stars_sum"] or 0) or int(n["stars"]) * cnt) / cnt
+                        if abs(avg - stars) > 1.0:
+                            continue
+                        sim = self.opinion_similarity(reason, n["reason"])
+                        if sim > best:
+                            best, best_id = sim, int(n["id"])
+                    if best_id is not None and best >= self.LLM_OPINION_SIMILAR:
+                        merged_id = best_id
+                if merged_id is not None:
+                    conn.execute(
+                        "UPDATE skill_llm_rating_notes SET count = count + 1, "
+                        "stars_sum = (CASE WHEN stars_sum > 0 THEN stars_sum ELSE stars * count END) + ?, "
+                        "last_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (stars, merged_id),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO skill_llm_rating_notes (skill_id, stars, reason, model, count, stars_sum, last_at) "
+                        "VALUES (?, ?, ?, ?, 1, ?, CURRENT_TIMESTAMP)",
+                        (skill_id, stars, reason, str(model or "")[:80], stars),
+                    )
+                    conn.execute(
+                        "DELETE FROM skill_llm_rating_notes WHERE skill_id = ? AND id NOT IN ("
+                        "SELECT id FROM skill_llm_rating_notes WHERE skill_id = ? "
+                        "ORDER BY count DESC, COALESCE(last_at, created_at) DESC, id DESC LIMIT ?)",
+                        (skill_id, skill_id, self.LLM_RATING_NOTES_KEEP),
+                    )
+            row = conn.execute(
+                "SELECT llm_rating_count, llm_rating_sum FROM skills WHERE id = ?", (skill_id,)
+            ).fetchone()
+        n = int(row["llm_rating_count"] or 0)
+        return {
+            "skill_id": skill_id,
+            "count": n,
+            "avg": round(int(row["llm_rating_sum"] or 0) / n, 2) if n else None,
+            "merged_into": merged_id,
+        }
+
+    def llm_rating_counts(self, skill_ids: List[int]) -> Dict[int, int]:
+        """How many LLM ratings each skill already has (drives rating sampling)."""
+        ids = [int(i) for i in skill_ids if i]
+        if not ids:
+            return {}
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT id, COALESCE(llm_rating_count, 0) AS n FROM skills WHERE id IN ({','.join('?' * len(ids))})",
+                ids,
+            ).fetchall()
+        return {int(r["id"]): int(r["n"]) for r in rows}
+
+    def llm_rating_stats(self, skill_id: int, top: int = 3) -> Dict[str, Any]:
+        with self.connect() as conn:
+            head = conn.execute(
+                "SELECT COALESCE(llm_rating_count, 0) AS n, COALESCE(llm_rating_sum, 0) AS t FROM skills WHERE id = ?",
+                (skill_id,),
+            ).fetchone()
+            hist_rows = conn.execute(
+                "SELECT stars, count FROM skill_llm_rating_hist WHERE skill_id = ?", (skill_id,)
+            ).fetchall()
+        n = int(head["n"]) if head else 0
+        hist = {str(k): 0 for k in range(1, 6)}
+        for r in hist_rows:
+            hist[str(int(r["stars"]))] = int(r["count"])
+        return {
+            "count": n,
+            "avg": round(int(head["t"]) / n, 2) if n else None,
+            "hist": hist,
+            "top": self.llm_opinions(skill_id, limit=top),
+        }
+
+    @staticmethod
+    def _empty_usage() -> Dict[str, Any]:
+        return {
+            "total": 0,
+            "by_action": {a: 0 for a in SkillDB.USE_ACTIONS},
+            "by_actor": {a: 0 for a in SkillDB.USE_ACTORS},
+            "by_channel": {c: 0 for c in SkillDB.USE_CHANNELS},
+        }
+
+    def skill_usage_stats(self, skill_id: int, days: int = 30) -> Optional[Dict[str, Any]]:
+        """Usage breakdown of one skill: all tracked time and the last `days` days, plus a daily series."""
+        days = max(1, min(int(days or 30), 400))
+        with self.connect() as conn:
+            head = conn.execute(
+                "SELECT COALESCE(use_count, 0) AS use_count, last_used_at FROM skills WHERE id = ?", (skill_id,)
+            ).fetchone()
+            if not head:
+                return None
+            rows = conn.execute(
+                "SELECT day, action, actor, channel, count FROM skill_use_daily WHERE skill_id = ?",
+                (skill_id,),
+            ).fetchall()
+            cutoff = conn.execute("SELECT date('now', 'localtime', ?) AS d", (f"-{days - 1} days",)).fetchone()["d"]
+        tracked = self._empty_usage()
+        recent = self._empty_usage()
+        series: Dict[str, int] = {}
+        for r in rows:
+            n = int(r["count"] or 0)
+            buckets = [tracked] + ([recent] if r["day"] >= cutoff else [])
+            for b in buckets:
+                b["total"] += n
+                b["by_action"][r["action"]] = b["by_action"].get(r["action"], 0) + n
+                b["by_actor"][r["actor"]] = b["by_actor"].get(r["actor"], 0) + n
+                b["by_channel"][r["channel"]] = b["by_channel"].get(r["channel"], 0) + n
+            if r["day"] >= cutoff:
+                series[r["day"]] = series.get(r["day"], 0) + n
+        return {
+            "skill_id": skill_id,
+            "use_count": int(head["use_count"]),
+            "last_used_at": head["last_used_at"],
+            "days": days,
+            "tracked": tracked,
+            "recent": recent,
+            "daily": [{"day": d, "count": series[d]} for d in sorted(series)],
+            "llm_rating": self.llm_rating_stats(skill_id),
+        }
+
+    def top_used_skills(
+        self, days: int = 30, limit: int = 20, action: Optional[str] = None, actor: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Most-used Hub skills over the last `days` days (from the daily aggregate)."""
+        days = max(1, min(int(days or 30), 400))
+        limit = max(1, min(int(limit or 20), 100))
+        where = ["u.day >= date('now', 'localtime', ?)"]
+        params: List[Any] = [f"-{days - 1} days"]
+        if action in self.USE_ACTIONS:
+            where.append("u.action = ?")
+            params.append(action)
+        if actor in self.USE_ACTORS:
+            where.append("u.actor = ?")
+            params.append(actor)
+        sql = f"""
+            SELECT s.id, s.slug, s.title, s.category, s.domain, s.author,
+                   SUM(u.count) AS uses,
+                   SUM(CASE WHEN u.action = 'install' THEN u.count ELSE 0 END) AS installs,
+                   SUM(CASE WHEN u.action = 'read' THEN u.count ELSE 0 END) AS reads,
+                   SUM(CASE WHEN u.action = 'load' THEN u.count ELSE 0 END) AS loads,
+                   SUM(CASE WHEN u.actor = 'llm' THEN u.count ELSE 0 END) AS by_llm,
+                   SUM(CASE WHEN u.actor = 'user' THEN u.count ELSE 0 END) AS by_user,
+                   MAX(u.day) AS last_day
+            FROM skill_use_daily u JOIN skills s ON s.id = u.skill_id
+            WHERE {' AND '.join(where)}
+            GROUP BY s.id
+            ORDER BY uses DESC, s.id DESC
+            LIMIT ?
+        """
+        params.append(limit)
+        with self.connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [{k: r[k] for k in r.keys()} for r in rows]
 
     @staticmethod
     def _profile_terms(title: str, description: str, tags: Any) -> frozenset:
@@ -1461,6 +1766,9 @@ class SkillDB:
                 continue
             # Modest quality boost (only for actually matched skills)
             quality_boost = min(int(item.get("like_count") or 0), 20) * 0.08 + min(int(item.get("use_count") or 0), 50) * 0.04
+            # LLM ratings nudge the order only once there are enough of them (avg 3 = neutral)
+            if int(item.get("llm_rating_count") or 0) >= 5 and item.get("llm_rating_avg") is not None:
+                quality_boost += (float(item["llm_rating_avg"]) - 3.0) * 0.15
             cat_boost = 1.2 if (pref_cat and pref_cat != "default" and item["category"].lower() == pref_cat) else 0.0
             total_score = round(text_score + quality_boost + cat_boost, 2)
             scored.append(

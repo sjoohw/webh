@@ -575,6 +575,20 @@ def get_skill_domains(request: Request) -> Dict[str, Any]:
     return {"items": db.list_domains(), "domains": list(SKILL_DOMAINS)}
 
 
+@router.get("/usage/top")
+def get_top_used_skills(
+    request: Request,
+    days: int = Query(default=30, ge=1, le=400),
+    limit: int = Query(default=20, ge=1, le=100),
+    action: Optional[str] = Query(default=None, description="install | read | load"),
+    actor: Optional[str] = Query(default=None, description="user | llm"),
+) -> Dict[str, Any]:
+    """Most-used Hub skills in the last `days` days, with install/read/load and user/LLM breakdown."""
+    db = _get_db(request)
+    items = db.top_used_skills(days=days, limit=limit, action=action, actor=actor)
+    return {"days": days, "items": items, "count": len(items)}
+
+
 @router.post("/similar")
 def find_similar_skills(
     request: Request,
@@ -1351,17 +1365,53 @@ def get_related_skills(
     return {"items": items, "count": len(items)}
 
 
+class SkillUseIn(BaseModel):
+    action: str = "install"  # install | read | load
+    actor: str = "user"  # user | llm
+    channel: str = "web"  # web | ext
+
+
 @router.post("/{skill_id}/use")
 def record_skill_use(
     request: Request,
     skill_id: int,
+    payload: Optional[SkillUseIn] = None,
+    x_agent_user: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    """Record a skill load/install usage event for usage-weighted ranking."""
+    """Count one use of a Hub skill (aggregated per day; see SkillDB.record_skill_use).
+
+    Clients already send at most one `load` per skill per day; the per-user limit below only stops
+    a runaway client from inflating counts.
+    """
+    body = payload or SkillUseIn()
+    limiter = _get_limiter(request)
+    who = (x_agent_user or "").strip().lower() or (request.client.host if request.client else "anon")
+    ok, retry = limiter.check_and_record(f"use:{who}", limit=60, window_sec=60)
+    if not ok:
+        raise HTTPException(
+            status_code=429,
+            detail=f"사용 기록 요청이 너무 많습니다. {retry}초 후 다시 시도해 주세요.",
+            headers={"Retry-After": str(retry)},
+        )
     db = _get_db(request)
-    new_count = db.record_skill_use(skill_id)
+    new_count = db.record_skill_use(skill_id, action=body.action, actor=body.actor, channel=body.channel)
     if new_count is None:
         raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
     return {"skill_id": skill_id, "use_count": new_count}
+
+
+@router.get("/{skill_id}/usage")
+def get_skill_usage(
+    request: Request,
+    skill_id: int,
+    days: int = Query(default=30, ge=1, le=400),
+) -> Dict[str, Any]:
+    """Usage breakdown of one Hub skill: install / read / load, user vs LLM, web vs MCP, per day."""
+    db = _get_db(request)
+    stats = db.skill_usage_stats(skill_id, days=days)
+    if stats is None:
+        raise HTTPException(status_code=404, detail="스킬을 찾을 수 없습니다.")
+    return stats
 
 
 @router.post("/{skill_id}/like")

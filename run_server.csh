@@ -14,6 +14,12 @@ set SCRIPT_DIR = `dirname "$0"`
 set ROOT_DIR = `(cd "$SCRIPT_DIR" && pwd)`
 cd "$ROOT_DIR"
 
+# Use the external kill binary, never the csh/tcsh builtin: the builtin treats "No such process"
+# (a stale server.pid after a crash) as a shell error and silently ends the whole script, even
+# with >& /dev/null, so the server never starts. The external binary just returns a non-zero status.
+set KILL = "/bin/kill"
+if ( ! -x "$KILL" && -x /usr/bin/kill ) set KILL = "/usr/bin/kill"
+
 set MODE = "fg"
 if ( $#argv > 0 ) then
     set MODE = "$argv[1]"
@@ -23,12 +29,12 @@ if ( "$MODE" == "stop" ) then
     if ( -f "$ROOT_DIR/server.pid" ) then
         set PID = `cat "$ROOT_DIR/server.pid"`
         if ( "$PID" != "" ) then
-            kill "$PID" >& /dev/null
+            "$KILL" "$PID" >& /dev/null
             if ( $status == 0 ) then
                 echo "[SPICEmate] Stopping server/watchdog (PID $PID)..."
                 set W = 0
                 while ( $W < 10 )
-                    kill -0 "$PID" >& /dev/null
+                    "$KILL" -0 "$PID" >& /dev/null
                     if ( $status != 0 ) break
                     sleep 1
                     @ W = $W + 1
@@ -49,9 +55,9 @@ if ( "$MODE" == "restart" ) then
     if ( -f "$ROOT_DIR/server.pid" ) then
         set PID = `cat "$ROOT_DIR/server.pid"`
         if ( "$PID" != "" ) then
-            kill -0 "$PID" >& /dev/null
+            "$KILL" -0 "$PID" >& /dev/null
             if ( $status == 0 ) then
-                kill -HUP "$PID"
+                "$KILL" -HUP "$PID"
                 echo "[SPICEmate] Restart requested (watchdog PID $PID)."
                 echo "[SPICEmate] A new server takes over within ~10s; answers already running finish on the old one."
                 echo "[SPICEmate] Progress: tail -f $ROOT_DIR/server.log"
@@ -113,7 +119,7 @@ echo "[SPICEmate] Using Python: $PY_CMD"
 if ( -f "$ROOT_DIR/server.pid" ) then
     set OLD_PID = `cat "$ROOT_DIR/server.pid"`
     if ( "$OLD_PID" != "" ) then
-        kill -0 "$OLD_PID" >& /dev/null
+        "$KILL" -0 "$OLD_PID" >& /dev/null
         if ( $status == 0 ) then
             echo "[SPICEmate] Already running (PID $OLD_PID). Run './run_server.csh stop' first."
             exit 0

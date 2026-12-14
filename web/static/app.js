@@ -20,6 +20,8 @@
   const STORAGE_HSPICE_AUTO_PRUNE = "spicemate_hspice_auto_prune_v1";
   const STORAGE_LOCAL_SKILL_CATS = "spicemate_local_skill_cats_v1";
   const STORAGE_LOCAL_SKILL_DOMAINS = "dvcmate_local_skill_domains_v1";
+  const STORAGE_LOCAL_SKILL_HUB_IDS = "dvcmate_local_skill_hub_ids_v1";
+  const STORAGE_SKILL_USE_SENT = "dvcmate_skill_use_sent_v1";
   const STORAGE_LOCAL_SKILL_VERS = "spicemate_local_skill_vers_v1";
   const STORAGE_LOCAL_SKILL_BASE_VERS = "spicemate_local_skill_base_vers_v1";
   const STORAGE_THOUGHT_MODE = "spicemate_thought_mode_v1";
@@ -77,6 +79,7 @@
     hubTagFilter: "",
     localSkillCategories: {},
     localSkillDomains: {},
+    localSkillHubIds: {},
     localSkillVersions: {},
     localSkillBaseVersions: {},
     editingHubSkillId: null,
@@ -4393,6 +4396,103 @@
   }
 
   // Local skills sent with each chat turn, with their Domain so the server can route Domain-first
+  // /slug invocation of an installed Hub skill (server default skills are not Hub skills)
+  function explicitHubIdForTurn(explicit) {
+    const slug = explicit && explicit.slug;
+    if (!slug || !relay.connected) return 0;
+    const isLocal = (relay.localSkills || []).some((s) => s && s.slug === slug);
+    return isLocal ? getLocalSkillHubId(slug) : 0;
+  }
+
+  // "★ 4.2 (37)" badge; hovering shows that the stars come from the LLM, not from people
+  function llmStarBadgeHtml(sk) {
+    const n = Number(sk && sk.llm_rating_count) || 0;
+    const avg = Number(sk && sk.llm_rating_avg);
+    if (!n || !Number.isFinite(avg)) return "";
+    const tip = `LLM이 남긴 별점입니다 · 평균 ${avg.toFixed(1)}점 / ${n}건 (LLM이 스킬을 쓴 뒤 스스로 평가)`;
+    return `<span class="llm-star-badge" data-tip="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}" tabindex="0">★ ${avg.toFixed(1)}<small>(${n})</small></span>`;
+  }
+
+  // Hub skills a finished turn used: installed copies read with load_skill (main SKILL.md),
+  // Hub bodies read with get_hub_skill, LLM installs, and the user's /slug
+  function collectTurnHubSkillIds(turnMessages, explicit) {
+    const ids = new Set();
+    const localSlugs = new Set((relay.localSkills || []).map((s) => s && s.slug).filter(Boolean));
+    for (const m of turnMessages) {
+      if (!m || m.role !== "assistant" || !Array.isArray(m.tool_calls)) continue;
+      for (const tc of m.tool_calls) {
+        const name = tc?.function?.name || "";
+        let args = {};
+        try {
+          args = JSON.parse(tc?.function?.arguments || "{}") || {};
+        } catch (_) {}
+        if (name === "load_skill" && !args.path && localSlugs.has(args.slug)) {
+          const id = getLocalSkillHubId(args.slug);
+          if (id) ids.add(id);
+        } else if ((name === "get_hub_skill" || name === "install_hub_skill") && Number(args.skill_id) > 0) {
+          ids.add(Number(args.skill_id));
+        }
+      }
+    }
+    const exId = explicitHubIdForTurn(explicit);
+    if (exId) ids.add(exId);
+    return [...ids].slice(0, 5);
+  }
+
+  // Ask the server to rate the Hub skills this turn used — after the turn, once the page is idle and
+  // no chat is running, so the user never waits for it. The server samples and may do nothing.
+  function scheduleSkillRating(sessionMessages, explicit) {
+    try {
+      let start = -1;
+      for (let i = sessionMessages.length - 1; i >= 0; i--) {
+        const m = sessionMessages[i];
+        if (m && m.role === "user" && typeof m.content === "string" && !m.content.startsWith("[시스템 안내")) {
+          start = i;
+          break;
+        }
+      }
+      if (start < 0) return;
+      const turn = sessionMessages.slice(start);
+      const skillIds = collectTurnHubSkillIds(turn, explicit);
+      if (!skillIds.length) return;
+      // Small upload: tool results and long texts are cut here, the server trims further
+      const cut = (v, n) => {
+        const t = typeof v === "string" ? v : JSON.stringify(v ?? "");
+        return t.length > n ? `${t.slice(0, n)}…` : t;
+      };
+      const messages = turn.slice(-80).map((m) => {
+        const out = { role: m.role, content: cut(m.content || "", m.role === "tool" ? 400 : 2000) };
+        if (Array.isArray(m.tool_calls)) {
+          out.tool_calls = m.tool_calls.map((tc) => ({
+            function: { name: tc?.function?.name || "", arguments: cut(tc?.function?.arguments || "", 300) },
+          }));
+        }
+        return out;
+      });
+      const body = JSON.stringify({
+        skill_ids: skillIds,
+        messages,
+        model: $("modelSelect") ? $("modelSelect").value : "",
+        knox_id: state.userConfig.knox_id || "",
+      });
+      let tries = 0;
+      const send = () => {
+        if (hasAnySessionRunning()) {
+          // A new request started: rating waits (up to ~1 min), then is dropped
+          if (++tries <= 6) setTimeout(send, 10000);
+          return;
+        }
+        fetch("/api/chat/rate_skills", {
+          method: "POST",
+          headers: { ...apiHeaders(), "Content-Type": "application/json" },
+          body,
+        }).catch(() => {});
+      };
+      const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 200));
+      setTimeout(() => idle(send, { timeout: 5000 }), 3000);
+    } catch (_) {}
+  }
+
   function localSkillsPayload() {
     const locals = Array.isArray(relay.localSkills) ? relay.localSkills : [];
     // Not read yet -> "" (unknown): the server never filters those out
@@ -5001,6 +5101,7 @@
     try {
       const res = await relay.readLocalSkill(slug);
       state.activeExplicitSkill = { slug, title: res.title || slug, content_md: res.content_md };
+      recordLocalSkillLoad(slug, "user");
       $("activeSkillLabel").textContent = `/${slug}`;
       $("activeSkillChip").classList.remove("hidden");
       switchTab("chat");
@@ -5353,7 +5454,7 @@
       const hubVer = normalizeVersionClient(sk.version || "1.0");
       const verBadge = `<span class="ver-badge">v${escapeHtml(hubVer)}</span>`;
       const useCount = Number(sk.use_count || 0);
-      const useBadge = useCount > 0 ? `<span class="use-badge" title="LLM 로드 · 설치 누적 ${useCount}회">사용 ${useCount}</span>` : "";
+      const useBadge = useCount > 0 ? `<span class="use-badge" title="설치 · LLM 읽기 · 실사용 누적 ${useCount}회 (상세는 미리보기)">사용 ${useCount}</span>` : "";
       const pkgBadge = sk.file_count > 0 ? `<span class="file-badge">ZIP · +${sk.file_count} 파일</span>` : "";
       const warns = Array.isArray(sk.security_warnings) ? sk.security_warnings : [];
       const warnBadge = warns.length
@@ -5386,6 +5487,7 @@
               <span class="skill-slug-sub">/${escapeHtml(sk.slug)}</span>
               ${verBadge}
               ${useBadge}
+              ${llmStarBadgeHtml(sk)}
               ${pkgBadge}
               ${warnBadge}
             </div>
@@ -5569,11 +5671,13 @@
     }
   }
 
-  function recordHubSkillUse(skillId) {
+  // action: install | read | load, actor: user | llm (see SkillDB.record_skill_use)
+  function recordHubSkillUse(skillId, action = "install", actor = "user") {
     if (!skillId) return;
     fetch(`/api/skills/${skillId}/use`, {
       method: "POST",
-      headers: apiHeaders(),
+      headers: { ...apiHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({ action, actor, channel: "web" }),
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
@@ -5582,6 +5686,55 @@
         if (hit) hit.use_count = data.use_count;
       })
       .catch(() => {});
+  }
+
+  // Which Hub skill a local skill was installed from (slug -> Hub id), so applying the local copy
+  // can be counted as real use of that Hub skill. Kept in localStorage; SKILL.md is not touched.
+  function loadLocalSkillHubIds() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(STORAGE_LOCAL_SKILL_HUB_IDS) || "{}");
+      if (parsed && typeof parsed === "object") state.localSkillHubIds = parsed;
+    } catch (_) {}
+  }
+
+  function setLocalSkillHubId(slug, hubId) {
+    const s = String(slug || "").trim();
+    const id = Number(hubId);
+    if (!s || !Number.isFinite(id) || id <= 0) return;
+    state.localSkillHubIds[s] = id;
+    try {
+      localStorage.setItem(STORAGE_LOCAL_SKILL_HUB_IDS, JSON.stringify(state.localSkillHubIds || {}));
+    } catch (_) {}
+  }
+
+  function getLocalSkillHubId(slug) {
+    const s = String(slug || "").trim();
+    if (!s) return 0;
+    const known = Number(state.localSkillHubIds[s] || 0);
+    if (known > 0) return known;
+    // Installed before origins were tracked: fall back to a Hub skill with the same slug
+    const hit = (state.hubSkills || []).find((h) => h && h.slug === s);
+    return hit ? Number(hit.id) || 0 : 0;
+  }
+
+  // A local copy of a Hub skill was applied (LLM load_skill, or the user's /slug). Sent at most once
+  // per skill, per actor, per day from this browser, so heavy use costs one tiny request a day.
+  function recordLocalSkillLoad(slug, actor) {
+    const hubId = getLocalSkillHubId(slug);
+    if (!hubId) return;
+    const today = new Date().toLocaleDateString("sv-SE"); // YYYY-MM-DD, local time
+    const key = `${hubId}:${actor}`;
+    let sent = {};
+    try {
+      sent = JSON.parse(localStorage.getItem(STORAGE_SKILL_USE_SENT) || "{}") || {};
+    } catch (_) {}
+    if (sent[key] === today) return;
+    for (const k of Object.keys(sent)) if (sent[k] !== today) delete sent[k];
+    sent[key] = today;
+    try {
+      localStorage.setItem(STORAGE_SKILL_USE_SENT, JSON.stringify(sent));
+    } catch (_) {}
+    recordHubSkillUse(hubId, "load", actor);
   }
 
   async function installHubSkillToLocal(sk) {
@@ -5613,6 +5766,7 @@
           setLocalSkillVersion(targetSlug, finalVer);
           setLocalSkillBaseVersion(targetSlug, finalVer);
           await relay.saveLocalSkill(targetSlug, full.content_md, filesPayload);
+          setLocalSkillHubId(targetSlug, sk.id);
           recordHubSkillUse(sk.id);
           renderDefaultSkills();
           renderHubCards();
@@ -5632,6 +5786,7 @@
         setLocalSkillVersion(targetSlug, hubVer);
         setLocalSkillBaseVersion(targetSlug, hubVer);
         await relay.saveLocalSkill(targetSlug, sk.content_md);
+        setLocalSkillHubId(targetSlug, sk.id);
         recordHubSkillUse(sk.id);
         renderDefaultSkills();
         renderHubCards();
@@ -8860,7 +9015,11 @@
                     }
                     resultsByIdx[idx] = { resultContent, localRes };
 
-                    if (fnName === "install_hub_skill") {
+                    if (fnName === "load_skill") {
+                      // Count only the main SKILL.md read, not companion files
+                      if (!fnArgs.path && fnArgs.slug) recordLocalSkillLoad(fnArgs.slug, "llm");
+                    } else if (fnName === "install_hub_skill") {
+                      setLocalSkillHubId(fnArgs.slug, fnArgs.skill_id); // the server already counted the install
                       showToast(`Hub 스킬 '${fnArgs.slug}'을 로컬에 설치했습니다.`);
                     } else if (fnName === "save_local_skill") {
                       const savedSlug = localRes?.slug || fnArgs.slug || "";
@@ -9021,6 +9180,7 @@
         finalAssistantText = data.assistant_message?.content || "(빈 응답)";
         finalSetOpts = { forceRefreshImages: true, workspacePath: runWorkspacePath };
         finished = true;
+        scheduleSkillRating(sessionMessages, explicitForThisTurn);
         break;
       }
 
@@ -11048,6 +11208,57 @@
     } catch (_) {}
   }
 
+  // One request per preview: append the last-30-day usage breakdown to the meta line
+  function loadPreviewUsage(sk) {
+    fetch(`/api/skills/${sk.id}/usage?days=30`, { headers: apiHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((u) => {
+        if (!u || !u.recent || state.previewSkill !== sk) return;
+        renderPreviewLlmRating(u.llm_rating);
+        const r = u.recent;
+        if (!r.total) return;
+        const a = r.by_action || {};
+        const who = r.by_actor || {};
+        const mcp = (r.by_channel || {}).ext || 0;
+        const parts = [`설치 ${a.install || 0}`, `LLM 읽기 ${a.read || 0}`, `실사용 ${a.load || 0}`];
+        const tail = ` · 최근 30일: ${parts.join(" / ")} (LLM ${who.llm || 0} · 사용자 ${who.user || 0}${mcp ? ` · MCP ${mcp}` : ""})`;
+        $("previewMeta").textContent += tail;
+      })
+      .catch(() => {});
+  }
+
+  function renderPreviewLlmRating(rt) {
+    const el = $("previewLlmRating");
+    if (!el) return;
+    if (!rt || !rt.count) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    const tip = "LLM이 남긴 별점입니다 (LLM이 스킬을 쓴 뒤 실행 결과를 기준으로 스스로 평가 · 일부 대화만 표본 평가)";
+    const max = Math.max(1, ...Object.values(rt.hist || {}).map(Number));
+    const bars = [5, 4, 3, 2, 1]
+      .map((k) => {
+        const c = Number((rt.hist || {})[k] || 0);
+        return `<div class="llm-rating-row"><span>${k}★</span><span class="llm-rating-bar"><i style="width:${Math.round((c / max) * 100)}%"></i></span><span>${c}</span></div>`;
+      })
+      .join("");
+    const notes = (rt.top || [])
+      .slice(0, 3)
+      .map((n) => {
+        const st = Math.max(1, Math.min(5, Math.round(Number(n.stars) || 0)));
+        const cnt = Number(n.count) > 1 ? ` <span class="llm-rating-count">×${n.count}</span>` : "";
+        return `<li><b>${"★".repeat(st)}${"☆".repeat(5 - st)}</b> ${escapeHtml(n.reason)}${cnt}</li>`;
+      })
+      .join("");
+    el.innerHTML =
+      `<div class="llm-rating-head"><span class="llm-star-badge" data-tip="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}" tabindex="0">★ ${Number(rt.avg).toFixed(1)}<small>(${rt.count})</small></span>` +
+      `<span class="llm-rating-caption">LLM 평가</span></div>` +
+      `<div class="llm-rating-hist">${bars}</div>` +
+      (notes ? `<div class="llm-rating-notes-title">LLM 의견 Top 3 (같은 의견은 횟수로 합침)</div><ul class="llm-rating-notes">${notes}</ul>` : "");
+    el.classList.remove("hidden");
+  }
+
   function openPreviewModal(sk) {
     state.previewSkill = sk;
     const files = Array.isArray(sk.files) ? sk.files : [];
@@ -11065,6 +11276,8 @@
         ? `로컬 스킬 [${sk.category || "Default"}] · ${verText} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`
         : `[${sk.category || "Default"}] · ${verText} · 등록자 @${sk.author}${coAuthorMeta} · 좋아요 ${sk.like_count}${useMeta} · /${sk.slug}${hasFiles ? ` · 부속 파일 ${files.length}개` : ""}`;
     $("previewContent").textContent = sk.content_md || "";
+    renderPreviewLlmRating(null);
+    if (!sk.isDefault && !sk.isLocal && sk.id) loadPreviewUsage(sk);
     const warnEl = $("previewSecurityWarn");
     const warns = Array.isArray(sk.security_warnings) ? sk.security_warnings : [];
     if (warnEl) {
@@ -12633,6 +12846,7 @@
     loadTrackedSchedulerJobs();
     loadLocalSkillCategories();
     loadLocalSkillDomains();
+    loadLocalSkillHubIds();
     loadLocalSkillVersions();
     loadLocalSkillBaseVersions();
     const activeWs = getActiveWorkspace();

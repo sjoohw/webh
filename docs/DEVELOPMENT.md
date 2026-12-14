@@ -17,6 +17,7 @@
 | **컨텍스트 임계값** | `MAX_CONTEXT_TOKENS = 256000`, `AUTO_COMPACT_TOKENS = 200000` (`server/routers/chat.py`, `web/static/app.js`). |
 | **로컬 경로 보안** | 모든 로컬 파일/명령 RPC는 `resolveSafePath` (`realpath` + Dangling Symlink 추적)로 Workspace 탈출 차단. |
 | **멀티 세션 격리** | 프론트엔드는 전역 `sending` 대신 `state.sessionRuns` (`Map<sessionId, SessionRunState>`) 사용. `v1.6.0+` Go 에이전트는 요청별 `workspace_path`로 무락 병렬 실행, `v1.5.0`은 `relay.js` 뮤텍스로 자동 폴백. |
+| **제품 범위** | DVCmate는 HSPICE · TEG · TCAD 세 Domain의 통합 워크벤치. 이 저장소(webh)는 HSPICE 전문 UI이자 통합 화면이며, TEGmate·TCADmate 전문 UI는 별도 프로젝트로 상단 링크 버튼(`.module-link-btn`, 현재 `disabled`)으로 연결 예정. 채팅 지침과 기본 하네스는 Domain에 맞게 붙임(SPICE 하네스는 HSPICE 요청이거나 Domain 미확정일 때만). |
 | **스킬 Domain** | 값은 `hspice`·`teg`·`tcad`·`common` 4개(`server/db.py`의 `SKILL_DOMAINS`, 별칭은 `normalize_domain`). Hub 스킬은 DB `domain` 열(기본 `hspice`)과 frontmatter `domain:`에 저장. 서버 스킬은 frontmatter `domain:`, 없으면 `Default/`는 `common`, Tech 폴더는 `hspice`. 채팅·`/api/ext/find_skills`는 질문 키워드로 Domain을 추정(`server/skill_domains.py`)해 그 Domain과 `common` 스킬만 후보로 두며, Domain을 모르는(빈 값) 로컬 스킬은 거르지 않음. 키워드를 바꾸면 `tests/test_ext_api.py`의 `TestDomainDetection`도 함께 확인. |
 | **버전 동기화 위치** | Web UI 버전 변경 시 `server/config.py`, `web/static/index.html`, `web/static/app.js`, `tests/test_server.py` 4곳을 함께 갱신. |
 

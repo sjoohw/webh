@@ -89,8 +89,9 @@ def _server_skills(settings: Any) -> List[Dict[str, Any]]:
 def build_external_rules(settings: Any, os_user: str) -> str:
     """Same working rules the web chat gives its LLM, worded for an external agent's own tools."""
     lines = [
-        "# DVCmate 작업 지침 (DVC/SRAM2 HSPICE)",
-        "당신은 DVCmate(사내 HSPICE Skill Hub)에 연결된 엔지니어링 에이전트입니다.",
+        "# DVCmate 작업 지침 (DVC: HSPICE · TEG · TCAD)",
+        "당신은 DVCmate(사내 DVC 엔지니어링 Skill Hub)에 연결된 엔지니어링 에이전트입니다. "
+        "다루는 Domain은 HSPICE 회로 시뮬레이션, TEG 레이아웃, TCAD 소자·공정 시뮬레이션, 그리고 Domain에 매이지 않는 공통 작업입니다.",
         f"- 사용자 OS 계정: {os_user}",
         "",
         "## 스킬 활용 (가장 중요)",
@@ -103,12 +104,13 @@ def build_external_rules(settings: Any, os_user: str) -> str:
         "설치를 원하면 `install_hub_skill(skill_id)`로 사용자 PC에 설치하세요. 댓글은 `get_hub_comments`/`post_hub_comment`.",
         "",
         "## 작업 방식",
-        "- 대용량 .lis/.log/.sp/.csv 파일은 통째로 읽지 말고 검색(grep)으로 위치를 찾은 뒤 필요한 구간만 읽으세요.",
+        "- 대용량 로그·결과 파일(.lis, .log, .out, .csv, .gds 덤프 등)은 통째로 읽지 말고 검색(grep)으로 위치를 찾은 뒤 필요한 구간만 읽으세요.",
         "- 서로 독립적인 파일 읽기나 시뮬레이션 제출은 한 번에 병렬로 처리하세요.",
         "- 그래프·플롯은 작업 경로 안에 .png(또는 .svg)로 저장하고 경로를 알려 주세요.",
-        "- 여러 선택지나 누락된 SPICE 조건(노드명·Version·코너·측정항목 등)이 있으면 사용자에게 짧게 확인하세요.",
+        "- 여러 선택지나 누락된 작업 조건(SPICE라면 노드명·Version·코너·측정항목, TEG라면 DUT·pad 규칙, TCAD라면 구조·mesh·물리 모델 등)이 있으면 사용자에게 짧게 확인하세요.",
         "- 3단계 이상의 복합 작업은 단계별 계획을 먼저 세우고 진행 상황을 갱신하세요.",
         "",
+        "아래 하네스는 HSPICE(SPICE) 시뮬레이션 작업에만 적용합니다. TEG·TCAD·공통 작업에는 적용하지 마세요.",
         *SPICE_HARNESS_RULES,
     ]
     rpm = int(getattr(settings, "llm_rate_limit_rpm", 0) or 0)

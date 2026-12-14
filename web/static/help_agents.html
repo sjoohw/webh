@@ -26,7 +26,7 @@
 <main>
 <h1>opencode / Hermes로 DVCmate 쓰기</h1>
 <p class="sub">opencode나 Hermes 같은 코딩 에이전트가 DVCmate 웹 채팅 대신 일하게 하는 방법입니다.
-에이전트는 자기 LLM으로 생각하고 자기 도구로 파일을 읽고 명령을 실행하며, DVCmate에서는 HSPICE 작업 지침, 스킬 자동 선택, Skill Hub, 팀 MCP 도구를 받아 씁니다.</p>
+에이전트는 자기 LLM으로 생각하고 자기 도구로 파일을 읽고 명령을 실행하며, DVCmate에서는 작업 지침(HSPICE · TEG · TCAD), Domain 우선 스킬 자동 선택, Skill Hub, 팀 MCP 도구를 받아 씁니다.</p>
 
 <h2>1. 처음 한 번만 할 일</h2>
 <ol>
@@ -77,9 +77,9 @@
   <tr><td><code>install_hub_skill</code></td><td>Hub 스킬을 내 PC(<code>~/.agent-harness/skills</code>)에 설치</td></tr>
   <tr><td><code>post_hub_comment</code></td><td>내 이름으로 Hub 스킬에 댓글 (요청했을 때만)</td></tr>
   <tr><td><code>spicemate_guide</code></td><td>작업 지침 전문 (지침이 안 보일 때)</td></tr>
-  <tr><td>팀 MCP 도구</td><td>서버에 등록된 MCP 도구(HSPICE job 등)를 내 OS 계정으로 그대로 사용</td></tr>
+  <tr><td>팀 MCP 도구</td><td>서버에 등록된 MCP 도구(시뮬레이션 Job 관리 등)를 내 OS 계정으로 그대로 사용</td></tr>
 </table>
-<p>작업 지침에는 웹 채팅과 같은 HSPICE 작업 규칙(필수 조건 확인, Reference Input 우선 등), 팀 공용 AGENTS.md, 내 개인 AGENTS.md(<code>~/.agent-harness/AGENTS.md</code>)가 들어 있습니다.</p>
+<p>작업 지침에는 웹 채팅과 같은 작업 규칙(HSPICE 작업이면 필수 조건 확인·Reference Input 우선 등), 팀 공용 AGENTS.md, 내 개인 AGENTS.md(<code>~/.agent-harness/AGENTS.md</code>)가 들어 있습니다.</p>
 
 <h2>5. 웹 채팅과 다른 점</h2>
 <ul>

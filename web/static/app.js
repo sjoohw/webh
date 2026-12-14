@@ -1,5 +1,5 @@
 /**
- * DVC/SRAM2 LLM for SPICE — Main Web UI application logic (zero external dependencies).
+ * DVCmate (DVC: HSPICE · TEG · TCAD) — Main Web UI application logic (zero external dependencies).
  * Features: Herdr-style Workspace & Session manager, Skill popup modal,
  * SSE streaming chat, 3-tier local tool relay with cancellation,
  * Seamless auto-connect, HTTP-safe Ctrl+V clipboard copy, and rich Markdown renderer.

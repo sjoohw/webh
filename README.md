@@ -4,21 +4,36 @@
 
 # DVCmate
 
-**여러분의 HSPICE 노하우를 LLM에게 알려주고, 맘껏 시켜 보세요.**
+**VWP에서도 LLM을 손쉽게. 여러분의 노하우를 LLM에게 알려주고 맘껏 시켜 보세요.**
 
-폐쇄망에서 쓰는 회로 설계자용 AI 에이전트 워크벤치.<br/>
-LLM과 대화하면 내 계정, 내 작업 폴더에서 HSPICE를 실행하고 결과를 정리해 줍니다.<br/>
-잘 된 작업은 **Skill**로 저장해 팀과 나눕니다.
+폐쇄망에서 쓰는 DVC 엔지니어용 AI 에이전트 워크벤치.<br/>
+LLM과 대화하면 내 계정, 내 작업 폴더에서 파일을 읽고 명령과 시뮬레이션을 실행해 결과를 정리해 줍니다.<br/>
+HSPICE 회로 시뮬레이션, TEG 레이아웃, TCAD 소자·공정 시뮬레이션의 노하우를 **Skill**로 저장해 팀과 나눕니다.
 
 ![Web UI](https://img.shields.io/badge/Web_UI-v1.9.0-0f766e?style=flat-square) ![Agent](https://img.shields.io/badge/Local_Agent-v1.7.0-1e3a8a?style=flat-square) ![Python](https://img.shields.io/badge/FastAPI-Python_3.9+-3776ab?style=flat-square&logo=python&logoColor=white) ![Go](https://img.shields.io/badge/Go-stdlib_only-00add8?style=flat-square&logo=go&logoColor=white) ![Frontend](https://img.shields.io/badge/Frontend-Vanilla_JS_·_no_npm-f7df1e?style=flat-square&logo=javascript&logoColor=black) ![Themes](https://img.shields.io/badge/Themes-14-c2410c?style=flat-square)
 
-[주요 기능](#-주요-기능) · [Skill Hub](#-skill-hub) · [테마](#-14가지-테마) · [동작 방식](#-동작-방식) · [시작하기](#-시작하기) · [개발 문서](docs/DEVELOPMENT.md)
+[구성](#-dvcmate-구성) · [주요 기능](#-주요-기능) · [Skill Hub](#-skill-hub) · [테마](#-14가지-테마) · [동작 방식](#-동작-방식) · [시작하기](#-시작하기) · [개발 문서](docs/DEVELOPMENT.md)
 
 <br/>
 
-<img src="docs/images/chat.png" alt="DVCmate 채팅 화면: 코너별 inverter delay를 측정해 표로 정리" width="900" />
+<img src="docs/images/chat.png" alt="DVCmate 채팅 화면: TEG 측정 데이터에서 DUT별 Vth·Ion을 뽑아 표로 정리" width="900" />
 
 </div>
+
+---
+
+## 🧩 DVCmate 구성
+
+DVCmate는 DVC 업무 세 Domain을 한곳에서 다루는 통합 워크벤치입니다. 각 Domain에는 전용 화면(전문 UI)이 있고, Skill은 Domain별로 나뉘어 Skill Hub에서 함께 관리합니다.
+
+| Domain | 하는 일 | 전문 UI |
+|---|---|---|
+| **HSPICE** | 넷리스트 작성, 코너·PVT 시뮬레이션, `.lis`/`.mt0` 결과 정리 | 이 웹 화면 (채팅 · Skill Hub · Jobs 패널) |
+| **TEG** | TEG 레이아웃(GDS) 작성·검증, DUT·pad 배치 | TEGmate (통합 준비 중) |
+| **TCAD** | 소자·공정 시뮬레이션 셋업과 결과 분석 | TCADmate (통합 준비 중) |
+| **공통** | 로그 분석, 측정 데이터 정리처럼 Domain에 매이지 않는 작업 | 모든 화면 |
+
+상단의 TEGmate · TCADmate 버튼은 각 전문 UI로 가는 바로가기이며, 통합이 끝나면 활성화됩니다. 그 전에도 채팅은 일반 파일·명령 작업을 모두 수행하고, Domain별 Skill을 골라 씁니다.
 
 ---
 
@@ -29,7 +44,7 @@ LLM과 대화하면 내 계정, 내 작업 폴더에서 HSPICE를 실행하고 �
 <td width="50%" valign="top">
 
 ### 🧠 진짜 일을 하는 에이전트
-LLM이 **내 OS 계정과 내 Workspace 폴더**에서 직접 파일을 읽고 쓰고, 명령과 HSPICE를 실행합니다. 결과는 표와 그래프로 정리합니다.
+LLM이 **내 OS 계정과 내 Workspace 폴더**에서 직접 파일을 읽고 쓰고, 명령과 시뮬레이션(HSPICE 등)을 실행합니다. 결과는 표와 그래프로 정리합니다.
 - 작업 단계 체크리스트와 사고 흐름 요약
 - 코너·조건이 모호하면 선택지 카드로 되묻기
 - 실행 결과 플롯과 이미지 바로 보기, LLM의 이미지 확인
@@ -62,7 +77,7 @@ LLM이 **내 OS 계정과 내 Workspace 폴더**에서 직접 파일을 읽고 �
 ### 🔧 현장 친화적
 - 대화가 길어지면 자동 압축(256K 한도, 200K에서 압축)
 - 파일 탐색기, `gedit`으로 열기, 결과 파일 미리보기
-- **Jobs 패널**에서 HSPICE 작업과 스케줄러 상태 모니터링
+- **Jobs 패널**에서 시뮬레이션 Job과 스케줄러 상태 모니터링
 - `/btw` 샛길 질문, `@파일` 자동완성, 되감기와 세션 분기
 
 </td>
@@ -76,7 +91,7 @@ LLM이 **내 OS 계정과 내 Workspace 폴더**에서 직접 파일을 읽고 �
 > 한 번 잘 해낸 작업을 **Skill**(`SKILL.md`)로 저장하면, 다음부터는 LLM이 필요할 때 알아서 꺼내 씁니다.
 
 <div align="center">
-<img src="docs/images/skill-hub.png" alt="Skill Hub: 인기 스킬 Top 5, 카테고리·태그 필터, 스킬 카드" width="900" />
+<img src="docs/images/skill-hub.png" alt="Skill Hub: Domain(HSPICE·TEG·TCAD·공통)과 카테고리·태그 필터, 인기 스킬 Top 5, 스킬 카드" width="900" />
 </div>
 
 - **대화를 그대로 Skill로**: 채팅 하단의 `Skill화` 버튼으로 현재 대화를 재사용 가능한 스킬 문서로 추출합니다.
@@ -120,14 +135,14 @@ LLM이 **내 OS 계정과 내 Workspace 폴더**에서 직접 파일을 읽고 �
 
 ## 🏗️ 동작 방식
 
-중앙 서버는 **LLM 대화와 Skill Hub만** 담당합니다. 파일 작업, 명령, 시뮬레이션은 모두 **사용자 본인 계정의 로컬 에이전트**가 실행합니다.
+중앙 서버는 **LLM 대화와 Skill Hub만** 담당합니다. 파일 작업, 명령, 시뮬레이션은 모두 **사용자 본인 계정의 로컬 에이전트**가 실행합니다. opencode·Hermes 같은 외부 에이전트도 같은 지침과 Skill을 받아 쓸 수 있습니다([사용법](web/static/help_agents.html)).
 
 ```mermaid
 flowchart LR
     subgraph PC["👤 사용자 환경 (본인 OS 계정)"]
         B["🌐 브라우저<br/>Vanilla HTML/CSS/JS"]
         A["⚙️ 로컬 에이전트<br/>Go 단일 바이너리"]
-        M["🔌 로컬 MCP<br/>(예: hspice-mcp)"]
+        M["🔌 팀 MCP 도구<br/>(예: 시뮬레이션 Job 관리)"]
         W[("📁 Workspace")]
     end
     subgraph SV["🏢 중앙 서버"]
@@ -171,7 +186,7 @@ curl -s http://<중앙서버>:8080/install.sh | bash
 
 **3.** 브라우저에서 서버 주소를 열고 Workspace(작업 폴더)를 등록한 뒤 대화를 시작합니다.
 
-> `.env` 항목, HSPICE MCP 연동, 에이전트 빌드, API 레퍼런스는 <b><a href="docs/DEVELOPMENT.md">개발·운영 문서</a></b>에 있습니다.
+> `.env` 항목, 팀 MCP 도구 연동, 에이전트 빌드, API 레퍼런스는 <b><a href="docs/DEVELOPMENT.md">개발·운영 문서</a></b>에 있습니다.
 
 ---
 
@@ -184,5 +199,5 @@ cd harness && go test ./...                                   # 로컬 에이전
 ```
 
 <div align="center">
-<sub>Made for DVC / SRAM2 circuit designers · 스크린샷은 가상의 예제 데이터입니다.</sub>
+<sub>Made for DVC engineers (HSPICE · TEG · TCAD) · 스크린샷은 가상의 예제 데이터입니다.</sub>
 </div>

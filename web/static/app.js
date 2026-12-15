@@ -1343,7 +1343,7 @@
       if (relay.connected && nextPythonVenv !== (state.userConfig.python_venv || "")) {
         try {
           const q = window.HarnessRelay.shellQuotePath(nextPythonVenv);
-          const chk = await relay.call("tool.run_cmd", {
+          const chk = await relay.runUIProbe({
             command: `[ -x ${q}/bin/python ] || [ -x ${q}/bin/python3 ]`,
             timeout_sec: 10,
           });
@@ -5995,10 +5995,10 @@
     const appPill = $("approvalModeStatePill");
     const approvalActive = state.approvalGate && !state.sessionAutoApprove;
     const approvalText = state.sessionAutoApprove
-      ? "세션자동"
+      ? "세션 스마트"
       : state.approvalGate
-        ? "확인"
-        : "자동";
+        ? "수동"
+        : "스마트";
     if (appBtn) appBtn.classList.toggle("is-active", !approvalActive);
     if (appPill) {
       appPill.textContent = approvalText;
@@ -6663,6 +6663,8 @@
     let detailHtml = "";
     if (opts.detailHtml) {
       detailHtml = opts.detailHtml;
+    } else if (fnName === "write_file" && opts.external) {
+      detailHtml = `<div class="approval-meta">외부 파일을 생성하거나 덮어씁니다. 승인 전에는 기존 내용을 읽지 않습니다.</div><pre class="approval-cmd">${escapeHtml(fnArgs.content || "")}</pre>`;
     } else if (fnName === "write_file") {
       let existingContent = "";
       let isNew = false;
@@ -7921,8 +7923,8 @@
             </div>
             ${detailHtml}
             <div class="approval-btns">
-              <button type="button" class="btn btn-primary btn-xs appr-allow">${cardOpts.noAuto ? "등록" : "허용"}</button>
-              ${cardOpts.noAuto ? "" : '<button type="button" class="btn btn-xs appr-auto">이번 세션 자동 허용</button>'}
+              <button type="button" class="btn btn-primary btn-xs appr-allow">${cardOpts.noAuto ? "이번만 허용" : "허용"}</button>
+              ${cardOpts.noAuto ? "" : '<button type="button" class="btn btn-xs appr-auto">이번 세션 스마트 승인</button>'}
               <button type="button" class="btn btn-ghost btn-xs appr-deny">${cardOpts.noAuto ? "취소" : "거부"}</button>
             </div>
           </div>
@@ -8926,6 +8928,12 @@
               });
               continue;
             }
+            if (fnName === "post_hub_comment" && isNightRunActiveForSession(sessionId)) {
+              state.nightRun.heldReason = "댓글 등록은 사용자 승인이 필요합니다.";
+              preparedCalls.push({ idx, tc, fnName, fnArgs, allowed: false,
+                presetResult: JSON.stringify({ error: state.nightRun.heldReason }) });
+              continue;
+            }
             if (fnName === "post_hub_comment") {
               const result = await runPostHubCommentTool(sRun, sessionId, fnArgs);
               throwIfCancelled();
@@ -9010,9 +9018,38 @@
               continue;
             }
             throwIfCancelled();
-            const approval = await requestToolApproval(sRun, fnName, fnArgs);
+            let review;
+            try {
+              review = await relay.reviewLocalTool(fnName, fnArgs, runWorkspacePath);
+            } catch (err) {
+              review = { level: "deny", reason: "안전 검사 실패. 로컬 하네스 v1.8.0 이상이 필요합니다. " + err.message };
+            }
             throwIfCancelled();
-            preparedCalls.push({ idx, tc, fnName, fnArgs, allowed: Boolean(approval.allowed) });
+            const forced = review.level === "ask";
+            const unattended = isNightRunActiveForSession(sessionId);
+            const manual = state.approvalGate && !sRun.session?._autoApprove && APPROVAL_REQUIRED_TOOLS.has(fnName);
+            if (review.level === "deny" || (unattended && (forced || manual))) {
+              const held = review.level !== "deny";
+              const reason = [held ? "승인 필요 · 자율 실행 보류" : "안전 정책 차단", fnName,
+                review.reason, review.target].filter(Boolean).join(" · ");
+              if (unattended) state.nightRun.heldReason = reason;
+              preparedCalls.push({ idx, tc, fnName, fnArgs, allowed: false,
+                presetResult: JSON.stringify({ error: reason, retry: false, instruction: "우회하거나 재시도하지 말고 사용자에게 보고하세요." }) });
+              continue;
+            }
+            const approval = await requestToolApproval(sRun, fnName, review.params || fnArgs, {
+              force: forced, external: review.external, heading: [review.reason, review.target].filter(Boolean).join(" · "),
+            });
+            throwIfCancelled();
+            preparedCalls.push({ idx, tc, fnName, fnArgs, review, allowed: Boolean(approval.allowed) });
+          }
+
+          const heldReason = isNightRunActiveForSession(sessionId) && state.nightRun.heldReason;
+          if (heldReason) {
+            for (const item of preparedCalls) {
+              item.allowed = false;
+              item.presetResult ??= JSON.stringify({ error: "동일 요청의 실행을 보류했습니다." });
+            }
           }
 
           // Phase 2: Partition allowed local-agent calls into safe parallel execution waves
@@ -9082,7 +9119,7 @@
                   try {
                     const localRes = await Promise.race([
                       relay.executeLocalTool(fnName, fnArgs, {
-                        workspacePath: runWorkspacePath,
+                        review: item.review,
                         cancelBucket: sRun.activeReqIds,
                       }),
                       sRun.onCancelAbort,
@@ -9199,6 +9236,12 @@
           }
           saveWorkspacesState();
 
+          if (heldReason) {
+            finalAssistantText = "자율 실행을 중단했습니다. " + heldReason;
+            sessionMessages.push({ role: "assistant", content: finalAssistantText });
+            finished = true;
+            break;
+          }
           if (repeatToolSigCount === 3) {
             sessionMessages.push({
               role: "user",
@@ -9615,12 +9658,13 @@
               ? `[자율 실행 오류 복구 ${iter}/${maxIter}]\n` +
                 `직전 시도가 일시적 오류로 중단되었습니다. 마지막으로 확인된 지점부터 이어서 작업을 계속 진행하고, 결과물이 완전히 검증되었을 때만 맨 마지막 줄에 \`[AUTONOMOUS_DONE]\`을 표기하세요.`
               : `[자율 실행 후속 점검 ${iter}/${maxIter}]\n` +
-                `사용자는 부재중이므로 응답할 수 없습니다. 직전에 질문하거나 보류한 항목이 있다면 합리적 기본값으로 스스로 결정해 바로 실행하고, 에러·수렴 실패·미완료 항목을 모두 해결해 실제 결과물과 가정 사항 요약을 완성한 뒤 맨 마지막 줄에 \`[AUTONOMOUS_DONE]\`을 표기해 주세요.`;
+                `사용자는 부재중이므로 응답할 수 없습니다. 승인이 필요한 작업과 차단된 작업은 우회하지 말고, 에러·수렴 실패·미완료 항목을 모두 해결해 실제 결과물과 가정 사항 요약을 완성한 뒤 맨 마지막 줄에 \`[AUTONOMOUS_DONE]\`을 표기해 주세요.`;
 
         await sendChatMessage(iterPrompt, { targetWsId, targetSessionId });
 
         if (nr.cancelled) { stopReason = "사용자 중지"; break; }
         if (nr.timedOut || Date.now() >= nr.endAt) { stopReason = "종료 시각 도달"; break; }
+        if (nr.heldReason) { stopReason = nr.heldReason; break; }
         const { sess } = findWorkspaceAndSession(targetWsId, targetSessionId);
         const lastTurn = (sess?.uiTurns || []).slice().reverse().find((t) => t.role === "assistant");
         const lastText = String(lastTurn?.text || "");
@@ -12403,7 +12447,7 @@
     }
     try { localStorage.setItem(STORAGE_APPROVAL_GATE, state.approvalGate ? "1" : "0"); } catch (_) {}
     updatePowerModeButtons();
-    showToast(state.approvalGate ? "파일 수정(Diff)·명령·Job 실행 전 승인 확인을 켰습니다." : "승인 확인 없이 자동 실행으로 전환했습니다.");
+    showToast(state.approvalGate ? "파일 수정(Diff)·명령·Job 실행 전 승인 확인을 켰습니다." : "스마트 승인으로 전환했습니다. 위험 작업은 차단하거나 별도로 확인합니다.");
   };
   $("autoCompactCheck").onchange = (e) => {
     state.autoCompact = Boolean(e.target.checked);

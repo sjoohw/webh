@@ -701,7 +701,7 @@ class HarnessRelay {
       `_target="$HOME/.agent-harness/skills/"${safeRel}; ` +
       `[ -f "$_target" ] || { echo "로컬 스킬 파일을 찾을 수 없습니다: $_target" >&2; exit 1; }; ` +
       `nohup gedit -- "$_target" >/dev/null 2>&1 </dev/null &`;
-    const runRes = await this.call("tool.run_cmd", { command: cmd, timeout_sec: 10 });
+    const runRes = await this.runUIProbe({ command: cmd, timeout_sec: 10 });
     if (runRes && runRes.exit_code !== 0) {
       throw new Error((runRes.stderr || "gedit 실행 실패").trim());
     }
@@ -780,7 +780,7 @@ class HarnessRelay {
       `_target="$HOME/.agent-harness/skills/"${safeRel}; ` +
       `[ -f "$_target" ] || { echo "로컬 스킬 파일을 찾을 수 없습니다: $_target" >&2; exit 1; }; ` +
       `nohup gedit -- "$_target" >/dev/null 2>&1 </dev/null &`;
-    const runRes = await this.call("tool.run_cmd", { command: cmd, timeout_sec: 10 });
+    const runRes = await this.runUIProbe({ command: cmd, timeout_sec: 10 });
     if (runRes && runRes.exit_code !== 0) {
       throw new Error((runRes.stderr || "gedit 실행 실패").trim());
     }
@@ -1447,7 +1447,7 @@ class HarnessRelay {
     );
 
     const cmd = lines.filter(Boolean).join("\n");
-    const res = await this.call("tool.run_cmd", { command: cmd, timeout_sec: 12 }, false);
+    const res = await this.runUIProbe({ command: cmd, timeout_sec: 12 });
     const stdout = res?.stdout || "";
     if (shouldProbeCsh) {
       this._schedulerEnvCache = {
@@ -1458,54 +1458,64 @@ class HarnessRelay {
     return HarnessRelay.parseSchedulerOutput(stdout);
   }
 
-  async executeLocalTool(name, args, { workspacePath = "", cancelBucket = null } = {}) {
-    switch (name) {
-      case "read_file": {
-        return this._runInWorkspace(workspacePath, async (wp) => {
-          const params = wp ? { ...args, workspace_path: wp } : args;
-          const res = await this.call("tool.read_file", params, false, cancelBucket);
-          return this._guardLegacyReadResult(res, args);
-        });
+  // Only fixed UI operations (scheduler status, editor launch, venv validation).
+  // Model calls must go through reviewLocalTool and the approval card.
+  async runUIProbe(params) {
+    const [major, minor] = String(this.version || "").replace(/^v/i, "").split(".").map(Number);
+    if (major > 1 || (major === 1 && minor >= 8)) {
+      const d = await this.call("tool.review", { ...params, method: "tool.run_cmd" });
+      if (d.level === "deny") throw new Error(d.reason);
+      params = { ...params, approval_ticket: d.ticket };
+    }
+    return this.call("tool.run_cmd", params, false);
+  }
+
+  async reviewLocalTool(name, args, workspacePath) {
+    const guarded = ["read_file", "grep_file", "write_file", "list_dir", "view_image", "run_cmd"];
+    if (!guarded.includes(name)) {
+      if (name === "load_skill") return { level: "safe" };
+      return { level: "ask", reason: "외부 도구 또는 스킬 변경은 실행 범위를 확인하세요." };
+    }
+    const method = "tool." + name;
+    const baseArgs = { ...args, workspace_path: workspacePath || this.workspacePath };
+    delete baseArgs.approval_ticket;
+    delete baseArgs.method;
+    if (!baseArgs.workspace_path) throw new Error("작업 폴더가 설정되지 않았습니다.");
+    if (name === "view_image") {
+      baseArgs.max_dim = this.imageLimits?.max_dim || 1024;
+      baseArgs.max_kb = this.imageLimits?.max_kb || 200;
+    }
+    const check = async () => {
+      const result = await this.call("tool.review", { ...baseArgs, method });
+      if (!["safe", "ask", "deny"].includes(result?.level) || (result.level === "ask" && !result.ticket)) {
+        throw new Error("하네스 안전 검사 실패");
       }
-      case "view_image":
-        return this._runInWorkspace(workspacePath, async (wp) => {
-          const lim = this.imageLimits || {};
-          const params = { path: args.path, max_dim: lim.max_dim || 1024, max_kb: lim.max_kb || 200 };
-          if (wp) params.workspace_path = wp;
-          try {
-            return await this.call("tool.view_image", params, false, cancelBucket);
-          } catch (err) {
-            if (err && /알 수 없는 메서드:\s*tool\.view_image/i.test(String(err.message || ""))) {
-              throw new Error("이미지 보기(view_image)는 로컬 에이전트 v1.6.6 이상이 필요합니다. 페이지를 새로고침해 자동 업데이트해 주세요.");
-            }
-            throw err;
-          }
-        });
-      case "grep_file":
-        return this.grepFile(args, workspacePath);
-      case "write_file":
-        return this._runInWorkspace(workspacePath, (wp) =>
-          this.call("tool.write_file", wp ? { ...args, workspace_path: wp } : args, false, cancelBucket)
-        );
-      case "list_dir":
-        return this._runInWorkspace(workspacePath, (wp) =>
-          this.call("tool.list_dir", wp ? { ...args, workspace_path: wp } : args, false, cancelBucket)
-        );
-      case "run_cmd":
-        return this._runInWorkspace(workspacePath, (wp) => {
-          const baseArgs = wp ? { ...args, workspace_path: wp } : { ...args };
-          if (this.localEnvScript && typeof baseArgs.command === "string" && baseArgs.command.trim()) {
-            const envPrefix = `if [ -z "\${_WEBH_ENV_LOADED:-}" ] && [ -r '${this.localEnvScript}' ]; then . '${this.localEnvScript}' >/dev/null 2>&1 || true; export _WEBH_ENV_LOADED=1; fi\n`;
-            baseArgs.command = envPrefix + baseArgs.command;
-          }
-          // Python venv (personal path, else server default) — inserted after the env-script line so its bin wins in PATH
-          if (this.pythonVenv && typeof baseArgs.command === "string" && baseArgs.command.trim()) {
-            const venvPrefix = HarnessRelay.buildPythonVenvPrefix(this.pythonVenv);
-            const envLineEnd = this.localEnvScript ? baseArgs.command.indexOf("\n") + 1 : 0;
-            baseArgs.command = baseArgs.command.slice(0, envLineEnd) + venvPrefix + baseArgs.command.slice(envLineEnd);
-          }
-          return this.call("tool.run_cmd", baseArgs, true, cancelBucket);
-        });
+      return result;
+    };
+    let decision = await check();
+    if (name === "run_cmd" && decision.level === "ask" && !/^\s*rm\s/.test(baseArgs.command) && (this.localEnvScript || this.pythonVenv)) {
+      if (this.localEnvScript && typeof baseArgs.command === "string" && baseArgs.command.trim()) {
+        const envPrefix = `if [ -z "\${_WEBH_ENV_LOADED:-}" ] && [ -r '${this.localEnvScript}' ]; then . '${this.localEnvScript}' >/dev/null 2>&1 || true; export _WEBH_ENV_LOADED=1; fi\n`;
+        baseArgs.command = envPrefix + baseArgs.command;
+      }
+      // Python venv (personal path, else server default) — inserted after the env-script line so its bin wins in PATH
+      if (this.pythonVenv && typeof baseArgs.command === "string" && baseArgs.command.trim()) {
+        const venvPrefix = HarnessRelay.buildPythonVenvPrefix(this.pythonVenv);
+        const envLineEnd = this.localEnvScript ? baseArgs.command.indexOf("\n") + 1 : 0;
+        baseArgs.command = baseArgs.command.slice(0, envLineEnd) + venvPrefix + baseArgs.command.slice(envLineEnd);
+      }
+      decision = await check();
+    }
+    return { ...decision, method, params: baseArgs };
+  }
+
+  async executeLocalTool(name, args, { review, cancelBucket = null } = {}) {
+    if (review?.method) {
+      const params = { ...review.params };
+      if (review.ticket) params.approval_ticket = review.ticket;
+      return this.call(review.method, params, name === "run_cmd", cancelBucket);
+    }
+    switch (name) {
       case "load_skill":
         return this.call("skill.read", args.path ? { slug: args.slug, path: args.path } : { slug: args.slug });
       case "save_local_skill": {

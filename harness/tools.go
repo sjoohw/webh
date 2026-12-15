@@ -17,16 +17,16 @@ import (
 )
 
 const (
-	maxReadBytes        = 2 * 1024 * 1024 // 2 MB (UI full file preview)
-	maxLLMReadBytes     = 32 * 1024       // 32 KB safe default cap for LLM read_file
-	maxLLMRangeBytes    = 48 * 1024       // 48 KB cap for explicit start/end/tail range
-	maxLLMRangeLines    = 400
-	defaultHeadLines    = 120
-	defaultTailLines    = 120
-	maxGrepMatchesCap   = 100
-	maxGrepLineChars    = 500
-	maxCmdOutBytes      = 256 * 1024 // 256 KB
-	maxSymlinkDepth     = 40
+	maxReadBytes      = 2 * 1024 * 1024 // 2 MB (UI full file preview)
+	maxLLMReadBytes   = 32 * 1024       // 32 KB safe default cap for LLM read_file
+	maxLLMRangeBytes  = 48 * 1024       // 48 KB cap for explicit start/end/tail range
+	maxLLMRangeLines  = 400
+	defaultHeadLines  = 120
+	defaultTailLines  = 120
+	maxGrepMatchesCap = 100
+	maxGrepLineChars  = 500
+	maxCmdOutBytes    = 256 * 1024 // 256 KB
+	maxSymlinkDepth   = 40
 )
 
 // resolveSafePath resolves symlinks (including dangling symlinks) and guarantees
@@ -487,7 +487,7 @@ func toolGrepFile(workspaceRoot, relPath, pattern string, ignoreCase bool, conte
 	}, nil
 }
 
-func toolWriteFile(workspaceRoot, relPath, content string) (map[string]any, error) {
+func toolWriteFile(workspaceRoot, relPath, content string, reviewed bool) (map[string]any, error) {
 	safePath, err := resolveSafePath(workspaceRoot, relPath)
 	if err != nil {
 		return nil, err
@@ -495,7 +495,21 @@ func toolWriteFile(workspaceRoot, relPath, content string) (map[string]any, erro
 	if err := os.MkdirAll(filepath.Dir(safePath), 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(safePath, []byte(content), 0o644); err != nil {
+	flags := os.O_WRONLY | os.O_CREATE | syscall.O_NOFOLLOW
+	if reviewed {
+		flags |= os.O_TRUNC
+	} else {
+		flags |= os.O_EXCL
+	}
+	f, err := os.OpenFile(safePath, flags, 0644)
+	if err != nil {
+		return nil, err
+	}
+	_, err = f.WriteString(content)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		return nil, err
 	}
 	return map[string]any{
@@ -652,7 +666,7 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return origLen, nil
 }
 
-func toolRunCmd(parentCtx context.Context, workspaceRoot, command string, timeoutSec int) (map[string]any, error) {
+func toolRunCmd(parentCtx context.Context, workspaceRoot, command string, timeoutSec int, reviewed bool) (map[string]any, error) {
 	if strings.TrimSpace(command) == "" {
 		return nil, errors.New("실행할 명령어가 비어 있습니다")
 	}
@@ -674,7 +688,10 @@ func toolRunCmd(parentCtx context.Context, workspaceRoot, command string, timeou
 	// If LSF tools (bjobs) are not yet in PATH (common in non-login GUI launches or csh/tcsh setups),
 	// quietly source standard/user env scripts before executing the command.
 	const lsfEnvPrelude = `if ! command -v bjobs >/dev/null 2>&1; then for _wh_f in "$HOME/.agent-harness/env.sh" "${LSF_ENVDIR:+$LSF_ENVDIR/profile.lsf}" /etc/profile.d/*lsf*.sh; do [ -n "$_wh_f" ] && [ -r "$_wh_f" ] && . "$_wh_f" >/dev/null 2>&1 || true; done; fi` + "\n"
-	cmd := exec.Command("bash", "-lc", lsfEnvPrelude+command)
+	cmd, err := sandboxCommand(realRoot, command, lsfEnvPrelude+command, reviewed)
+	if err != nil {
+		return nil, err
+	}
 	cmd.Dir = realRoot
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 

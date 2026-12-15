@@ -10,7 +10,7 @@
 LLM과 대화하면 내 계정, 내 작업 폴더에서 파일을 읽고 명령과 시뮬레이션을 실행해 결과를 정리해 줍니다.<br/>
 HSPICE 회로 시뮬레이션, TEG 레이아웃, TCAD 소자·공정 시뮬레이션의 노하우를 **Skill**로 저장해 팀과 나눕니다.
 
-![Web UI](https://img.shields.io/badge/Web_UI-v1.9.0-0f766e?style=flat-square) ![Agent](https://img.shields.io/badge/Local_Agent-v1.7.0-1e3a8a?style=flat-square) ![Python](https://img.shields.io/badge/FastAPI-Python_3.9+-3776ab?style=flat-square&logo=python&logoColor=white) ![Go](https://img.shields.io/badge/Go-stdlib_only-00add8?style=flat-square&logo=go&logoColor=white) ![Frontend](https://img.shields.io/badge/Frontend-Vanilla_JS_·_no_npm-f7df1e?style=flat-square&logo=javascript&logoColor=black) ![Themes](https://img.shields.io/badge/Themes-14-c2410c?style=flat-square)
+![Web UI](https://img.shields.io/badge/Web_UI-v1.9.0-0f766e?style=flat-square) ![Agent](https://img.shields.io/badge/Local_Agent-v1.8.0-1e3a8a?style=flat-square) ![Python](https://img.shields.io/badge/FastAPI-Python_3.9+-3776ab?style=flat-square&logo=python&logoColor=white) ![Go](https://img.shields.io/badge/Go-stdlib_only-00add8?style=flat-square&logo=go&logoColor=white) ![Frontend](https://img.shields.io/badge/Frontend-Vanilla_JS_·_no_npm-f7df1e?style=flat-square&logo=javascript&logoColor=black) ![Themes](https://img.shields.io/badge/Themes-14-c2410c?style=flat-square)
 
 [구성](#-dvcmate-구성) · [주요 기능](#-주요-기능) · [Skill Hub](#-skill-hub) · [테마](#-14가지-테마) · [동작 방식](#-동작-방식) · [시작하기](#-시작하기) · [개발 문서](docs/DEVELOPMENT.md)
 
@@ -55,7 +55,8 @@ LLM이 **내 OS 계정과 내 Workspace 폴더**에서 직접 파일을 읽고 �
 
 ### 🛡️ 안심하고 맡기기
 - **Plan 모드**: 읽기만 하며 계획부터 세우기
-- **승인 확인**: 파일 수정(Diff 미리보기)과 명령 실행 전에 허용 여부 묻기
+- **실행 전 승인**에서 수동 또는 스마트 승인을 선택합니다. 스마트 승인은 작업 폴더 내 일반 파일 신규 생성과 허용 목록에 있는 읽기 전용 명령을 자동 실행합니다.
+- 외부 파일 접근, 덮어쓰기, 단일 파일 삭제, 복합 셸 명령 및 MCP 호출은 별도 확인이 필요합니다. 자율 실행은 해당 요청을 보류하고 종료합니다. 재귀 삭제와 시스템 파괴 명령은 차단합니다.
 - Workspace 밖 경로 접근 차단, 업로드 스킬의 경로·IP·비밀값 자동 마스킹
 - 사용자 식별은 OS 계정 기준
 
@@ -170,6 +171,12 @@ flowchart LR
 ---
 
 ## 🚀 시작하기
+
+Linux 로컬 하네스 v1.8.0은 추가 설치 없이 사용할 수 있습니다. 서버와 하네스를 함께 업데이트하세요.
+
+- 하네스가 시작 후 처음 명령을 검사할 때 `/usr/bin/bwrap`과 네임스페이스 사용 가능 여부를 확인합니다. 가능하면 자동 명령은 읽기 전용 작업 폴더에서 네트워크 없이 실행합니다. 승인한 셸은 작업 폴더를 수정하고 외부 파일을 읽을 수 있습니다. 격리 실행이 실패해도 일반 셸로 재시도하지 않습니다.
+- Bubblewrap이 없거나 네임스페이스 사용이 제한되면 단순 조회 명령만 셸 없이 자동 실행합니다. 나머지 허용 가능한 명령은 **격리 없음** 경고와 함께 매번 확인합니다. 승인한 스크립트는 로그인 계정 권한으로 작업 폴더 외부도 변경할 수 있습니다. 명령 패턴 검사만으로 스크립트 내부의 동작까지 차단할 수는 없습니다.
+- 외부 파일 도구 접근은 대상별로 승인합니다. 별도 프로세스인 MCP 서버는 셸 격리 범위에 포함되지 않습니다.
 
 **1. 중앙 서버** (Python 3.9+)
 

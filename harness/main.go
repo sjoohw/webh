@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-const agentVersion = "1.7.0"
+const agentVersion = "1.8.0"
 
 type rpcRequest struct {
 	ID     string         `json:"id"`
@@ -288,6 +288,7 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	var cmdMu sync.Mutex
 	activeCmds := make(map[string]context.CancelFunc)
+	tickets := make(approvals)
 
 	send := func(resp rpcResponse) {
 		b, _ := json.Marshal(resp)
@@ -346,6 +347,42 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		var reviewed bool
+		preview := req.Method == "tool.review"
+		if preview || guarded(req.Method) {
+			if req.Params == nil {
+				send(rpcResponse{ID: req.ID, Error: "도구 인자가 필요합니다"})
+				continue
+			}
+			method := req.Method
+			if preview {
+				method = getStr(req.Params, "method")
+				delete(req.Params, "method")
+			}
+			root, err := resolveCallWorkspace(workspacePath, req.Params)
+			if err != nil {
+				send(rpcResponse{ID: req.ID, Error: err.Error()})
+				continue
+			}
+			d, err := tickets.check(root, method, req.Params, preview)
+			if preview && (err == nil || d.Level == "deny") {
+				send(rpcResponse{ID: req.ID, Result: d})
+				continue
+			}
+			if err != nil {
+				send(rpcResponse{ID: req.ID, Error: err.Error()})
+				continue
+			}
+			reviewed = d.Level == "ask"
+			req.Params["workspace_path"] = root
+			if method != "tool.run_cmd" {
+				req.Params["path"] = d.Target
+				if reviewed && !isSubpath(root, d.Target) {
+					req.Params["workspace_path"] = filepath.Dir(d.Target)
+				}
+			}
+		}
+
 		// Handle async/cancellable commands without blocking the WS reader loop
 		if req.Method == "tool.run_cmd" {
 			reqID := req.ID
@@ -370,7 +407,7 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 					cmdMu.Unlock()
 					a.touch()
 				}()
-				res, callErr := toolRunCmd(cmdCtx, wp, command, timeoutSec)
+				res, callErr := toolRunCmd(cmdCtx, wp, command, timeoutSec, reviewed)
 				if callErr != nil {
 					send(rpcResponse{ID: reqID, Error: callErr.Error()})
 				} else {
@@ -527,7 +564,7 @@ func (a *agentServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			if wpErr != nil {
 				callErr = wpErr
 			} else {
-				res, callErr = toolWriteFile(wp, getStr(req.Params, "path"), getStr(req.Params, "content"))
+				res, callErr = toolWriteFile(wp, getStr(req.Params, "path"), getStr(req.Params, "content"), reviewed)
 			}
 		case "tool.list_dir":
 			wp, wpErr := resolveCallWorkspace(workspacePath, req.Params)

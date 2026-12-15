@@ -2243,6 +2243,21 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertIn(f"[id={s_conv['id']}]", sys_prompt_match)
         self.assertNotIn(f"[id={s_snm['id']}]", sys_prompt_match)
 
+        for connected in (False, True):
+            self.fake_llm.scripted_responses.insert(0, {"role": "assistant", "content": "ok"})
+            response = self.client.post("/api/chat/turn", json={
+                "messages": [{"role": "user", "content": "HSPICE transient에서 timestep too small 수렴 오류가 나요"}],
+                "hub_search_enabled": False,
+                "harness_connected": connected,
+            })
+            self.assertEqual(response.status_code, 200)
+            call = self.fake_llm.calls[-1]
+            self.assertNotIn("Skill Hub 추천 (Auto-Routing", call["messages"][0]["content"])
+            names = {t["function"]["name"] for t in call["tools"]}
+            self.assertFalse(names & {"search_skill_hub", "get_hub_skill"})
+            if connected:
+                self.assertIn("load_skill", names)
+
         # Irrelevant greeting -> NO Auto-Routing noise
         r_greet = self.client.post(
             "/api/chat/turn",

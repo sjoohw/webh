@@ -155,32 +155,22 @@ html, body {
   border-color: var(--border);
 }
 .brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  flex-shrink: 0;
-}
-.brand-logo-svg svg {
   display: block;
-  filter: drop-shadow(0 2px 4px rgba(13, 110, 110, 0.22));
+  flex-shrink: 0;
+  margin: -4px -3px -4px 0;
 }
 .brand-name {
-  font-size: 16px;
-  letter-spacing: -0.03em;
-  line-height: 1;
-  display: inline-flex;
-  align-items: baseline;
+  display: block;
+  width: 99px;
+  height: auto;
+  flex-shrink: 0;
 }
-.brand-spice {
-  font-weight: 800;
-  color: var(--ink);
+[data-theme="dark"] .brand-name {
+  filter: invert(1) hue-rotate(180deg) brightness(1.15);
 }
-.brand-mate {
-  font-weight: 600;
-  color: var(--accent);
+:is([data-theme="excel"], [data-theme="hwp"], [data-theme="nateon"],
+    [data-theme="buddy"], [data-theme="win98"], [data-theme="winxp"]) .brand-name {
+  filter: brightness(0) invert(1);
 }
 /* Links to the specialist UIs (TEGmate / TCADmate). Disabled until integration lands. */
 .module-links {
@@ -5067,6 +5057,8 @@ html, body {
   align-items: center;
 }
 .composer-options-menu {
+  max-height: 60vh;
+  overflow-y: auto;
   position: absolute;
   bottom: calc(100% + 8px);
   left: 0;
@@ -5096,7 +5088,11 @@ html, body {
   cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease;
 }
-.composer-opt-item:hover {
+.composer-opt-item:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+.composer-opt-item:not(:disabled):hover {
   background: var(--surface-subtle);
   border-color: var(--border);
 }

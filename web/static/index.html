@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DVCmate</title>
-  <link rel="icon" type="image/svg+xml" href="/static/logo.svg" />
+  <link rel="icon" type="image/png" sizes="64x64" href="/static/dvcmate-64.png" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -13,27 +13,8 @@
     <header class="topbar">
       <div class="topbar-left">
         <button type="button" id="brandHomeBtn" class="brand brand-home-btn" title="DVCmate 첫 화면으로 이동">
-          <span class="brand-mark brand-logo-svg" aria-hidden="true">
-            <svg width="30" height="30" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
-              <defs>
-                <linearGradient id="smLogoGrad" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
-                  <stop offset="0%" stop-color="#0b5d5d"/>
-                  <stop offset="100%" stop-color="#1ca79b"/>
-                </linearGradient>
-              </defs>
-              <rect x="2" y="2" width="28" height="28" rx="8" fill="url(#smLogoGrad)"/>
-              <rect x="3" y="3" width="26" height="26" rx="7" stroke="rgba(255,255,255,0.22)" stroke-width="1"/>
-              <!-- Id-Vg axes -->
-              <path d="M7.5 7.5V24.5H25.5" stroke="rgba(255,255,255,0.45)" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
-              <!-- Secondary GIDL branch (lower GIDL corner) -->
-              <path d="M8.6 19.0C9.9 21.1 11.0 22.4 12.2 22.4" stroke="rgba(255,255,255,0.45)" stroke-width="1.35" stroke-linecap="round"/>
-              <!-- Classic NMOS log(Id)-Vg curve: GIDL rise -> Ioff valley -> steep subthreshold -> Vth rollover -->
-              <path d="M8.6 14.8C9.8 19.2 10.9 22.4 12.2 22.4C13.6 22.4 14.3 19.4 15.4 16.0L16.8 12.4C18.0 9.8 20.2 9.1 24.8 8.8" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
-              <!-- Vth knee highlight node -->
-              <circle cx="18.0" cy="10.8" r="1.8" fill="#fb923c" stroke="#ffffff" stroke-width="0.85"/>
-            </svg>
-          </span>
-          <span id="appTitle" class="brand-name"><span class="brand-spice">DVC</span><span class="brand-mate">mate</span></span>
+          <img class="brand-mark" src="/static/dvcmate-160.png" width="38" height="38" alt="" />
+          <img id="appTitle" class="brand-name" src="/static/dvcmate-wordmark.png" width="99" height="16" alt="DVCmate" />
         </button>
         <nav class="module-links" aria-label="전문 UI 바로가기">
           <button type="button" class="module-link-btn" data-module="tegmate" disabled aria-disabled="true" title="TEGmate 전문 UI — 통합 준비 중이라 아직 사용할 수 없습니다">
@@ -323,7 +304,7 @@ C:\&gt; DVCMATE.EXE<span class="dos-cursor"></span></div>
                       Skill화
                     </button>
                     <div id="composerOptionsWrap" class="composer-options-wrap">
-                      <button type="button" id="composerOptionsBtn" class="btn btn-xs mode-toggle-btn" aria-haspopup="menu" aria-expanded="false" title="실행 옵션 (Plan 모드 · 승인 확인 · 자율 실행)">
+                      <button type="button" id="composerOptionsBtn" class="btn btn-xs mode-toggle-btn" aria-haspopup="menu" aria-expanded="false" title="실행 옵션 (Plan 모드 · 승인 확인 · 세션 참조 · Skill Hub 검색 · 자율 실행)">
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
                           <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
@@ -346,6 +327,21 @@ C:\&gt; DVCMATE.EXE<span class="dos-cursor"></span></div>
                             <small>파일 수정·명령·Job 실행 확인</small>
                           </span>
                           <span id="approvalModeStatePill" class="composer-opt-pill is-on">확인</span>
+                        </button>
+                        <div class="composer-opt-sep"></div>
+                        <button type="button" id="sessionReferenceBtn" class="composer-opt-item" role="menuitemcheckbox" aria-checked="false">
+                          <span class="composer-opt-main">
+                            <strong>다른 세션 참조</strong>
+                            <small id="sessionReferenceHint">같은 워크스페이스의 관련 대화 참고</small>
+                          </span>
+                          <span class="composer-opt-pill">OFF</span>
+                        </button>
+                        <button type="button" id="hubSearchBtn" class="composer-opt-item" role="menuitemcheckbox" aria-checked="true">
+                          <span class="composer-opt-main">
+                            <strong>Skill Hub 검색</strong>
+                            <small>AI가 로컬·기본 스킬 외에 Hub도 검색</small>
+                          </span>
+                          <span class="composer-opt-pill is-on">ON</span>
                         </button>
                         <div class="composer-opt-sep"></div>
                         <button type="button" id="openNightRunBtn" class="composer-opt-item" role="menuitem">
@@ -621,14 +617,6 @@ C:\&gt; DVCMATE.EXE<span class="dos-cursor"></span></div>
               <button type="button" class="thought-seg-btn" data-response-style="caveman">단어만</button>
             </div>
             <div id="cfgResponseStyleDesc" class="field-hint">자세히 배경/원인/해결 절차를 구조화해 설명합니다.</div>
-            <label class="connect-actions">
-              <input type="checkbox" id="cfgHubSearch" checked /> 채팅에서 Skill Hub 검색
-            </label>
-            <div class="field-hint">끄면 AI는 로컬·기본 스킬만 찾습니다. Skill Hub 탭에서는 계속 직접 검색할 수 있습니다.</div>
-            <label class="connect-actions">
-              <input type="checkbox" id="cfgSessionReference" /> 다른 세션 참조
-            </label>
-            <div class="field-hint">이 브라우저에서 같은 워크스페이스의 관련 질문과 답변 일부를 모델에 함께 보냅니다. 임시 채팅은 제외됩니다.</div>
           </div>
         </div>
 

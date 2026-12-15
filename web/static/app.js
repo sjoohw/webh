@@ -1282,8 +1282,6 @@
   }
 
   function openSettingsModal(isFirstUse = false, { focusStorage = false } = {}) {
-    $("cfgHubSearch").checked = hubSearchEnabled();
-    $("cfgSessionReference").checked = referenceEnabled();
     $("settingsModalTitle").textContent = isFirstUse
       ? "처음 사용 설정 안내 (Notice)"
       : "개인 설정 (Settings)";
@@ -1378,10 +1376,7 @@
     sendPresencePing();
     setThoughtMode(state.pendingSettingsThoughtMode, true);
     setResponseStyle(state.pendingSettingsResponseStyle, true);
-    try { localStorage.setItem("webh_hub_search", $("cfgHubSearch").checked ? "1" : "0"); }
-    catch (_) { showToast("Skill Hub 검색 설정을 저장하지 못했습니다."); }
-    try { localStorage.setItem("webh_session_reference", $("cfgSessionReference").checked ? "1" : "0"); }
-    catch (_) { showToast("다른 세션 참조 설정을 저장하지 못했습니다."); }
+
 
     if (relay.connected) {
       try {
@@ -2351,6 +2346,7 @@
   function updateActiveSessionHeader() {
     const ws = getActiveWorkspace();
     const sess = getActiveSession();
+    updateSearchOptions();
     const btn = $("temporaryChatBtn");
     const started = !!(sess?.messages?.length || sess?.uiTurns?.length || (sess && isSessionRunning(sess.id)));
     btn.classList.toggle("hidden", started && !sess?.temporary);
@@ -5949,11 +5945,37 @@
     updatePowerModeButtons();
   }
 
+  function updateSearchOptions() {
+    const temporary = !!getActiveSession()?.temporary;
+    const reference = $("sessionReferenceBtn");
+    reference.disabled = temporary;
+    $("sessionReferenceHint").textContent = temporary
+      ? "임시 채팅에서는 참조하지 않음"
+      : "같은 워크스페이스의 관련 대화 참고";
+    for (const [button, enabled] of [
+      [reference, !temporary && referenceEnabled()],
+      [$("hubSearchBtn"), hubSearchEnabled()],
+    ]) {
+      const pill = button.querySelector(".composer-opt-pill");
+      button.setAttribute("aria-checked", String(enabled));
+      button.classList.toggle("is-active", enabled);
+      pill.classList.toggle("is-on", enabled);
+      pill.textContent = enabled ? "ON" : "OFF";
+    }
+  }
+
+  function toggleSearchOption(key, enabled) {
+    try { localStorage.setItem(key, enabled ? "0" : "1"); }
+    catch (_) { showToast("실행 옵션을 저장하지 못했습니다."); }
+    updateSearchOptions();
+  }
+
   function toggleComposerOptionsMenu(forceOpen = null) {
     const menu = $("composerOptionsMenu");
     const btn = $("composerOptionsBtn");
     if (!menu || !btn) return;
     const willOpen = forceOpen !== null ? Boolean(forceOpen) : menu.classList.contains("hidden");
+    if (willOpen) updateSearchOptions();
     menu.classList.toggle("hidden", !willOpen);
     btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
   }
@@ -12344,6 +12366,8 @@
   $("stopBtn").onclick = () => stopGeneration();
   $("contextMeterBtn").onclick = openContextModal;
   $("closeBtwBtn").onclick = () => $("btwOverlay").classList.add("hidden");
+  $("sessionReferenceBtn").onclick = () => toggleSearchOption("webh_session_reference", referenceEnabled());
+  $("hubSearchBtn").onclick = () => toggleSearchOption("webh_hub_search", hubSearchEnabled());
   $("composerOptionsBtn").onclick = (e) => {
     e.stopPropagation();
     toggleComposerOptionsMenu();

@@ -28,7 +28,7 @@
 
 ```text
 [사용자 로컬 (/user/<계정>)]                              [중앙 사내 서버]
-  브라우저 (순수 HTML/CSS/JS, npm/CDN 0%)  ◀═HTTP/SSE═▶  FastAPI (Python 3.9+ / PyPy) + SQLite (WAL + FTS5)
+  브라우저 (순수 HTML/CSS/JS, npm/CDN 0%)  ◀═HTTP/SSE═▶  FastAPI (Python 3.9+) + SQLite (WAL + FTS5)
             │ ws://127.0.0.1:<동적포트>                        │ 다중 모델 라우팅 + KNOX ID 커스텀 헤더
             ▼ (Origin + 1회성 토큰 + 25s 하트비트)              ▼
   Go 단일 바이너리 로컬 에이전트 (외부 모듈 0%)            사내 LLM 엔드포인트 (단일/다중)
@@ -189,7 +189,7 @@ cp .env.example .env
 
 ### 4. 중앙 FastAPI 웹 서버 실행
 
-Python 3.9+ (또는 PyPy 3.9+, `requirements.txt` 설치 필요) 환경에서 실행합니다:
+Python 3.9+ (`requirements.txt` 설치 필요) 환경에서 실행합니다. 실행 스크립트는 `.venv/bin/python3` → PATH의 `python3`/`python` 순서로 찾고, `PYTHON_BIN`으로 직접 지정할 수 있습니다:
 
 ```bash
 # bash 환경

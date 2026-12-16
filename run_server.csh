@@ -78,12 +78,6 @@ if ( $?PYTHON_BIN ) then
     if ( "$PYTHON_BIN" != "" ) set PY_CMD = "$PYTHON_BIN"
 endif
 
-if ( "$PY_CMD" == "" && -x "$ROOT_DIR/.venv/bin/pypy3" ) then
-    set PY_CMD = "$ROOT_DIR/.venv/bin/pypy3"
-endif
-if ( "$PY_CMD" == "" && -x "$ROOT_DIR/.venv/bin/pypy" ) then
-    set PY_CMD = "$ROOT_DIR/.venv/bin/pypy"
-endif
 if ( "$PY_CMD" == "" && -x "$ROOT_DIR/.venv/bin/python3" ) then
     set PY_CMD = "$ROOT_DIR/.venv/bin/python3"
 endif
@@ -91,14 +85,6 @@ if ( "$PY_CMD" == "" && -x "$ROOT_DIR/.venv/bin/python" ) then
     set PY_CMD = "$ROOT_DIR/.venv/bin/python"
 endif
 
-if ( "$PY_CMD" == "" ) then
-    which pypy3 >& /dev/null
-    if ( $status == 0 ) set PY_CMD = "pypy3"
-endif
-if ( "$PY_CMD" == "" ) then
-    which pypy >& /dev/null
-    if ( $status == 0 ) set PY_CMD = "pypy"
-endif
 if ( "$PY_CMD" == "" ) then
     which python3 >& /dev/null
     if ( $status == 0 ) set PY_CMD = "python3"
@@ -109,7 +95,7 @@ if ( "$PY_CMD" == "" ) then
 endif
 
 if ( "$PY_CMD" == "" ) then
-    echo "[ERROR] Python 3.9+ / PyPy3 not found. Create .venv or setenv PYTHON_BIN /path/to/python3"
+    echo "[ERROR] Python 3.9+ not found. Create .venv or setenv PYTHON_BIN /path/to/python3"
     exit 1
 endif
 

@@ -28,10 +28,13 @@ fi
 # Guard against accidentally running with Python < 3.9
 "$PYTHON_BIN" -c 'import sys; assert sys.version_info >= (3, 9), f"Python 3.9+ compatible PyPy required, got {sys.version}"'
 
-if [[ -f "$ROOT_DIR/.env" ]]; then
+# ENV_FILE overrides the .env location (relative paths are from the repo root)
+ENV_PATH="${ENV_FILE:-.env}"
+[[ "$ENV_PATH" = /* ]] || ENV_PATH="$ROOT_DIR/$ENV_PATH"
+if [[ -f "$ENV_PATH" ]]; then
   set -a
-  # shellcheck disable=SC1091
-  source "$ROOT_DIR/.env"
+  # shellcheck disable=SC1090
+  source "$ENV_PATH"
   set +a
 fi
 

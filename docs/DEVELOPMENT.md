@@ -205,6 +205,8 @@ bash scripts/run_server.sh
 `.env`를 먼저 읽습니다. start command는 `uvicorn main:app --host 0.0.0.0 --port 8080` 또는 `python -m server.run` 중 하나를 씁니다.
 재배포 때 컨테이너 파일시스템이 초기화되면 `./data/`의 DB가 사라지므로 `DB_PATH`를 영구 볼륨으로 지정하세요
 (예: `DB_PATH=../sharedworkspace/skill_hub.db`, 상대 경로는 저장소 루트 기준, 백업은 같은 폴더 `backups/`).
+`.env` 위치를 바꾸려면 운영 환경변수 `ENV_FILE`을 지정하세요(예: `ENV_FILE=../sharedworkspace/.env`, 상대 경로는 저장소 루트 기준).
+지정하지 않으면 저장소 루트의 `.env`를 씁니다. 이미 설정된 환경변수는 `.env` 값보다 우선합니다.
 
 **무중단 재시작 (`restart`, Linux)**: 새 서버 프로세스를 같은 포트로 먼저 띄운 뒤 기존 프로세스를 내립니다.
 새 접속자는 끊김 없이 새 서버로 가고, 이미 답변을 받던 연결은 기존 프로세스에서 끝까지 마칩니다

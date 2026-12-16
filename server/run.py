@@ -45,6 +45,14 @@ def load_dotenv_file(env_path: Path) -> None:
             os.environ.setdefault(key, val)
 
 
+def env_file_path(root_dir: Path) -> Path:
+    """.env location: ENV_FILE env var if set (relative = from repo root), else <repo root>/.env."""
+    raw = os.environ.get("ENV_FILE", "").strip()
+    if not raw:
+        return root_dir / ".env"
+    return (root_dir / os.path.expanduser(raw)).resolve()
+
+
 class _QuietPollingAccessFilter(logging.Filter):
     """Drop repetitive 200 OK heartbeat/health lines so server.log stays small for months."""
 
@@ -237,7 +245,7 @@ def main() -> None:
         raise SystemExit(f"Python 3.9+ required, got {sys.version}")
 
     root_dir = Path(__file__).resolve().parent.parent
-    load_dotenv_file(root_dir / ".env")
+    load_dotenv_file(env_file_path(root_dir))
 
     if "--watchdog" in sys.argv[1:]:
         _run_watchdog(root_dir)

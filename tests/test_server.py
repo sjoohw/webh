@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import io
+import os
 import json
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -2548,6 +2550,17 @@ class TestWebHarnessPlatform(unittest.TestCase):
         import main
         from fastapi import FastAPI
         self.assertIsInstance(main.app, FastAPI)
+
+    def test_env_file_path_follows_env_file_var(self):
+        from server.run import env_file_path
+        root = Path("/srv/webh")
+        with mock.patch.dict(os.environ, {"ENV_FILE": ""}):
+            self.assertEqual(env_file_path(root), root / ".env")
+        with mock.patch.dict(os.environ, {"ENV_FILE": "../sharedworkspace/.env"}):
+            self.assertEqual(env_file_path(root), (root / "../sharedworkspace/.env").resolve())
+        absolute = Path("/etc/webh/prod.env").resolve()
+        with mock.patch.dict(os.environ, {"ENV_FILE": str(absolute)}):
+            self.assertEqual(env_file_path(root), absolute)
 
     def test_admin_user_list_counts_only_chat_requests(self):
         h = {"X-Knox-Id": "carol.park", "X-Agent-User": "carol"}

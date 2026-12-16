@@ -195,10 +195,10 @@ class Settings:
     app_title: str = field(
         default_factory=lambda: os.getenv("APP_TITLE", "DVCmate")
     )
+    # A relative DB_PATH is taken from the repo root, not the current directory, so the same .env works
+    # whichever way the server is started (e.g. DB_PATH=../sharedworkspace/skill_hub.db outside the deploy dir)
     db_path: Path = field(
-        default_factory=lambda: Path(
-            os.getenv("DB_PATH", str(Path(__file__).resolve().parent.parent / "data" / "skill_hub.db"))
-        )
+        default_factory=lambda: (Path(__file__).resolve().parent.parent / os.getenv("DB_PATH", "data/skill_hub.db")).resolve()
     )
     # Shared folder where local agents prove their OS account by creating a file (owner = whoami).
     # Must be reachable at the same path from users' machines (e.g. under /user/). Default: next to the DB.

@@ -73,6 +73,7 @@
     hubCategories: [],
     hubCategoryFilter: "",
     hubDomains: [],
+    disabledDomains: [],
     hubDomainFilter: "",
     hubTags: [],
     hubSort: "popular",
@@ -789,7 +790,7 @@
         <td>${p.live === "running" ? '<span class="admin-live is-running">⚡ LLM 실행 중</span>' : p.live === "online" ? '<span class="admin-live is-online">● 접속 중</span>' : ""}</td>
         <td class="mono-cell">${escapeHtml(p.first_seen_at || "-")}</td>
         <td class="mono-cell">${escapeHtml(p.last_seen_at || "-")}</td>
-        <td class="mono-cell">${Number(p.hit_count || 0)}</td>
+        <td class="mono-cell">${Number(p.action_count || 0)}</td>
         <td>
           <div class="admin-row-actions">
             ${p.whoami ? `<button type="button" class="btn btn-xs ${isBl ? "btn-ghost" : "btn-danger"} admin-bl-toggle-btn">${isBl ? "해제" : "차단"}</button>` : ""}
@@ -4288,6 +4289,7 @@
       const res = await fetch(`/api/skills/defaults${qs}`, { headers: apiHeaders() });
       if (!res.ok) return;
       const data = await res.json();
+      state.disabledDomains = data.disabled_domains || [];
       state.defaultSkills = Array.isArray(data.items) ? data.items : [];
       state.defaultSkillCategories = Array.isArray(data.categories) ? data.categories : [];
       if (
@@ -4439,7 +4441,7 @@
 
   function getLocalSkillDomain(sk) {
     if (!sk) return DEFAULT_HUB_DOMAIN;
-    return normalizeDomainClient(state.localSkillDomains[sk.slug] || sk.domain);
+    return normalizeDomainClient(sk.domain || state.localSkillDomains[sk.slug]);
   }
 
   // Server skills carry `domain` from the API; older servers: Default -> 공통, Tech -> HSPICE
@@ -4506,7 +4508,7 @@
       }
       if (start < 0) return;
       const turn = sessionMessages.slice(start);
-      const skillIds = collectTurnHubSkillIds(turn, explicit);
+      const skillIds = collectTurnHubSkillIds(turn, explicit).slice(0, 20);
       if (!skillIds.length) return;
       // Small upload: tool results and long texts are cut here, the server trims further
       const cut = (v, n) => {
@@ -4516,8 +4518,8 @@
       const messages = turn.slice(-80).map((m) => {
         const out = { role: m.role, content: cut(m.content || "", m.role === "tool" ? 400 : 2000) };
         if (Array.isArray(m.tool_calls)) {
-          out.tool_calls = m.tool_calls.map((tc) => ({
-            function: { name: tc?.function?.name || "", arguments: cut(tc?.function?.arguments || "", 300) },
+          out.tool_calls = m.tool_calls.slice(0, 8).map((tc) => ({
+            function: { name: cut(tc?.function?.name || "", 127), arguments: cut(tc?.function?.arguments || "", 300) },
           }));
         }
         return out;
@@ -4549,7 +4551,7 @@
   function localSkillsPayload() {
     const locals = Array.isArray(relay.localSkills) ? relay.localSkills : [];
     // Not read yet -> "" (unknown): the server never filters those out
-    return locals.map((sk) => (sk && sk.slug ? { ...sk, domain: state.localSkillDomains[sk.slug] || sk.domain || "" } : sk));
+    return locals.filter((sk) => !state.disabledDomains.includes(getLocalSkillDomain(sk))).map((sk) => (sk && sk.slug ? { ...sk, domain: sk.domain || state.localSkillDomains[sk.slug] || "" } : sk));
   }
 
   function loadLocalSkillVersions() {
@@ -4704,7 +4706,7 @@
     bar.classList.toggle("hidden", totalAll === 0);
     bar.innerHTML = "";
     const cur = state.defaultSkillDomainFilter || "ALL";
-    const chips = [{ id: "ALL", label: "전체 Domain", n: totalAll }, ...HUB_DOMAINS.map((d) => ({ id: d.id, label: d.label, n: counts[d.id] || 0 }))];
+    const chips = [{ id: "ALL", label: "전체 Domain", n: totalAll }, ...HUB_DOMAINS.filter((d) => !state.disabledDomains.includes(d.id)).map((d) => ({ id: d.id, label: d.label, n: counts[d.id] || 0 }))];
     chips.forEach((c) => {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -4726,7 +4728,7 @@
     const toggleAllBtn = $("toggleAllSkillCatsBtn");
     const total = state.defaultSkills.length;
     const enabledTotal = getEnabledDefaultSkills().length;
-    const allLocalSkills = relay.connected && Array.isArray(relay.localSkills) ? relay.localSkills : [];
+    const allLocalSkills = relay.connected ? localSkillsPayload() : [];
     const query = (state.defaultSkillSearch || "").trim().toLowerCase();
 
     // Domain filter first (HSPICE / TEG / TCAD / 공통), then categories inside it
@@ -5328,6 +5330,7 @@
     bar.appendChild(allBtn);
 
     HUB_DOMAINS.forEach((d) => {
+      if (!(d.id in counts)) return;
       const btn = document.createElement("button");
       btn.type = "button";
       const active = state.hubDomainFilter === d.id;
@@ -5765,9 +5768,7 @@
     if (!s) return 0;
     const known = Number(state.localSkillHubIds[s] || 0);
     if (known > 0) return known;
-    // Installed before origins were tracked: fall back to a Hub skill with the same slug
-    const hit = (state.hubSkills || []).find((h) => h && h.slug === s);
-    return hit ? Number(hit.id) || 0 : 0;
+    return 0;
   }
 
   // A local copy of a Hub skill was applied (LLM load_skill, or the user's /slug). Sent at most once
@@ -6018,7 +6019,10 @@
     if (!approvalActive) badges.push(approvalText);
     if (nightActive) badges.push("자율실행");
     if (optBtn) optBtn.classList.toggle("is-active", badges.length > 0);
-    if (optLabel) optLabel.textContent = badges.length ? `실행 옵션 · ${badges.join("·")}` : "실행 옵션";
+    if (optLabel) optLabel.textContent = "실행 옵션";
+    if (optBtn) optBtn.title = badges.length
+      ? `실행 옵션 · 켜짐: ${badges.join(" · ")}`
+      : "실행 옵션 (Plan 모드 · 승인 확인 · 세션 참조 · Skill Hub 검색 · 자율 실행)";
 
     const acCheck = $("autoCompactCheck");
     if (acCheck) acCheck.checked = state.autoCompact;
@@ -10994,11 +10998,12 @@
       `- **권장 슬러그**: \`${suggestedSlug}\``,
       "",
       "**진행 규칙:**",
-      "1. 스킬로 정제하기 전에 추가로 확인이 필요한 조건·예외·옵션이 있다면 먼저 나에게 질문해 주세요.",
-      "2. 추가 질문이 없거나 확인이 끝나면, 개인 경로(`/user/...`)·내부 IP·시크릿을 `<WORKSPACE_PATH>`, `<INTERNAL_HOST>`, `<SECRET>`으로 마스킹하고 YAML frontmatter(`name`, `title`, `description`, `category: " + techName + "`, `tags`)를 포함한 완성된 `SKILL.md`를 작성하세요.",
+      "1. 먼저 `load_skill(\"skill-authoring\")`으로 Skill 작성 가이드를 읽고 그 기준(의도 파악, description 작성, 검증된 절차만, 부속 파일, 저장 전 점검)을 따르세요. 가이드를 열 수 없으면 아래 규칙만 지키세요.",
+      "2. 대화에서 답을 먼저 뽑고, 추가로 확인이 필요한 조건·예외·옵션만 짧게 질문하세요.",
+      "3. 개인 경로(`/user/...`)·내부 IP·시크릿을 `<WORKSPACE_PATH>`, `<INTERNAL_HOST>`, `<SECRET>`으로 마스킹하고, YAML frontmatter(`name`, `title`, `description`(무엇을 + 언제 쓰는지), `category: " + techName + "`, `tags`)를 포함한 완성된 `SKILL.md`를 작성하세요.",
       relay.connected
-        ? "3. 작성이 완료되면 반드시 `save_local_skill` 툴을 호출해 내 로컬 스킬 목록(`~/.agent-harness/skills/`)에 바로 저장하고, 저장된 슬러그와 핵심 요약만 간결하게 안내해 주세요."
-        : "3. 현재 로컬 에이전트가 미연결 상태이므로 완성된 `SKILL.md` 전체를 마크다운 코드 블록으로 출력해 주세요.",
+        ? "4. 작성이 완료되면 `save_local_skill` 툴로 내 로컬 스킬 목록(`~/.agent-harness/skills/`)에 저장하고, 저장된 슬러그와 핵심 요약, 이 Skill을 시험해 볼 요청 문장 2~3개만 간결하게 안내해 주세요."
+        : "4. 현재 로컬 에이전트가 미연결 상태이므로 완성된 `SKILL.md` 전체를 마크다운 코드 블록으로 출력해 주세요.",
     ].join("\n");
 
     closeModal("extractSkillModal");
@@ -12249,8 +12254,8 @@
   $("adminAccessCopyTsvBtn")?.addEventListener("click", async () => {
     const pairs = state.adminAccessReport?.pairs || [];
     const lines = [
-      "KNOX_ID\twhoami\tfirst_seen_at\tlast_seen_at\thit_count",
-      ...pairs.map((p) => `${p.knox_id || "-"}\t${p.whoami || "-"}\t${p.first_seen_at || ""}\t${p.last_seen_at || ""}\t${p.hit_count || 0}`),
+      "KNOX_ID\twhoami\tfirst_seen_at\tlast_seen_at\taction_count",
+      ...pairs.map((p) => `${p.knox_id || "-"}\t${p.whoami || "-"}\t${p.first_seen_at || ""}\t${p.last_seen_at || ""}\t${p.action_count || 0}`),
     ];
     const ok = await copyToClipboard(lines.join("\n"));
     showToast(ok ? `접속 기록 ${pairs.length}건을 TSV로 복사했습니다. (엑셀에 바로 붙여넣기 가능)` : "복사에 실패했습니다.");

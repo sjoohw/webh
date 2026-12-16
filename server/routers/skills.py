@@ -22,12 +22,14 @@ from server.db import (
     SkillDB,
     bump_version,
     SKILL_DOMAINS,
+    disabled_domains,
     normalize_category,
     normalize_co_authors,
     normalize_domain,
     normalize_version,
     slugify,
 )
+from server.skill_domains import server_skill_domain
 from server.default_skills import list_default_skill_catalog, read_default_skill
 from server.llm import LLMClient, LLMClientError
 from server.security import SlidingWindowLimiter, scan_skill_content
@@ -35,6 +37,7 @@ from server.security import SlidingWindowLimiter, scan_skill_content
 router = APIRouter(prefix="/api/skills", tags=["skills"])
 
 EXTRACT_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "extract_skill.txt"
+SKILL_AUTHORING_SLUG = "skill-authoring"
 
 _USER_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 _PRIVATE_IPV4_RE = re.compile(
@@ -570,9 +573,10 @@ def get_skill_categories(
 
 @router.get("/domains")
 def get_skill_domains(request: Request) -> Dict[str, Any]:
-    """Skill count per Domain (HSPICE / TEG / TCAD / 공통), always all four in fixed order."""
+    """Skill counts for enabled domains in fixed order."""
     db = _get_db(request)
-    return {"items": db.list_domains(), "domains": list(SKILL_DOMAINS)}
+    enabled = [d for d in SKILL_DOMAINS if d not in disabled_domains()]
+    return {"items": [r for r in db.list_domains() if r["domain"] in enabled], "domains": enabled}
 
 
 @router.get("/usage/top")
@@ -635,7 +639,9 @@ def get_default_skills(
         )
     else:
         items, categories = list_default_skill_catalog(settings.default_skills_dir)
-    return {"items": items, "categories": categories, "count": len(items)}
+    disabled = disabled_domains()
+    items = [sk for sk in items if server_skill_domain(sk) not in disabled]
+    return {"items": items, "categories": categories, "count": len(items), "disabled_domains": sorted(disabled)}
 
 
 @router.get("/defaults/{slug:path}")
@@ -1586,6 +1592,10 @@ async def extract_skill_from_chat(
     transcript = mask_sensitive_paths(joined)
 
     system_prompt = EXTRACT_PROMPT_PATH.read_text(encoding="utf-8")
+    # Same writing standard as chat Skill화: append the server `skill-authoring` guide when present
+    guide = read_default_skill(_get_settings(request).default_skills_dir, SKILL_AUTHORING_SLUG) or {}
+    if guide.get("content_md"):
+        system_prompt += "\n\n# 작성 기준 (skill-authoring 가이드)\n" + parse_frontmatter(guide["content_md"])[1]
     llm = _get_llm(request)
 
     meta_hints: List[str] = []

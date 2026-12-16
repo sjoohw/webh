@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -159,5 +160,64 @@ func TestExtMCPSession(t *testing.T) {
 	}
 	if r := call("tools/call", `{"name":"nope","arguments":{}}`); r["isError"] != true {
 		t.Fatalf("unknown tool must be an error: %v", r)
+	}
+}
+
+func TestDomainAndHubUsage(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	const content = "---\nname: demo\ndomain: TCAD\n---\nmesh"
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	w, _ := z.Create("SKILL.md")
+	_, _ = w.Write([]byte(content))
+	_ = z.Close()
+	calls := make(chan string, 5)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/skills/42":
+			_, _ = w.Write([]byte(`{"slug":"demo"}`))
+		case "/api/skills/42/download":
+			_, _ = w.Write(buf.Bytes())
+		case "/api/skills/42/use":
+			var got map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&got)
+			if got["actor"] != "llm" || got["channel"] != "ext" {
+				t.Error(got)
+			}
+			calls <- got["action"]
+			w.WriteHeader(503)
+		default:
+			t.Error(r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	c := &extClient{base: server.URL, user: "tester", hc: server.Client()}
+	ctx := context.Background()
+	if _, err := installHubSkill(ctx, c, 42); err != nil {
+		t.Fatal(err)
+	}
+	items, err := listLocalSkillMeta()
+	if err != nil || len(items) != 1 || items[0].Domain != "tcad" {
+		t.Fatal(items, err)
+	}
+	bundle := &extBundle{DisabledDomains: []string{"tcad"}}
+	if len(bundle.localSkills()) != 0 {
+		t.Fatal("disabled skill exposed")
+	}
+	payload, _ := json.Marshal(items)
+	if !strings.Contains(string(payload), `"domain":"tcad"`) {
+		t.Fatal(string(payload))
+	}
+	c.reportLocalLoad(ctx, "demo", "changed")
+	c.reportLocalLoad(ctx, "other", content)
+	if len(calls) != 1 {
+		t.Fatal("unverified origin")
+	}
+	c.reportLocalLoad(ctx, "demo", content)
+	c.reportLocalLoad(ctx, "demo", content)
+	if len(calls) != 2 || <-calls != "install" || <-calls != "load" {
+		t.Fatal("incorrect usage")
 	}
 }

@@ -95,7 +95,7 @@ LLM이 **내 OS 계정과 내 Workspace 폴더**에서 직접 파일을 읽고 �
 <img src="docs/images/skill-hub.png" alt="Skill Hub: Domain(HSPICE·TEG·TCAD·공통)과 카테고리·태그 필터, 인기 스킬 Top 5, 스킬 카드" width="900" />
 </div>
 
-- **대화를 그대로 Skill로**: 채팅 하단의 `Skill화` 버튼으로 현재 대화를 재사용 가능한 스킬 문서로 추출합니다.
+- **대화를 그대로 Skill로**: 채팅 하단의 `Skill화` 버튼으로 현재 대화를 재사용 가능한 스킬 문서로 추출합니다. LLM은 기본 스킬 `skill-authoring`(Anthropic skill-creator 원칙 기반)의 작성 기준을 따르고, 다시 쓸 만한 절차가 나오면 먼저 Skill화를 제안합니다. name·description이 없는 SKILL.md는 저장 전에 되돌려 고치게 합니다.
 - **Domain과 카테고리**: 스킬은 먼저 **Domain**(HSPICE · TEG · TCAD · 공통)으로, 그 안에서 카테고리(공정/Tech)로 나뉩니다. Domain은 스킬 frontmatter의 `domain:` 한 줄로 정하며, 없으면 HSPICE입니다.
 - **찾기와 받기**: 전문 검색, Domain·카테고리·태그 필터, 인기순·사용순 정렬, Top 5, 상위 기여자를 제공합니다. `받기`를 누르면 내 PC 스킬로 설치됩니다.
 - **자동 활용 (Domain 우선)**: 질문 키워드로 Domain을 먼저 추정해(예: netlist·`.lis` → HSPICE, GDS·KLayout·pad → TEG, sdevice·mesh·도핑 → TCAD) 그 Domain과 공통 스킬만 후보로 두고, 그 안에서 관련 스킬을 LLM이 스스로 찾아 읽습니다. Domain을 특정할 키워드가 없으면 전체에서 고릅니다.

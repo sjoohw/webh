@@ -243,6 +243,36 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertIn("event: done", res.text)
         self.assertEqual(self.fake_llm.calls[-1]["extra_headers"], {"X-Knox-Id": "hong.gildong"})
 
+    def test_skill_authoring_guide_is_a_default_skill_and_feeds_extract(self):
+        from server.default_skills import read_default_skill
+        guide = read_default_skill(self.app.state.settings.default_skills_dir, "skill-authoring")
+        self.assertIsNotNone(guide)
+        self.assertIn("description", guide["content_md"])
+        self.client.post(
+            "/api/skills/extract",
+            headers={"X-Agent-User": "tester"},
+            json={"messages": [{"role": "user", "content": "Vth 추출 절차를 정리"}], "title": "Vth"},
+        )
+        system = self.fake_llm.calls[-1]["messages"][0]["content"]
+        self.assertIn("작성 기준 (skill-authoring 가이드)", system)
+        self.assertNotIn("name: skill-authoring", system)
+
+    def test_save_local_skill_without_frontmatter_is_sent_back(self):
+        from server.routers.chat import _partition_tool_calls, _skill_save_problem
+        good = "---\nname: vth-guide\ntitle: Vth\ndescription: Id-Vg에서 Vth를 뽑는 절차. Vth 추출을 요청하면 사용.\n---\n\n## 핵심 절차\n1. 선형 영역 Id-Vg를 읽고 gm 최대점에서 외삽한다.\n"
+        self.assertIsNone(_skill_save_problem({"content_md": good}))
+        self.assertIn("frontmatter", _skill_save_problem({"content_md": "## 절차\n그냥 메모"}))
+        self.assertIn("name", _skill_save_problem({"content_md": good.replace("vth-guide", "Vth Guide")}))
+        self.assertIn("description", _skill_save_problem({"content_md": good.replace("Id-Vg에서 Vth를 뽑는 절차. Vth 추출을 요청하면 사용.", "Vth")}))
+
+        def call(md):
+            return {"id": "c1", "type": "function", "function": {"name": "save_local_skill", "arguments": json.dumps({"slug": "x", "content_md": md})}}
+
+        _, local, errors = _partition_tool_calls(self.app.state.db, [call("메모만")], set(), True)
+        self.assertEqual((len(local), len(errors)), (0, 1))
+        _, local, errors = _partition_tool_calls(self.app.state.db, [call(good)], set(), True)
+        self.assertEqual((len(local), len(errors)), (1, 0))
+
     def test_extract_skill_masks_personal_paths_ips_and_secrets(self):
         self.fake_llm.scripted_responses = [
             {
@@ -2505,6 +2535,31 @@ class TestWebHarnessPlatform(unittest.TestCase):
         self.assertEqual(res_btw.status_code, 200)
         self.assertIn("응답 스타일: 단어만", fake.calls[-1]["messages"][0]["content"])
 
+    def test_relative_db_path_resolves_from_repo_root(self):
+        import os
+        from pathlib import Path
+        from unittest import mock
+        from server.config import Settings
+        root = Path(__file__).resolve().parent.parent
+        with mock.patch.dict(os.environ, {"DB_PATH": "../sharedworkspace/skill_hub.db"}):
+            self.assertEqual(Settings().db_path, (root.parent / "sharedworkspace" / "skill_hub.db").resolve())
+
+    def test_root_main_exposes_app(self):
+        import main
+        from fastapi import FastAPI
+        self.assertIsInstance(main.app, FastAPI)
+
+    def test_admin_user_list_counts_only_chat_requests(self):
+        h = {"X-Knox-Id": "carol.park", "X-Agent-User": "carol"}
+        for i in range(3):
+            self.client.post("/api/presence", headers=h, json={"client_id": f"tab{i}"})
+        self.client.get("/api/skills", headers=h)
+        pair = lambda: next(p for p in self.app.state.db.list_access_identity_pairs()["pairs"] if p["whoami"] == "carol")
+        self.assertEqual(pair()["action_count"], 0)
+        self.client.post("/api/chat/btw", headers=h, json={})
+        self.client.post("/api/chat/btw", headers=h, json={})
+        self.assertEqual(pair()["action_count"], 2)
+
     def test_admin_only_deduplicated_access_identity_pairs(self):
         from server.security import hash_admin_password
 
@@ -3338,6 +3393,45 @@ class TestLlmSkillRating(unittest.TestCase):
 
     def tearDown(self):
         self.tmpdir.cleanup()
+
+    def test_rating_response_and_input_bounds(self):
+        from server.routers.chat import _parse_ratings, RATING_BODY_LIMIT
+
+        valid = '{"ratings":[{"stars":5}]}'
+        self.assertEqual(_parse_ratings('{} {"ratings":42} ' + valid), [{"stars": 5}])
+        fence = chr(96) * 3
+        self.assertEqual(_parse_ratings('{"ratings":[]} ' + fence + 'json ' + valid + fence), [{"stars": 5}])
+        url = "/api/chat/rate_skills"
+        for body in [
+            {"skill_ids": [1] * 21},
+            {"messages": [{"role": "user"}] * 121},
+            {"messages": [{"role": "user", "content": "x" * 2049}]},
+            {"messages": [{"role": "assistant", "tool_calls": [{"function": {}}] * 9}]},
+            {"messages": [{"role": "assistant", "tool_calls": [{"function": {"arguments": "x" * 321}}]}]},
+        ]:
+            self.assertEqual(self.client.post(url, json=body).status_code, 422)
+        self.assertEqual(self.client.post(url, content=b"x" * (RATING_BODY_LIMIT + 1)).status_code, 413)
+
+    def test_domain_collision_migration(self):
+        from server.db import DuplicateSkillError
+        with self.db.connect() as conn:
+            conn.execute("DROP INDEX idx_skills_domain_category_title")
+            conn.execute("CREATE UNIQUE INDEX idx_skills_category_title ON skills(lower(category), lower(trim(title)))")
+        self.db._init_schema()
+        fields = dict(title="TEG pad 검사", category="TEG", description="x", content_md="x", tags=[])
+        self.db.create_skill(slug="teg-pad-check", author="lee", domain="tcad", **fields)
+        self.db.update_skill(self.sid, **fields)
+        with self.assertRaises(DuplicateSkillError):
+            self.db.update_skill(self.sid, domain="tcad", **fields)
+
+    def test_disabled_domain_discovery(self):
+        from unittest.mock import patch
+        from server.skill_domains import allowed_domains, domain_allowed
+        with patch.dict("os.environ", {"DVCMATE_DISABLED_DOMAINS": "TEG,spice"}):
+            self.assertFalse(domain_allowed("teg", []))
+            self.assertEqual(allowed_domains(["teg"]), ["common"])
+            self.assertEqual(self.client.get("/api/skills/domains").json()["domains"], ["tcad", "common"])
+            self.assertEqual(self.client.get("/api/skills").json()["items"], [])
 
     def _rate(self, ratings, skill_ids=None):
         self.fake_llm.scripted_responses = [{"role": "assistant", "content": json.dumps({"ratings": ratings}, ensure_ascii=False)}]

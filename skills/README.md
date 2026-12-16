@@ -9,6 +9,7 @@
 skills/
   Default/                        # 기본 카테고리 (전 사용자 Default ON, 개별/전체 OFF 가능)
     large-log-triage.md           # 단일 Markdown 스킬
+    skill-authoring/SKILL.md      # Skill 작성·개선 가이드 (Skill화 때 LLM이 먼저 읽음)
     common-kit/                   # 멀티파일(예제 코드/스크립트 포함) 스킬 폴더
       SKILL.md
       examples/run.sp

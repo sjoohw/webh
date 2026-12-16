@@ -1,7 +1,7 @@
 """Domain-first skill routing: guess which Domain (HSPICE / TEG / TCAD) a request is about, then keep
 only skills of that Domain plus 공통 (common) before the usual keyword ranking.
 
-Domain values and their spelling rules live in server.db (SKILL_DOMAINS, normalize_domain).
+Domain values and their spelling rules live in server.db (SKILL_DOMAINS, disabled_domains, normalize_domain).
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from server.db import DEFAULT_SKILL_DOMAIN, SKILL_DOMAINS, normalize_domain
+from server.db import DEFAULT_SKILL_DOMAIN, SKILL_DOMAINS, disabled_domains, normalize_domain
 
 DOMAIN_LABELS: Dict[str, str] = {"hspice": "HSPICE", "teg": "TEG", "tcad": "TCAD", "common": "공통"}
 
@@ -63,6 +63,8 @@ def detect_query_domains(text: str) -> Tuple[List[str], Dict[str, List[str]]]:
 def domain_allowed(skill_domain: Optional[str], detected: Sequence[str]) -> bool:
     """A skill passes when nothing was detected, its Domain is unknown (empty: e.g. local skills sent
     by an agent that does not read `domain:`), it is 공통, or its Domain was detected."""
+    if normalize_domain(skill_domain) in disabled_domains():
+        return False
     if not detected or not str(skill_domain or "").strip():
         return True
     dom = normalize_domain(skill_domain)
@@ -102,7 +104,8 @@ def describe_detection(detected: Sequence[str], hits: Mapping[str, Sequence[str]
 
 
 def allowed_domains(detected: Sequence[str]) -> Optional[List[str]]:
-    """Domains to keep in a Hub query: detected + 공통, or None for no restriction."""
-    if not detected:
+    """Intersect detected domains with enabled modules; never drop common."""
+    disabled = disabled_domains()
+    if not detected and not disabled:
         return None
-    return list(dict.fromkeys([*detected, "common"]))
+    return [d for d in dict.fromkeys([*(detected or SKILL_DOMAINS), "common"]) if d not in disabled]

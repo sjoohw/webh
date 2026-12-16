@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS access_identity_pairs (
     first_seen_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     last_seen_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
     hit_count     INTEGER NOT NULL DEFAULT 1,
+    action_count  INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (knox_id, os_user)
 );
 
@@ -218,6 +219,12 @@ def normalize_domain(raw: Optional[str], default: str = DEFAULT_SKILL_DOMAIN) ->
     """Map any accepted spelling to one of SKILL_DOMAINS; unknown or empty -> ``default``."""
     key = re.sub(r"[^0-9a-z가-힣]+", "", str(raw or "").strip().lower())
     return _DOMAIN_ALIASES.get(key, default)
+
+
+def disabled_domains() -> set:
+    """Deployment-wide opt-out for skill discovery. Common skills remain available."""
+    raw = os.getenv("DVCMATE_DISABLED_DOMAINS", "")
+    return {normalize_domain(v, default="") for v in raw.split(",")} - {"", "common"}
 
 
 class DuplicateSkillError(ValueError):
@@ -576,6 +583,10 @@ class SkillDB:
                 if col_name not in note_cols:
                     conn.execute(f"ALTER TABLE skill_llm_rating_notes ADD COLUMN {col_name} {col_def}")
 
+            pair_cols = {r["name"] for r in conn.execute("PRAGMA table_info(access_identity_pairs)").fetchall()}
+            if "action_count" not in pair_cols:
+                conn.execute("ALTER TABLE access_identity_pairs ADD COLUMN action_count INTEGER NOT NULL DEFAULT 0")
+
             like_cols = {r["name"] for r in conn.execute("PRAGMA table_info(skill_likes)").fetchall()}
             for col_name, col_def in (
                 ("os_user", "TEXT NOT NULL DEFAULT ''"),
@@ -594,9 +605,10 @@ class SkillDB:
                     "ON skill_likes(skill_id, lower(knox_id)) WHERE knox_id != ''"
                 )
                 conn.execute(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_skills_category_title "
-                    "ON skills(lower(category), lower(trim(title)))"
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_skills_domain_category_title "
+                    "ON skills(domain, lower(category), lower(trim(title)))"
                 )
+                conn.execute("DROP INDEX IF EXISTS idx_skills_category_title")
             except sqlite3.OperationalError:
                 pass
             try:
@@ -771,15 +783,15 @@ class SkillDB:
             dup = conn.execute(
                 """
                 SELECT id, title, slug FROM skills
-                WHERE lower(category) = lower(?)
+                WHERE domain = ? AND lower(category) = lower(?)
                   AND (lower(trim(title)) = lower(?) OR lower(slug) = lower(?))
                 LIMIT 1
                 """,
-                (clean_category, clean_title, base_slug),
+                (clean_domain, clean_category, clean_title, base_slug),
             ).fetchone()
             if dup:
                 raise DuplicateSkillError(
-                    f"카테고리 '{clean_category}' 내에 동일한 이름의 스킬('{dup['title']}')이 이미 존재합니다. 다른 스킬 이름을 입력해 주세요."
+                    f"Domain '{clean_domain}'의 카테고리 '{clean_category}' 내에 동일한 이름의 스킬('{dup['title']}')이 이미 존재합니다. 다른 스킬 이름을 입력해 주세요."
                 )
 
             candidate = base_slug
@@ -882,19 +894,23 @@ class SkillDB:
             if not existing:
                 return None
 
+            existing_domain = (
+                normalize_domain(existing["domain"]) if "domain" in existing.keys() else DEFAULT_SKILL_DOMAIN
+            )
+            clean_domain = normalize_domain(domain, default=existing_domain) if domain else existing_domain
             dup = conn.execute(
                 """
                 SELECT id, title FROM skills
-                WHERE id != ?
+                WHERE id != ? AND domain = ?
                   AND lower(category) = lower(?)
                   AND lower(trim(title)) = lower(?)
                 LIMIT 1
                 """,
-                (skill_id, clean_category, clean_title),
+                (skill_id, clean_domain, clean_category, clean_title),
             ).fetchone()
             if dup:
                 raise DuplicateSkillError(
-                    f"카테고리 '{clean_category}' 내에 동일한 이름의 스킬('{dup['title']}')이 이미 존재합니다. 다른 스킬 이름을 입력해 주세요."
+                    f"Domain '{clean_domain}'의 카테고리 '{clean_category}' 내에 동일한 이름의 스킬('{dup['title']}')이 이미 존재합니다. 다른 스킬 이름을 입력해 주세요."
                 )
 
             existing_ver = normalize_version(existing["version"]) if "version" in existing.keys() else "1.0"
@@ -913,10 +929,6 @@ class SkillDB:
             else:
                 co_authors_json = existing["co_authors"] if "co_authors" in existing.keys() else "[]"
 
-            existing_domain = (
-                normalize_domain(existing["domain"]) if "domain" in existing.keys() else DEFAULT_SKILL_DOMAIN
-            )
-            clean_domain = normalize_domain(domain, default=existing_domain) if domain else existing_domain
             editor_id = (user_id or knox_id or existing["author"] or "").strip()
             conn.execute(
                 """
@@ -1086,6 +1098,10 @@ class SkillDB:
 
     @staticmethod
     def _append_domain_filter(sql: str, params: List[Any], clean_domain: str) -> str:
+        disabled = sorted(disabled_domains())
+        if disabled:
+            params.extend(disabled)
+            sql += " AND s.domain NOT IN (" + ",".join("?" for _ in disabled) + ")"
         if not clean_domain:
             return sql
         params.append(clean_domain)
@@ -2180,6 +2196,29 @@ class SkillDB:
             self._knox_owner_cache[k.lower()] = o
         return True
 
+    def count_access_action(self, knox_id: Optional[str], os_user: Optional[str]) -> bool:
+        """Count one real action (a chat turn started) for a complete (knox_id, os_user) pair. Not throttled.
+        hit_count stays the throttled access count used by the watchdog; action_count is what admins see."""
+        k = re.sub(r"[\r\n\t]+", " ", str(knox_id or "")).strip()[:128]
+        o = re.sub(r"[\r\n\t]+", " ", str(os_user or "")).strip()[:128]
+        if not k or not o:
+            return False
+        with self.connect(immediate=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE access_identity_pairs
+                SET action_count = COALESCE(action_count, 0) + 1, last_seen_at = CURRENT_TIMESTAMP
+                WHERE lower(knox_id) = lower(?) AND lower(os_user) = lower(?)
+                """,
+                (k, o),
+            )
+            if cur.rowcount == 0:
+                conn.execute(
+                    "INSERT OR IGNORE INTO access_identity_pairs (knox_id, os_user, action_count) VALUES (?, ?, 1)",
+                    (k, o),
+                )
+        return True
+
     def _reload_knox_owner_cache(self, conn: sqlite3.Connection) -> None:
         """Load earliest (knox_id -> whoami) ownership map into RAM for 0-query middleware checks."""
         cache: Dict[str, str] = {}
@@ -2296,7 +2335,7 @@ class SkillDB:
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT knox_id, os_user, first_seen_at, last_seen_at, hit_count
+                SELECT knox_id, os_user, first_seen_at, last_seen_at, hit_count, action_count
                 FROM access_identity_pairs
                 ORDER BY last_seen_at DESC, knox_id ASC, os_user ASC
                 """
@@ -2312,6 +2351,7 @@ class SkillDB:
                 "first_seen_at": r["first_seen_at"],
                 "last_seen_at": r["last_seen_at"],
                 "hit_count": int(r["hit_count"] or 0),
+                "action_count": int(r["action_count"] or 0),
                 "is_blacklisted": bool(r["os_user"] and str(r["os_user"]).strip().lower() in bl_set),
             }
             for r in rows

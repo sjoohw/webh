@@ -8,6 +8,7 @@ import random
 import re
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
+from fastapi.routing import APIRoute
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -18,6 +19,7 @@ from server.config import Settings
 from server.db import SkillDB, extract_query_terms, score_text_against_terms
 from server.db import normalize_domain
 from server.default_skills import list_default_skills, read_default_skill
+from server.routers.skills import parse_frontmatter
 from server.skill_domains import (
     DOMAIN_LABELS,
     allowed_domains,
@@ -33,7 +35,32 @@ from server.response_styles import (
     should_suppress_default_skill_for_style,
 )
 
-router = APIRouter(prefix="/api/chat", tags=["chat"])
+RATING_BODY_LIMIT = 3 * 1024 * 1024
+
+
+class ChatRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+        if self.endpoint.__name__ != "rate_skills":
+            return handler
+
+        async def limited(request: Request):
+            size = 0
+
+            async def receive():
+                nonlocal size
+                event = await request.receive()
+                size += len(event.get("body", b""))
+                if size > RATING_BODY_LIMIT:
+                    raise HTTPException(413, "평가 요청 본문이 너무 큽니다.")
+                return event
+
+            return await handler(Request(request.scope, receive=receive))
+
+        return limited
+
+
+router = APIRouter(prefix="/api/chat", tags=["chat"], route_class=ChatRoute)
 
 HUB_COMMENTS_MAX_THREADS = 30
 HUB_COMMENTS_MAX_REPLIES = 10
@@ -304,7 +331,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "save_local_skill",
-            "description": "대화를 정제해 만든 표준 SKILL.md를 사용자 PC의 로컬 스킬 목록(~/.agent-harness/skills/)에 즉시 저장합니다. 사용자가 대화를 Skill화하거나 새 로컬 스킬 저장을 요청했을 때 호출하세요.",
+            "description": "대화를 정제해 만든 표준 SKILL.md를 사용자 PC의 로컬 스킬 목록(~/.agent-harness/skills/)에 즉시 저장합니다. 사용자가 대화를 Skill화하거나 새 로컬 스킬 저장을 요청했을 때, `skill-authoring` 가이드 기준으로 작성한 뒤 호출하세요. frontmatter에 name과 description이 없으면 저장이 거절됩니다.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -323,6 +350,18 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "content_md": {
                         "type": "string",
                         "description": "YAML frontmatter(name, title, description, category, tags)와 본문을 포함한 전체 SKILL.md 내용 (개인 경로·IP 마스킹 필수)",
+                    },
+                    "files": {
+                        "type": "array",
+                        "description": "선택. Skill 폴더에 함께 저장할 부속 파일 (scripts/, references/, examples/ 등). 있으면 폴더형 Skill로 저장됩니다.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "Skill 폴더 기준 상대 경로 (예: scripts/parse.py)"},
+                                "content": {"type": "string", "description": "파일 내용 (텍스트)"},
+                            },
+                            "required": ["path", "content"],
+                        },
                     },
                 },
                 "required": ["slug", "content_md"],
@@ -867,6 +906,14 @@ def _build_system_prompt(
                     f"*(로컬 스킬 총 {len(filtered_locals)}개 중 현재 질문과 관련성 높은 상위 {len(shown_locals)}개만 표시되었습니다.)*"
                 )
 
+    lines.append("\n## Skill화 제안")
+    lines.append(
+        "- 이번 작업에서 다음에도 다시 쓸 만한 것이 확인되면(시행착오 끝에 성공한 절차, 사용자가 바로잡은 방식·선호, "
+        "반복될 설정·명령) 답변 끝에 한 줄로 \"이 절차를 Skill로 저장할까요?\"라고 제안하세요. "
+        "단순 질의응답이나 일회성 작업에는 제안하지 말고, 같은 내용을 한 세션에서 두 번 제안하지 마세요.\n"
+        "- 사용자가 동의하기 전에는 저장하지 마세요. 동의하면 `skill-authoring` 가이드를 읽고 그 기준대로 작성해 `save_local_skill`로 저장합니다."
+    )
+
     if payload.hub_search_enabled and db is not None and latest_user_query and query_terms:
         try:
             recommended = db.recommend_skills(
@@ -1069,6 +1116,34 @@ def _execute_server_tool(
     return json.dumps({"error": f"알 수 없는 서버 툴: {name}"}, ensure_ascii=False)
 
 
+def _skill_save_problem(args: Dict[str, Any]) -> Optional[str]:
+    """Why a save_local_skill call should be sent back to the LLM instead of saved (None = fine)."""
+    content = str(args.get("content_md") or "").strip()
+    if not content:
+        return "content_md가 비어 있습니다."
+    meta, body = parse_frontmatter(content)
+    problems = []
+    if not meta:
+        problems.append("YAML frontmatter(--- 로 감싼 name/description 블록)가 없습니다")
+    else:
+        name = str(meta.get("name") or "").strip()
+        if not name:
+            problems.append("frontmatter에 name이 없습니다")
+        elif not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+            problems.append(f"name '{name}'은 영문 소문자·숫자·하이픈 슬러그여야 합니다")
+        desc = str(meta.get("description") or "").strip()
+        if len(desc) < 20:
+            problems.append("description이 없거나 너무 짧습니다 (무엇을 하는지 + 언제 쓰는지를 1~3문장으로)")
+    if len(body.strip()) < 40:
+        problems.append("본문(절차)이 비어 있거나 너무 짧습니다")
+    if not problems:
+        return None
+    return (
+        "Skill을 저장하지 않았습니다: " + "; ".join(problems)
+        + ". `skill-authoring` 가이드 기준으로 SKILL.md를 고친 뒤 save_local_skill을 다시 호출하세요."
+    )
+
+
 def _partition_tool_calls(
     db: SkillDB,
     tool_calls: List[Dict[str, Any]],
@@ -1095,6 +1170,10 @@ def _partition_tool_calls(
                 server_calls.append(tc)
             else:
                 local_calls.append(tc)
+        elif fn_name == "save_local_skill" and (
+            problem := _skill_save_problem(_parse_tool_args(fn.get("arguments", "{}")))
+        ):
+            immediate_errors.append((tc, json.dumps({"error": problem}, ensure_ascii=False)))
         elif fn_name == HYBRID_INSTALL_TOOL:
             parsed_args = _parse_tool_args(fn.get("arguments", "{}"))
             try:
@@ -1258,9 +1337,28 @@ async def chat_compact(
 # sampling decides first (no LLM call for most turns), then one small non-streaming LLM call runs as
 # a background task with a compact transcript. Busy server or user near their RPM quota = skipped.
 
+def _list_limit(count: int) -> Dict[str, int]:
+    return {"max_length" if hasattr(BaseModel, "model_dump") else "max_items": count}
+
+
+class RatingFunction(BaseModel):
+    name: str = Field("", max_length=128)
+    arguments: str = Field("", max_length=320)
+
+
+class RatingCall(BaseModel):
+    function: RatingFunction
+
+
+class RatingMessage(BaseModel):
+    role: str = Field(max_length=32)
+    content: Optional[str] = Field("", max_length=2048)
+    tool_calls: Optional[List[RatingCall]] = Field(None, **_list_limit(8))
+
+
 class RateSkillsRequest(BaseModel):
-    skill_ids: List[int] = Field(default_factory=list)
-    messages: List[Dict[str, Any]] = Field(default_factory=list)  # the finished turn, trimmed by the browser
+    skill_ids: List[int] = Field(default_factory=list, **_list_limit(20))
+    messages: List[RatingMessage] = Field(default_factory=list, **_list_limit(120))
     model: str = ""
     knox_id: str = ""
 
@@ -1324,15 +1422,17 @@ def _rating_prompt(skills: List[Dict[str, Any]], opinions: Dict[int, List[Dict[s
 
 def _parse_ratings(content: str) -> List[Dict[str, Any]]:
     text = str(content or "")
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        return []
-    try:
-        data = json.loads(text[start : end + 1])
-    except (TypeError, ValueError):
-        return []
-    items = data.get("ratings") if isinstance(data, dict) else None
-    return items if isinstance(items, list) else []
+    decoder = json.JSONDecoder()
+    blocks = re.findall(r"```json\s*(.*?)```", text, re.I | re.S)
+    for block in [*blocks, text]:
+        for match in re.finditer(r"\{", block):
+            try:
+                data, _ = decoder.raw_decode(block, match.start())
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(data, dict) and isinstance(data.get("ratings"), list):
+                return data["ratings"]
+    return []
 
 
 def _rating_semaphore(app: Any, settings: Settings) -> asyncio.Semaphore:
@@ -1427,7 +1527,8 @@ async def rate_skills(
                 return {"queued": [], "skipped": "user_busy"}  # leave the user's LLM quota for real work
         except Exception:  # noqa: BLE001
             pass
-    background.add_task(_run_skill_rating, request.app, picked, payload.messages[-80:], payload.model, knox_id)
+    messages = [m.model_dump() if hasattr(m, "model_dump") else m.dict() for m in payload.messages[-80:]]
+    background.add_task(_run_skill_rating, request.app, picked, messages, payload.model, knox_id)
     return {"queued": picked}
 
 

@@ -33,6 +33,8 @@ AGENT_KEY_EXEMPT_PATHS = {
     "/api/agent-key/challenge",
     "/api/agent-key/verify",
 }
+# Requests counted as real work in the admin user list ("사용 횟수"): starting a chat turn
+COUNTED_ACTION_PATHS = {"/api/chat/runs", "/api/chat/turn", "/api/chat/stream", "/api/chat/btw"}
 SCRIPTS_DIR = BASE_DIR / "harness" / "scripts"
 
 
@@ -191,6 +193,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             if knox_hdr or agent_hdr:
                 try:
                     app.state.db.record_access_identity_pair(knox_hdr, agent_hdr)
+                    if request.method == "POST" and path in COUNTED_ACTION_PATHS:
+                        app.state.db.count_access_action(knox_hdr, agent_hdr)
                 except Exception:
                     pass
         try:
@@ -434,10 +438,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 lines.append("# [ALERT] Multi whoami per KNOX ID:")
                 for item in an["multi_whoami_per_knox"]:
                     lines.append(f"#   knox_id={item['knox_id']} -> whoamis={', '.join(item['whoamis'])}")
-            lines.append("knox_id\twhoami\tfirst_seen_at\tlast_seen_at\thit_count")
+            lines.append("knox_id\twhoami\tfirst_seen_at\tlast_seen_at\taction_count")
             for p in report["pairs"]:
                 lines.append(
-                    f"{p['knox_id'] or '-'}\t{p['whoami'] or '-'}\t{p['first_seen_at']}\t{p['last_seen_at']}\t{p['hit_count']}"
+                    f"{p['knox_id'] or '-'}\t{p['whoami'] or '-'}\t{p['first_seen_at']}\t{p['last_seen_at']}\t{p['action_count']}"
                 )
             return PlainTextResponse("\n".join(lines) + "\n")
         return report

@@ -1523,7 +1523,21 @@ class HarnessRelay {
         const safeSlug = rawSlug.replace(/[^a-z0-9가-힣._-]+/g, "-").replace(/\.{2,}/g, ".").replace(/-{2,}/g, "-").replace(/^[-.]+|[-.]+$/g, "") || "custom-skill";
         const contentMd = String(args.content_md || "").trim();
         if (!contentMd) throw new Error("저장할 SKILL.md 본문이 비어 있습니다.");
-        const res = await this.saveLocalSkill(safeSlug, contentMd);
+        // Companion files from the LLM come as plain text {path, content}; the agent expects base64
+        const files = (Array.isArray(args.files) ? args.files : [])
+          .filter((f) => f && typeof f.path === "string" && f.path.trim())
+          .map((f) => ({
+            path: f.path.trim(),
+            content_b64: typeof f.content_b64 === "string" && f.content_b64
+              ? f.content_b64
+              : (() => {
+                  const bytes = new TextEncoder().encode(String(f.content ?? ""));
+                  let bin = "";
+                  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+                  return btoa(bin);
+                })(),
+          }));
+        const res = await this.saveLocalSkill(safeSlug, contentMd, files);
         return { saved: true, slug: safeSlug, path: res?.path || `~/.agent-harness/skills/${safeSlug}.md` };
       }
       case "install_hub_skill":

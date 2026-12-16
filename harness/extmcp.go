@@ -15,6 +15,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -84,9 +85,10 @@ func loadSavedServerURL() string {
 // ---------------------------------------------------------------- HTTP client
 
 type extClient struct {
-	base string
-	user string
-	hc   *http.Client
+	loads sync.Map // Hub ID -> last day reported by this MCP process
+	base  string
+	user  string
+	hc    *http.Client
 }
 
 func newExtClient(serverURL string) (*extClient, error) {
@@ -175,11 +177,12 @@ type extSkillMeta struct {
 }
 
 type extBundle struct {
-	OSUser     string         `json:"os_user"`
-	KnoxID     string         `json:"knox_id"`
-	RulesMd    string         `json:"rules_md"`
-	Skills     []extSkillMeta `json:"skills"`
-	MCPServers []any          `json:"mcp_servers"`
+	DisabledDomains []string       `json:"disabled_domains"`
+	OSUser          string         `json:"os_user"`
+	KnoxID          string         `json:"knox_id"`
+	RulesMd         string         `json:"rules_md"`
+	Skills          []extSkillMeta `json:"skills"`
+	MCPServers      []any          `json:"mcp_servers"`
 }
 
 func (c *extClient) fetchBundle(ctx context.Context) (*extBundle, error) {
@@ -190,12 +193,40 @@ func (c *extClient) fetchBundle(ctx context.Context) (*extBundle, error) {
 	return &b, nil
 }
 
-func localSkillsOrEmpty() []LocalSkillMeta {
+func (b *extBundle) localSkills() []LocalSkillMeta {
 	skills, err := listLocalSkillMeta()
 	if err != nil {
 		return nil
 	}
-	return skills
+	if b == nil || len(b.DisabledDomains) == 0 {
+		return skills
+	}
+	kept := skills[:0]
+	for _, sk := range skills {
+		dom := strings.NewReplacer("-", "", "_", "", " ", "").Replace(strings.ToLower(sk.Domain))
+		switch dom {
+		case "tegmate":
+			dom = "teg"
+		case "tcadmate":
+			dom = "tcad"
+		case "general", "공통":
+			dom = "common"
+		case "common", "tcad", "teg":
+		default:
+			dom = "hspice"
+		}
+		enabled := true
+		for _, d := range b.DisabledDomains {
+			if d == dom {
+				enabled = false
+				break
+			}
+		}
+		if enabled {
+			kept = append(kept, sk)
+		}
+	}
+	return kept
 }
 
 func personalAgentsMdText() string {
@@ -330,12 +361,12 @@ func extBuiltinTools() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "find_skills",
-			"description": "작업을 시작하기 전에 호출하세요. 사용자 요청과 관련된 SPICEmate 스킬(서버 기본·Tech·내 PC 스킬)과 Skill Hub 추천을 찾아 줍니다. 결과의 skills는 load_skill(slug)로, hub는 get_hub_skill(skill_id)로 읽으세요.",
+			"description": "작업을 시작하기 전에 호출하세요. 사용자 요청과 관련된 DVCmate 스킬(서버 기본·Tech·내 PC 스킬)과 Skill Hub 추천을 찾아 줍니다. 결과의 skills는 load_skill(slug)로, hub는 get_hub_skill(skill_id)로 읽으세요.",
 			"inputSchema": extTextSchema(map[string]any{"query": str("사용자 요청 요약 또는 핵심 키워드 (예: 'SRAM read SNM 측정 넷리스트')")}, "query"),
 		},
 		{
 			"name":        "load_skill",
-			"description": "SPICEmate 스킬 본문(SKILL.md)이나 부속 파일을 읽습니다. 내 PC 스킬이 있으면 그것을, 없으면 서버 스킬을 읽습니다. 본문의 절차를 그대로 따르세요.",
+			"description": "DVCmate 스킬 본문(SKILL.md)이나 부속 파일을 읽습니다. 내 PC 스킬이 있으면 그것을, 없으면 서버 스킬을 읽습니다. 본문의 절차를 그대로 따르세요.",
 			"inputSchema": extTextSchema(map[string]any{
 				"slug": str("스킬 slug (예: large-log-triage, Tech/스킬명)"),
 				"path": str("부속 파일 상대 경로 (생략하면 SKILL.md 본문)"),
@@ -343,7 +374,7 @@ func extBuiltinTools() []map[string]any {
 		},
 		{
 			"name":        "search_skill_hub",
-			"description": "SPICEmate Skill Hub(팀원들이 올린 스킬)를 검색합니다.",
+			"description": "DVCmate Skill Hub(팀원들이 올린 스킬)를 검색합니다.",
 			"inputSchema": extTextSchema(map[string]any{
 				"query": str("검색어 (비우면 전체)"),
 				"sort":  map[string]any{"type": "string", "enum": []string{"popular", "recent", "used"}, "description": "정렬 (기본 popular)"},
@@ -375,7 +406,7 @@ func extBuiltinTools() []map[string]any {
 		},
 		{
 			"name":        "spicemate_guide",
-			"description": "SPICEmate 작업 지침 전문(HSPICE 작업 규칙, 스킬 목록, 팀·개인 AGENTS.md)을 돌려줍니다. 지침을 받지 못했거나 다시 확인할 때 호출하세요.",
+			"description": "DVCmate 작업 지침 전문(HSPICE·TEG·TCAD 작업 규칙, 스킬 목록, 팀·개인 AGENTS.md)을 돌려줍니다. 지침을 받지 못했거나 다시 확인할 때 호출하세요.",
 			"inputSchema": extTextSchema(map[string]any{}),
 		},
 	}
@@ -385,7 +416,7 @@ func (b *extBridge) instructions() string {
 	if b.initErr != nil {
 		return "SPICEmate 연결 실패: " + b.initErr.Error()
 	}
-	return buildExtInstructions(b.bundle, localSkillsOrEmpty(), personalAgentsMdText(), true)
+	return buildExtInstructions(b.bundle, b.bundle.localSkills(), personalAgentsMdText(), true)
 }
 
 func (b *extBridge) startUpstream() {
@@ -539,8 +570,8 @@ func (b *extBridge) serverTool(ctx context.Context, name string, args map[string
 	return extJSON(out.Result), false
 }
 
-func localSkillExists(slug string) bool {
-	for _, s := range localSkillsOrEmpty() {
+func (b *extBundle) localSkillExists(slug string) bool {
+	for _, s := range b.localSkills() {
 		if s.Slug == slug {
 			return true
 		}
@@ -574,7 +605,7 @@ func (b *extBridge) callTool(name string, args map[string]any) (string, bool) {
 		var res any
 		err := b.client.do(ctx, http.MethodPost, "/api/ext/find_skills", map[string]any{
 			"query":        getStr(args, "query"),
-			"local_skills": localSkillsOrEmpty(),
+			"local_skills": b.bundle.localSkills(),
 		}, &res)
 		if err != nil {
 			return err.Error(), true
@@ -586,13 +617,17 @@ func (b *extBridge) callTool(name string, args map[string]any) (string, bool) {
 		if slug == "" {
 			return "slug가 필요합니다", true
 		}
-		if localSkillExists(slug) {
+		if b.bundle.localSkillExists(slug) {
 			res, err := readLocalSkill(slug, path)
 			if err != nil {
 				return err.Error(), true
 			}
 			delete(res, "skill_dir")
 			res["source"] = "local"
+			if path == "" {
+				content, _ := res["content_md"].(string)
+				b.client.reportLocalLoad(ctx, slug, content)
+			}
 			return extJSON(res), false
 		}
 		return b.serverTool(ctx, "load_skill", map[string]any{"slug": slug, "path": path})
@@ -644,6 +679,42 @@ func (b *extBridge) callTool(name string, args map[string]any) (string, bool) {
 	return "알 수 없는 도구: " + name, true
 }
 
+// Keep provenance outside the skill package. A changed file or another Hub
+// must not inherit a usage count merely because the slug matches.
+func (c *extClient) originPath(slug string) string {
+	dir, err := localSkillsDir()
+	if err != nil {
+		return ""
+	}
+	key := sha256.Sum256([]byte(c.base + "\x00" + slug))
+	return filepath.Join(filepath.Dir(dir), fmt.Sprintf("hub-origin-%x", key))
+}
+
+func (c *extClient) reportUse(ctx context.Context, id int, action string) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	// Accounting is best effort and cannot invalidate a successful install/load.
+	_ = c.do(ctx, http.MethodPost, fmt.Sprintf("/api/skills/%d/use", id), map[string]string{
+		"action": action, "actor": "llm", "channel": "ext",
+	}, nil)
+}
+
+func (c *extClient) reportLocalLoad(ctx context.Context, slug, content string) {
+	data, err := os.ReadFile(c.originPath(slug))
+	if err != nil {
+		return
+	}
+	var id int
+	var digest string
+	if _, err = fmt.Sscan(string(data), &id, &digest); err != nil || id <= 0 || digest != fmt.Sprintf("%x", sha256.Sum256([]byte(content))) {
+		return
+	}
+	day := time.Now().Format("2006-01-02")
+	if prev, _ := c.loads.Swap(id, day); prev != day {
+		c.reportUse(ctx, id, "load")
+	}
+}
+
 // installHubSkill downloads a Skill Hub package (zip) and saves it as a local skill.
 func installHubSkill(ctx context.Context, c *extClient, id int) (map[string]any, error) {
 	var meta struct {
@@ -693,6 +764,11 @@ func installHubSkill(ctx context.Context, c *extClient, id int) (map[string]any,
 	if err != nil {
 		return nil, err
 	}
+	origin := fmt.Sprintf("%d %x", id, sha256.Sum256([]byte(content)))
+	if err := os.WriteFile(c.originPath(slug), []byte(origin), 0600); err != nil {
+		log.Printf("Hub origin not saved: %v", err)
+	}
+	c.reportUse(ctx, id, "install")
 	res["installed"] = true
 	res["title"] = meta.Title
 	res["hint"] = "이제 load_skill(\"" + slug + "\")으로 읽을 수 있습니다."
@@ -988,7 +1064,7 @@ func runExtSync(args []string) {
 		fail(err)
 	}
 
-	locals := localSkillsOrEmpty()
+	locals := b.localSkills()
 	localSet := map[string]bool{}
 	wanted := map[string]bool{}
 	written, skipped := 0, 0

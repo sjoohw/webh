@@ -50,7 +50,7 @@ webh/
 │   ├── default_skills.py      # SERVER_SKILLS_DIR (skills/Default/ + Tech 카테고리) 동적 로더
 │   ├── skill_domains.py       # 요청 Domain 추정(HSPICE/TEG/TCAD) · Domain 우선 스킬 거르기
 │   ├── security.py            # 개인 경로·IP·시크릿 자동 마스킹, ZIP 폭탄/경로탈출 검증
-│   ├── prompts/extract_skill.txt  # 대화 -> SKILL.md 추출 프롬프트
+│   ├── prompts/extract_skill.txt  # 대화 -> SKILL.md 추출 프롬프트 (skills/Default/skill-authoring 가이드를 덧붙여 사용)
 │   └── routers/
 │       ├── chat.py            # /api/chat/* (runs, stream, compact, context, btw, rate_skills), 서버/브라우저/로컬 툴 스키마
 │       ├── ext.py             # /api/ext/* 외부 에이전트(opencode/Hermes)용: 지침 번들, 스킬 자동 선택, 서버 도구
@@ -70,7 +70,7 @@ webh/
 │   ├── ws.go                  # 표준 라이브러리 기반 RFC 6455 WebSocket (wmu 동시 쓰기 보호)
 │   ├── harness_test.go        # Go 단위 테스트
 │   └── scripts/               # install.sh, launcher.sh
-├── skills/Default/            # 서버 기본 제공 스킬 (large-log-triage.md 등)
+├── skills/Default/            # 서버 기본 제공 스킬 (large-log-triage.md, skill-authoring/ = Skill 작성 기준)
 ├── scripts/                   # run_server.sh, run_hspice_mcp.sh.example
 ├── tests/                     # 서버 통합(test_server), 외부 에이전트 API(test_ext_api), 에이전트 키, watchdog 테스트
 └── run_server.csh             # csh/tcsh 환경 실행/백그라운드/중지 스크립트
@@ -104,7 +104,8 @@ webh/
 - 설치본이 어느 Hub 스킬에서 왔는지는 브라우저 localStorage(`dvcmate_local_skill_hub_ids_v1`, slug → Hub id)에 기억합니다. 그 전에 설치한 스킬은 같은 slug의 Hub 스킬로 봅니다.
 - `load`는 브라우저가 스킬·actor별 하루 1회만 보냅니다. `/use`는 사용자당 분당 60회로 제한합니다.
 - 기존 `skills.use_count`(Hub의 "사용 N", 사용순 정렬)는 모든 action의 합계입니다.
-- MCP 모드(Go 에이전트)에서 로컬 스킬을 읽거나 Hub 스킬을 설치하는 것은 아직 집계하지 않습니다. MCP에서는 `get_hub_skill`만 집계합니다.
+- MCP에서는 Hub 조회·설치와 설치 원본이 확인된 로컬 본문 로드를 집계합니다. 로드는 MCP 프로세스별로 스킬당 하루 한 번만 보고합니다. 집계 실패는 설치·로드에 영향을 주지 않습니다.
+- 서버 환경 변수 DVCMATE_DISABLED_DOMAINS에 제외할 도메인을 쉼표로 구분해 지정합니다(예: hspice,teg). 기본은 모두 활성화이며 공통 스킬은 유지합니다. 변경 후 서버와 MCP를 재시작하고 웹 화면을 새로 고칩니다. 이 설정은 스킬 탐색용이며 접근 권한을 대체하지 않습니다.
 
 **LLM 별점 (1~5)**
 - 본 대화에는 도구나 지침을 붙이지 않습니다. 턴이 끝나면 3초 뒤, 다른 채팅이 돌지 않고 브라우저가 한가할 때(`requestIdleCallback`) 그 턴에 쓴 Hub 스킬과 줄인 대화 기록을 `POST /api/chat/rate_skills`로 보냅니다. 새 요청이 실행 중이면 최대 1분 미루고, 그래도 바쁘면 버립니다.
@@ -199,6 +200,11 @@ bash scripts/run_server.sh
 # 백그라운드 실행 / 중지: ./run_server.csh bg  |  ./run_server.csh stop
 # 무중단 재시작 (백그라운드 실행 중일 때): ./run_server.csh restart
 ```
+
+**FastAPI 배포 템플릿 (컨테이너/CI·CD)**: 앱은 루트 `main.py`의 `main:app`(내부적으로 `server.main:app`)이며
+`.env`를 먼저 읽습니다. start command는 `uvicorn main:app --host 0.0.0.0 --port 8080` 또는 `python -m server.run` 중 하나를 씁니다.
+재배포 때 컨테이너 파일시스템이 초기화되면 `./data/`의 DB가 사라지므로 `DB_PATH`를 영구 볼륨으로 지정하세요
+(예: `DB_PATH=../sharedworkspace/skill_hub.db`, 상대 경로는 저장소 루트 기준, 백업은 같은 폴더 `backups/`).
 
 **무중단 재시작 (`restart`, Linux)**: 새 서버 프로세스를 같은 포트로 먼저 띄운 뒤 기존 프로세스를 내립니다.
 새 접속자는 끊김 없이 새 서버로 가고, 이미 답변을 받던 연결은 기존 프로세스에서 끝까지 마칩니다

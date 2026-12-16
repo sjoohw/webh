@@ -25,6 +25,7 @@ const (
 var safeSlugRe = regexp.MustCompile(`^[\p{L}\p{N}._-]+$`)
 
 type LocalSkillMeta struct {
+	Domain      string   `json:"domain,omitempty"`
 	Slug        string   `json:"slug"`
 	Title       string   `json:"title"`
 	Description string   `json:"description"`
@@ -203,6 +204,8 @@ func parseFrontmatterLite(md string, fallbackSlug string) LocalSkillMeta {
 			if v != "" {
 				meta.Title = v
 			}
+		case "domain":
+			meta.Domain = strings.ToLower(v)
 		case "description":
 			meta.Description = v
 		case "tags":

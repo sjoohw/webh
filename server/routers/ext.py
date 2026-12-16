@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from server.agents_md import load_server_agents_md
 from server.db import SkillDB, extract_query_terms, score_text_against_terms
+from server.db import disabled_domains
 from server.skill_domains import (
     allowed_domains,
     describe_detection,
@@ -82,7 +83,7 @@ def _server_skills(settings: Any) -> List[Dict[str, Any]]:
     return [
         sk
         for sk in list_default_skills(settings.default_skills_dir)
-        if not should_suppress_default_skill_for_style(sk["slug"], "fluent")
+        if domain_allowed(server_skill_domain(sk), []) and not should_suppress_default_skill_for_style(sk["slug"], "fluent")
     ]
 
 
@@ -138,6 +139,7 @@ def ext_bundle(request: Request, x_agent_user: Optional[str] = Header(default=No
     return {
         "os_user": os_user,
         "knox_id": knox,
+        "disabled_domains": sorted(disabled_domains()),
         "rules_md": build_external_rules(settings, os_user),
         "skills": [_skill_meta(sk) for sk in _server_skills(settings)],
         "mcp_servers": list(getattr(settings, "local_mcp_servers", []) or []),
@@ -149,7 +151,7 @@ class LocalSkillIn(BaseModel):
     title: Optional[str] = ""
     description: Optional[str] = ""
     tags: Optional[List[str]] = None  # the Go agent sends null when a skill has no tags
-    domain: Optional[str] = ""  # empty = unknown (the Go agent does not send it yet): never filtered out
+    domain: Optional[str] = ""
 
 
 class FindSkillsRequest(BaseModel):

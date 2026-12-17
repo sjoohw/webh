@@ -185,10 +185,11 @@ class Settings:
     local_mcp_servers: List[Dict[str, Any]] = field(
         default_factory=lambda: _parse_local_mcp_servers(os.getenv("LOCAL_MCP_SERVERS", "[]"))
     )
+    # Relative AGENT_BIN_PATH is taken from the repo root (e.g. ../sharedworkspace/agent-linux-amd64 survives redeploys)
     agent_bin_path: Path = field(
-        default_factory=lambda: Path(
-            os.getenv("AGENT_BIN_PATH", str(Path(__file__).resolve().parent.parent / "harness" / "agent-linux-amd64"))
-        )
+        default_factory=lambda: (
+            Path(__file__).resolve().parent.parent / os.getenv("AGENT_BIN_PATH", "harness/agent-linux-amd64")
+        ).resolve()
     )
 
     # Storage & server metadata

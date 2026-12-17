@@ -2562,6 +2562,14 @@ class TestWebHarnessPlatform(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ENV_FILE": str(absolute)}):
             self.assertEqual(env_file_path(root), absolute)
 
+    def test_relative_agent_bin_path_resolves_from_repo_root(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        with mock.patch.dict(os.environ, {"AGENT_BIN_PATH": "../sharedworkspace/agent-linux-amd64"}):
+            self.assertEqual(Settings().agent_bin_path, (repo_root / "../sharedworkspace/agent-linux-amd64").resolve())
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGENT_BIN_PATH", None)
+            self.assertEqual(Settings().agent_bin_path, repo_root / "harness" / "agent-linux-amd64")
+
     def test_admin_user_list_counts_only_chat_requests(self):
         h = {"X-Knox-Id": "carol.park", "X-Agent-User": "carol"}
         for i in range(3):

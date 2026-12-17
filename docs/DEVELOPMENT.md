@@ -207,6 +207,9 @@ bash scripts/run_server.sh
 (예: `DB_PATH=../sharedworkspace/skill_hub.db`, 상대 경로는 저장소 루트 기준, 백업은 같은 폴더 `backups/`).
 `.env` 위치를 바꾸려면 운영 환경변수 `ENV_FILE`을 지정하세요(예: `ENV_FILE=../sharedworkspace/.env`, 상대 경로는 저장소 루트 기준).
 지정하지 않으면 저장소 루트의 `.env`를 씁니다. 이미 설정된 환경변수는 `.env` 값보다 우선합니다.
+로컬 에이전트 바이너리(`harness/agent-linux-amd64`)는 git에 없으므로 재배포 때 사라집니다. 영구 폴더에 한 번 올려 두고
+`AGENT_BIN_PATH=../sharedworkspace/agent-linux-amd64`로 지정하세요. 새 버전은 공개 GitHub의 Release(`latest`)에서 받아 같은 위치에 덮어씁니다.
+사내 GitHub Actions에서는 테스트·빌드 job이 자동으로 건너뜁니다(`github.com`에서만 실행).
 
 **무중단 재시작 (`restart`, Linux)**: 새 서버 프로세스를 같은 포트로 먼저 띄운 뒤 기존 프로세스를 내립니다.
 새 접속자는 끊김 없이 새 서버로 가고, 이미 답변을 받던 연결은 기존 프로세스에서 끝까지 마칩니다

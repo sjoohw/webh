@@ -12,6 +12,8 @@ permissions:
 jobs:
   test-server:
     name: Server Integration Tests (Python 3.11)
+    # Public github.com only: in-house GitHub has no ubuntu-latest runner / internet access
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,6 +27,8 @@ jobs:
 
   build-agent:
     name: Test & Build Static Go Agent (linux/amd64)
+    # Public github.com only: in-house GitHub has no ubuntu-latest runner / internet access
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

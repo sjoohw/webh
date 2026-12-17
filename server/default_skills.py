@@ -27,7 +27,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from server.response_styles import is_response_style_managed_slug
 from server.skill_domains import server_skill_domain
@@ -245,7 +245,7 @@ def invalidate_default_skill_cache(base_dir: Optional[Path] = None) -> None:
             _CATALOG_CACHE.pop(key, None)
 
 
-def list_default_skill_catalog(
+def _list_catalog_one(
     base_dir: Path,
     *,
     force_refresh: bool = False,
@@ -381,7 +381,55 @@ def list_default_skill_catalog(
     return list(skills), list(categories)
 
 
-def list_default_skills(base_dir: Path) -> List[Dict[str, Any]]:
+SkillRoots = Union[Path, str, Sequence[Union[Path, str]]]
+
+
+def _as_roots(base_dir: SkillRoots) -> List[Path]:
+    if isinstance(base_dir, (str, Path)):
+        return [Path(base_dir)]
+    return [Path(p) for p in (base_dir or [])]
+
+
+def list_default_skill_catalog(
+    base_dir: SkillRoots,
+    *,
+    force_refresh: bool = False,
+    min_refresh_interval_sec: float = 0.0,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Merge the catalogs of one or more skill roots (SERVER_SKILLS_DIR + SERVER_SKILLS_EXTRA_DIRS).
+
+    Each root keeps its own cache. A slug found in an earlier root hides the same slug in later roots.
+    """
+    roots = _as_roots(base_dir)
+    if len(roots) == 1:
+        return _list_catalog_one(
+            roots[0], force_refresh=force_refresh, min_refresh_interval_sec=min_refresh_interval_sec
+        )
+    by_slug: Dict[str, Dict[str, Any]] = {}
+    cat_default: Dict[str, bool] = {}
+    for root in roots:
+        skills, categories = _list_catalog_one(
+            root, force_refresh=force_refresh, min_refresh_interval_sec=min_refresh_interval_sec
+        )
+        for cat in categories:
+            cat_default.setdefault(cat["name"], bool(cat["default_enabled"]))
+        for sk in skills:
+            by_slug.setdefault(sk["slug"], sk)
+    skills = sorted(
+        by_slug.values(),
+        key=lambda x: (0 if x["default_enabled"] else 1, x["category"].lower(), x["name"].lower()),
+    )
+    counts: Dict[str, int] = {cat: 0 for cat in cat_default}
+    for sk in skills:
+        counts[sk["category"]] = counts.get(sk["category"], 0) + 1
+    categories = [
+        {"name": cat, "default_enabled": cat_default.get(cat, _is_default_category(cat)), "count": counts[cat]}
+        for cat in sorted(counts.keys(), key=lambda c: (0 if _is_default_category(c) else 1, c.lower()))
+    ]
+    return skills, categories
+
+
+def list_default_skills(base_dir: SkillRoots) -> List[Dict[str, Any]]:
     skills, _ = list_default_skill_catalog(base_dir)
     return skills
 
@@ -447,8 +495,15 @@ def _resolve_skill_location(base_dir: Path, slug: str) -> Optional[Tuple[str, st
     return None
 
 
-def read_default_skill(base_dir: Path, slug: str, rel_path: str = "") -> Optional[Dict[str, Any]]:
-    """Read a server default/tech skill's SKILL.md or one of its companion files safely."""
+def read_default_skill(base_dir: SkillRoots, slug: str, rel_path: str = "") -> Optional[Dict[str, Any]]:
+    """Read a server default/tech skill's SKILL.md or a companion file; the first root that has the slug wins."""
+    for root in _as_roots(base_dir):
+        if root.is_dir() and _resolve_skill_location(root, slug) is not None:
+            return _read_skill_one(root, slug, rel_path)
+    return None
+
+
+def _read_skill_one(base_dir: Path, slug: str, rel_path: str = "") -> Optional[Dict[str, Any]]:
     root = Path(base_dir)
     if not root.exists() or not root.is_dir():
         return None

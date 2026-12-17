@@ -162,6 +162,7 @@ cp .env.example .env
 |---|---|---|
 | `APP_TITLE` | `DVCmate` | 웹 페이지 `<title>` |
 | `SERVER_SKILLS_DIR` | `./skills` | 서버 제공 스킬 루트 (`Default/` 기본 ON + Tech 폴더별 선택 ON) |
+| `SERVER_SKILLS_EXTRA_DIRS` | 빈 값 | 추가 서버 스킬 폴더(쉼표 구분, 구조 동일, 상대 경로는 저장소 루트 기준). 같은 이름이면 `SERVER_SKILLS_DIR` 우선 |
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 단일 모델 폴백 | `LLM_MODELS` 미설정 시 사용 |
 | `LLM_MODELS` | `'[{"id":...,"name":...,"base_url":...,"model":...}]'` | 다중 모델 레지스트리 (설정 시 웹 UI 모델 선택기 표시) |
 | `LLM_DEFAULT_MODEL` | 첫 번째 모델 `id` | 기본 선택 모델 `id` |

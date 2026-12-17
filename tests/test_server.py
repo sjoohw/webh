@@ -2570,6 +2570,41 @@ class TestWebHarnessPlatform(unittest.TestCase):
             os.environ.pop("AGENT_BIN_PATH", None)
             self.assertEqual(Settings().agent_bin_path, repo_root / "harness" / "agent-linux-amd64")
 
+    def test_extra_skill_dirs_add_default_and_tech_skills(self):
+        base = Path(self.tmpdir.name)
+        main_dir, extra_dir = base / "main_skills", base / "team_skills"
+        (main_dir / "Default").mkdir(parents=True)
+        (main_dir / "Default" / "shared.md").write_text("---\ndescription: from main\n---\nmain body\n", encoding="utf-8")
+        (extra_dir / "Default" / "team-kit" / "ref").mkdir(parents=True)
+        (extra_dir / "Default" / "team-kit" / "SKILL.md").write_text("---\ndescription: team kit\n---\nsee ref/a.txt\n", encoding="utf-8")
+        (extra_dir / "Default" / "team-kit" / "ref" / "a.txt").write_text("hello", encoding="utf-8")
+        (extra_dir / "Default" / "shared.md").write_text("---\ndescription: from extra\n---\nextra body\n", encoding="utf-8")
+        (extra_dir / "TechX").mkdir()
+        (extra_dir / "TechX" / "corner.md").write_text("---\ndescription: corner guide\n---\nbody\n", encoding="utf-8")
+        self.app.state.settings.default_skills_dir = main_dir
+        self.app.state.settings.extra_skills_dirs = [extra_dir, base / "missing"]
+
+        lst = self.client.get("/api/skills/defaults", params={"refresh": "1"}).json()
+        by_slug = {it["slug"]: it for it in lst["items"]}
+        self.assertEqual(set(by_slug), {"shared", "team-kit", "TechX/corner"})
+        self.assertEqual(by_slug["shared"]["description"], "from main")  # earlier root wins
+        self.assertTrue(by_slug["team-kit"]["default_enabled"])
+        self.assertFalse(by_slug["TechX/corner"]["default_enabled"])
+        cats = {c["name"]: c for c in lst["categories"]}
+        self.assertEqual(cats["Default"]["count"], 2)
+        self.assertEqual(cats["TechX"]["count"], 1)
+
+        comp = self.client.get("/api/skills/defaults/team-kit", params={"path": "ref/a.txt"}).json()
+        self.assertEqual(comp["content"], "hello")
+
+    def test_extra_skill_dirs_env_parsing(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        with mock.patch.dict(os.environ, {"SERVER_SKILLS_EXTRA_DIRS": "../team_skills, /opt/skills ,"}):
+            cfg = Settings()
+        self.assertEqual(cfg.extra_skills_dirs, [(repo_root / "../team_skills").resolve(), Path("/opt/skills").resolve()])
+        self.assertEqual(cfg.skill_roots[0], Path(cfg.default_skills_dir))
+        self.assertEqual(len(cfg.skill_roots), 3)
+
     def test_admin_user_list_counts_only_chat_requests(self):
         h = {"X-Knox-Id": "carol.park", "X-Agent-User": "carol"}
         for i in range(3):

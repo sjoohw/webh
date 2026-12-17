@@ -61,11 +61,9 @@ def _read_server_override_style(style: str, default_skills_dir: Optional[Path]) 
     """If the server's DEFAULT_SKILLS_DIR has a custom fluent-korean / concise-korean / caveman-korean, use it."""
     if not default_skills_dir:
         return ""
-    root = Path(default_skills_dir)
-    if not root.exists() or not root.is_dir():
-        return ""
+    roots = [default_skills_dir] if isinstance(default_skills_dir, (str, Path)) else list(default_skills_dir)
     slugs = STYLE_OVERRIDE_SLUGS.get(style, ())
-    search_bases = [root / "Default", root]
+    search_bases = [b for r in roots for b in (Path(r) / "Default", Path(r))]
     for base in search_bases:
         if not base.exists() or not base.is_dir():
             continue

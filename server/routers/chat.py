@@ -589,7 +589,7 @@ def _resolve_active_default_skills(
 ) -> List[Dict[str, Any]]:
     """Return enabled server skills (Default + selected Tech categories) minus local overrides."""
     local_slugs = {sk.slug.strip() for sk in (payload.local_skills or []) if sk.slug.strip()}
-    all_skills = list_default_skills(settings.default_skills_dir)
+    all_skills = list_default_skills(settings.skill_roots)
     style = normalize_response_style(payload.response_style)
 
     if payload.enabled_default_skills is not None:
@@ -1026,7 +1026,7 @@ def _execute_server_tool(
     if name == "load_skill":
         slug = str(args.get("slug", "")).strip()
         rel_path = str(args.get("path", "") or "").strip()
-        res = read_default_skill(settings.default_skills_dir, slug, rel_path=rel_path)
+        res = read_default_skill(settings.skill_roots, slug, rel_path=rel_path)
         if not res:
             return json.dumps({"error": f"기본 스킬 '{slug}'을(를) 찾을 수 없습니다."}, ensure_ascii=False)
         return json.dumps(res, ensure_ascii=False)
@@ -1243,7 +1243,7 @@ def chat_context_info(
         knox_id,
         active_defaults=active_defaults,
         db=db,
-        default_skills_dir=settings.default_skills_dir,
+        default_skills_dir=settings.skill_roots,
         server_agents_md_path=settings.server_agents_md_path,
         llm_rate_limit_rpm=settings.llm_rate_limit_rpm,
     )
@@ -1555,7 +1555,7 @@ async def chat_btw(
     if usr_agents:
         btw_parts.append(f"## 사용자 개인 상시 지침 (Personal AGENTS.md)\n{usr_agents}")
     btw_parts.append(
-        get_response_style_prompt(payload.response_style, default_skills_dir=request.app.state.settings.default_skills_dir)
+        get_response_style_prompt(payload.response_style, default_skills_dir=request.app.state.settings.skill_roots)
     )
     btw_sys = "\n\n".join(btw_parts)
     # Only pass text turns (strip tool_calls/tool noise to keep /btw fast and clean)
@@ -1617,7 +1617,7 @@ async def chat_turn(
             knox_id,
             active_defaults=active_defaults,
             db=db,
-            default_skills_dir=settings.default_skills_dir,
+            default_skills_dir=settings.skill_roots,
             server_agents_md_path=settings.server_agents_md_path,
             llm_rate_limit_rpm=settings.llm_rate_limit_rpm,
         ),
@@ -1735,7 +1735,7 @@ async def chat_stream(
             knox_id,
             active_defaults=active_defaults,
             db=db,
-            default_skills_dir=settings.default_skills_dir,
+            default_skills_dir=settings.skill_roots,
             server_agents_md_path=settings.server_agents_md_path,
             llm_rate_limit_rpm=settings.llm_rate_limit_rpm,
         ),
@@ -1938,7 +1938,7 @@ async def _execute_background_chat_hop(
             knox_id,
             active_defaults=active_defaults,
             db=db,
-            default_skills_dir=settings.default_skills_dir,
+            default_skills_dir=settings.skill_roots,
             server_agents_md_path=settings.server_agents_md_path,
             llm_rate_limit_rpm=settings.llm_rate_limit_rpm,
         ),

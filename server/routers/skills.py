@@ -630,15 +630,15 @@ def get_default_skills(
     settings = _get_settings(request)
     r_val = str(refresh or "").strip().lower()
     if r_val in ("1", "true", "force"):
-        items, categories = list_default_skill_catalog(settings.default_skills_dir, force_refresh=True)
+        items, categories = list_default_skill_catalog(settings.skill_roots, force_refresh=True)
     elif r_val == "page":
         items, categories = list_default_skill_catalog(
-            settings.default_skills_dir,
+            settings.skill_roots,
             force_refresh=True,
             min_refresh_interval_sec=3.0,
         )
     else:
-        items, categories = list_default_skill_catalog(settings.default_skills_dir)
+        items, categories = list_default_skill_catalog(settings.skill_roots)
     disabled = disabled_domains()
     items = [sk for sk in items if server_skill_domain(sk) not in disabled]
     return {"items": items, "categories": categories, "count": len(items), "disabled_domains": sorted(disabled)}
@@ -652,7 +652,7 @@ def get_default_skill_detail(
 ) -> Dict[str, Any]:
     """Read a server default/tech skill's SKILL.md or one of its companion files."""
     settings = _get_settings(request)
-    res = read_default_skill(settings.default_skills_dir, slug, rel_path=path or "")
+    res = read_default_skill(settings.skill_roots, slug, rel_path=path or "")
     if not res:
         raise HTTPException(status_code=404, detail="기본 스킬 또는 부속 파일을 찾을 수 없습니다.")
     if "error" in res:
@@ -1593,7 +1593,7 @@ async def extract_skill_from_chat(
 
     system_prompt = EXTRACT_PROMPT_PATH.read_text(encoding="utf-8")
     # Same writing standard as chat Skill화: append the server `skill-authoring` guide when present
-    guide = read_default_skill(_get_settings(request).default_skills_dir, SKILL_AUTHORING_SLUG) or {}
+    guide = read_default_skill(_get_settings(request).skill_roots, SKILL_AUTHORING_SLUG) or {}
     if guide.get("content_md"):
         system_prompt += "\n\n# 작성 기준 (skill-authoring 가이드)\n" + parse_frontmatter(guide["content_md"])[1]
     llm = _get_llm(request)

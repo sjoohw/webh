@@ -119,6 +119,19 @@ def _parse_token_list(raw: str) -> List[str]:
     return out
 
 
+def _parse_extra_skill_dirs(raw: str) -> List[Path]:
+    """SERVER_SKILLS_EXTRA_DIRS: comma (or os.pathsep) separated folders; relative paths are from the repo root."""
+    repo_root = Path(__file__).resolve().parent.parent
+    out: List[Path] = []
+    for part in re.split(r"[,%s]" % re.escape(os.pathsep), raw or ""):
+        part = part.strip()
+        if part:
+            p = (repo_root / os.path.expanduser(part)).resolve()
+            if p not in out:
+                out.append(p)
+    return out
+
+
 def _sanitize_env_script_path(raw: str) -> str:
     """Allow only a single safe POSIX/Windows file path for LOCAL_ENV_SCRIPT."""
     s = (raw or "").strip()
@@ -217,6 +230,11 @@ class Settings:
             or os.getenv("DEFAULT_SKILLS_DIR")
             or str(Path(__file__).resolve().parent.parent / "skills")
         )
+    )
+    # Extra server skill roots with the same layout (Default/ + Tech folders), searched after
+    # default_skills_dir; on a duplicate slug the earlier root wins.
+    extra_skills_dirs: List[Path] = field(
+        default_factory=lambda: _parse_extra_skill_dirs(os.getenv("SERVER_SKILLS_EXTRA_DIRS", ""))
     )
     server_agents_md_path: Path = field(
         default_factory=lambda: Path(
@@ -332,6 +350,15 @@ class Settings:
                     if m["id"] == want:
                         return m["base_url"], m["model"]
         return self.llm_base_url, self.llm_model
+
+    @property
+    def skill_roots(self) -> List[Path]:
+        """Server skill roots in priority order: SERVER_SKILLS_DIR first, then SERVER_SKILLS_EXTRA_DIRS."""
+        roots = [Path(self.default_skills_dir)]
+        for p in self.extra_skills_dirs or []:
+            if Path(p) not in roots:
+                roots.append(Path(p))
+        return roots
 
 
 def get_settings() -> Settings:

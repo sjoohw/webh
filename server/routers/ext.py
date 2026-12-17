@@ -82,7 +82,7 @@ def _skill_meta(sk: Dict[str, Any]) -> Dict[str, Any]:
 def _server_skills(settings: Any) -> List[Dict[str, Any]]:
     return [
         sk
-        for sk in list_default_skills(settings.default_skills_dir)
+        for sk in list_default_skills(settings.skill_roots)
         if domain_allowed(server_skill_domain(sk), []) and not should_suppress_default_skill_for_style(sk["slug"], "fluent")
     ]
 
@@ -125,7 +125,7 @@ def build_external_rules(settings: Any, os_user: str) -> str:
     if server_agents:
         lines.append("\n## 팀 공용 상시 지침 (Server AGENTS.md)")
         lines.append(server_agents)
-    style_prompt = get_response_style_prompt("fluent", default_skills_dir=settings.default_skills_dir)
+    style_prompt = get_response_style_prompt("fluent", default_skills_dir=settings.skill_roots)
     if style_prompt:
         lines.append("\n" + style_prompt)
     return "\n".join(lines)

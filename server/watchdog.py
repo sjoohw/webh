@@ -233,8 +233,8 @@ class Watchdog:
                 "agent_bin_missing", "로컬 에이전트 설치 파일이 없습니다",
                 f"서버가 사용자에게 내려줄 에이전트 파일({bin_path.name})이 없습니다.",
                 "새 사용자 설치와 에이전트 자동 업데이트가 실패합니다.",
-                "GitHub 저장소의 Actions 탭에서 최신 빌드 결과(agent-linux-amd64)를 받아 아래 위치에 올리세요.",
-                [f"cp agent-linux-amd64 {bin_path} && chmod +x {bin_path}"],
+                "공개 GitHub Release(latest)의 agent-linux-amd64를 아래 위치에 두세요(보통 저장소의 harness/에 포함됨).",
+                [f"cp agent-linux-amd64 {bin_path}"],
             ))
 
         # 6. KNOX ID misuse signs (pairs are recorded on every request, including blocked attempts)

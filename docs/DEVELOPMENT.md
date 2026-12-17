@@ -137,7 +137,8 @@ webh/
 
 ### 1. Go 로컬 에이전트 정적 바이너리 빌드
 
-GitHub Actions(`.github/workflows/build-agent.yml`) 또는 Linux 서버에서 직접 빌드해 `harness/agent-linux-amd64`에 배치합니다(Go 1.22+, 외부 모듈 0%):
+빌드된 바이너리 `harness/agent-linux-amd64`는 **저장소에 포함**되어 배포와 함께 따라갑니다. 서버는 이 파일을 사용자에게 내려주기만 하고(설치 스크립트가 각 사용자 PC에서 실행 권한을 줌) 직접 실행하지 않습니다.
+에이전트 코드를 바꾸면 공개 GitHub Actions(`.github/workflows/build-agent.yml`)가 빌드해 Release `latest`에 올리므로, 그 파일을 받아 `harness/agent-linux-amd64`에 덮어써 커밋합니다. Linux에서 직접 빌드해도 됩니다(Go 1.22+, 외부 모듈 0%):
 
 ```bash
 cd harness
@@ -166,7 +167,7 @@ cp .env.example .env
 | `LLM_DEFAULT_MODEL` | 첫 번째 모델 `id` | 기본 선택 모델 `id` |
 | `LLM_CUSTOM_HEADERS` | `'{"X-Custom-Auth":"{knox_id}"}'` | 커스텀 헤더 (`{knox_id}` 자동 치환) |
 | `LLM_KNOX_ID_HEADER` | 빈 값 또는 헤더명 | 별도 KNOX ID 헤더명 |
-| `AGENT_SCHEME` / `AGENT_VERSION` | `myagent` / `1.7.0` | 로컬 에이전트 URL 스킴 및 자동업데이트 기준 버전 |
+| `AGENT_SCHEME` / `AGENT_VERSION` | `myagent` / `1.8.0` | 로컬 에이전트 URL 스킴 및 자동업데이트 기준 버전 |
 | `MAX_LOCAL_TOOL_HOPS` / `MAX_SERVER_TOOL_HOPS` | `40` / `10` | 턴당 로컬/서버 툴 연속 호출 상한 (최대 500 / 200) |
 | `JOB_MONITOR_FILTERS` | 빈 값 (전체) | 우측 Jobs 패널 모니터링 대상 큐/프로세스 필터 (쉼표·공백 구분) |
 | `LOCAL_ENV_SCRIPT` | 빈 값 (자동 탐색) | 비로그인 로컬 에이전트·Jobs 폴링 시 `source`할 LSF/EDA 환경 스크립트 경로 (예: `/.../profile.lsf`) |
@@ -207,8 +208,7 @@ bash scripts/run_server.sh
 (예: `DB_PATH=../sharedworkspace/skill_hub.db`, 상대 경로는 저장소 루트 기준, 백업은 같은 폴더 `backups/`).
 `.env` 위치를 바꾸려면 운영 환경변수 `ENV_FILE`을 지정하세요(예: `ENV_FILE=../sharedworkspace/.env`, 상대 경로는 저장소 루트 기준).
 지정하지 않으면 저장소 루트의 `.env`를 씁니다. 이미 설정된 환경변수는 `.env` 값보다 우선합니다.
-로컬 에이전트 바이너리(`harness/agent-linux-amd64`)는 git에 없으므로 재배포 때 사라집니다. 영구 폴더에 한 번 올려 두고
-`AGENT_BIN_PATH=../sharedworkspace/agent-linux-amd64`로 지정하세요. 새 버전은 공개 GitHub의 Release(`latest`)에서 받아 같은 위치에 덮어씁니다.
+로컬 에이전트 바이너리(`harness/agent-linux-amd64`)는 저장소에 포함되어 재배포 때 함께 배포됩니다. 다른 위치의 파일을 쓰려면 `AGENT_BIN_PATH`로 지정합니다(상대 경로는 저장소 루트 기준).
 사내 GitHub Actions에서는 테스트·빌드 job이 자동으로 건너뜁니다(`github.com`에서만 실행).
 
 **무중단 재시작 (`restart`, Linux)**: 새 서버 프로세스를 같은 포트로 먼저 띄운 뒤 기존 프로세스를 내립니다.

@@ -642,7 +642,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 status_code=404,
                 detail=(
                     f"Go 단일 바이너리({bin_path.name})가 아직 빌드되지 않았습니다. "
-                    "harness/ 디렉토리에서 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o agent-linux-amd64 .`를 실행해 주세요."
+                    "저장소의 harness/agent-linux-amd64가 있는지, AGENT_BIN_PATH 설정이 맞는지 확인해 주세요."
                 ),
             )
         return FileResponse(
